@@ -18,6 +18,7 @@ mod mdns;
 mod meta;
 mod setup;
 mod wifi;
+mod wpa;
 
 use wifi::Via;
 
@@ -334,12 +335,21 @@ struct SelfSession {
     attached: bool,
     /// When the last attached host left; the hold runs from there.
     left: Option<Instant>,
+    /// It started again once on the hotspot's channel (ADDENDUM 9, [`Daemon::self_session_tick`]); never twice.
+    moved: bool,
+    /// When the keeper's state was last read for that.
+    looked: Option<Instant>,
 }
+
+/// ADDENDUM 9 (the hotspot mode): how often a self-started session with no host reads the keeper's state for the
+/// hotspot heard on a channel other than the AP's, and how old (s) the keeper's word may be.
+const SELF_MOVE_LOOK: Duration = Duration::from_secs(2);
+const SELF_MOVE_FRESH: u64 = 30;
 
 /// A self-started session ends when no host has attached this long after it started...
 const SELF_FIRST_WAIT: Duration = Duration::from_secs(180);
 /// ...or this long after its last host left. The phone is in CarPlay all the while, its audio going to nobody, so the
-/// holds bridge a Carlink restart, a Wi-Fi blip or the head unit's own start, and no more.
+/// holds bridge a Carlink restart, a hotspot or Wi-Fi blip or the head unit's own start, and no more.
 const SELF_HOLD: Duration = Duration::from_secs(60);
 /// Set when a self-started session ended for want of a host: none starts again this boot (tmpfs).
 #[cfg(not(test))]
@@ -3643,42 +3653,39 @@ impl Daemon {
     }
 
     /// MGMT_WIFI_LINK's body stored, its apply pending for after the ACK (wifi_tick); the ACK to send, status 0 when
-    /// stored. A v2's (mode `ap`) carries the AP the head unit joins, its name and passphrase, and is refused when the
-    /// box cannot say them yet (wifi::ap_network). A v1 (the retired hotspot mode) is refused with status 2
-    /// (wifi::STATUS_RETIRED), anything else malformed with 1: nothing stored, nothing changed. The log names what
-    /// changed, never a key, a name or a password.
+    /// stored. A v1 is the hotspot mode (or the key alone): its ACK is `[82][0E][00]`. A v2's (mode `ap`) carries the AP
+    /// the head unit joins, its name and passphrase, and is refused when the box cannot say them yet
+    /// (wifi::ap_network); a v2 that changes a mode-ap link's band goes on trial (wifi::next_conf). Anything malformed:
+    /// status 1, nothing stored, nothing changed. The log names what changed, never a key, a name, a hash or a password.
     fn store_wifi_link(&mut self, body: &[u8], came: Option<Via>) -> Vec<u8> {
         let mut ack = vec![p::MGMT_ACK, p::MGMT_WIFI_LINK, 1];
         let net = wifi::parse_provision(body).and_then(|prov| match &prov {
-            wifi::Provision::Set(_) => wifi::ap_network(wifi::AP_ROOT).map(|n| (prov, Some(n))).map_err(wifi::Refusal::Bad),
-            wifi::Provision::Clear => Ok((prov, None)),
+            wifi::Provision::Set(c) if c.ap.is_some() => wifi::ap_network(wifi::AP_ROOT).map(|n| (prov, Some(n))),
+            _ => Ok((prov, None)),
         });
         let stored = net.and_then(|(prov, n)| {
-            // A v2 over the link stored: a band changed while a link exists goes on trial (wifi::next_conf).
+            // A v2 over the link stored: a band changed while a mode-ap link exists goes on trial (wifi::next_conf).
             let c = match &prov {
-                wifi::Provision::Set(c) => Some(wifi::next_conf(wifi::read_link_conf(wifi::LINK_FILE).as_ref(), c.key.clone(), c.band)),
+                wifi::Provision::Set(c) => Some(match c.ap {
+                    Some(band) => wifi::next_conf(wifi::read_link_conf(wifi::LINK_FILE).as_ref(), c.key.clone(), band),
+                    None => c.clone(),
+                }),
                 wifi::Provision::Clear => None,
             };
             wifi::store(c.as_ref(), wifi::LINK_FILE).map(|()| (prov, n)).map_err(|e| {
                 eprintln!("[ocbmd] wifi: MGMT_WIFI_LINK could not be stored ({e})");
-                wifi::Refusal::Bad("not stored")
+                "not stored"
             })
         });
         let (what, net) = match stored {
             Err(why) => {
-                ack[2] = why.status();
-                match why {
-                    wifi::Refusal::Retired => eprintln!(
-                        "[ocbmd] wifi: refused a MGMT_WIFI_LINK v1 (the hotspot mode is retired: the head unit joins the \
-                         adapter's own AP, v2); nothing changed (status {})",
-                        wifi::STATUS_RETIRED
-                    ),
-                    wifi::Refusal::Bad(why) => eprintln!("[ocbmd] wifi: refused a MGMT_WIFI_LINK ({why}); nothing changed"),
-                }
+                eprintln!("[ocbmd] wifi: refused a MGMT_WIFI_LINK ({why}); nothing changed");
                 return ack;
             }
             Ok((wifi::Provision::Clear, _)) => ("the link removed", None),
-            Ok((wifi::Provision::Set(_), n)) => ("a link key, mode ap", n),
+            Ok((wifi::Provision::Set(c), n)) if c.ap.is_some() => ("a link key, mode ap", n),
+            Ok((wifi::Provision::Set(c), _)) if c.ssid.is_empty() => ("a link key, no hotspot", None),
+            Ok((wifi::Provision::Set(_), _)) => ("a link key and a hotspot", None),
         };
         eprintln!("[ocbmd] wifi: MGMT_WIFI_LINK stored ({what}, over {}); applied after the ACK", via_name(came));
         self.wifi.pending = Some((Instant::now() + WIFI_APPLY_AFTER, came, self.wifi.conf.clone()));
@@ -4052,6 +4059,7 @@ impl Daemon {
                         if let Some(ss) = self.selfs.as_mut() {
                             ss.attached = true;
                             ss.left = None;
+                            wifi::set_parked(false);
                             if differs {
                                 ss.cfg = pl[1..].to_vec();
                             }
@@ -4552,7 +4560,7 @@ impl Daemon {
             self.band_back(now);
         }
         // Mode `ap`: the AP is the head unit's network (wifi::ApKeep).
-        if let Some(band) = self.wifi.conf.as_ref().map(|c| c.band).filter(|_| self.wifi.on) {
+        if let Some(band) = self.wifi.conf.as_ref().and_then(|c| c.ap).filter(|_| self.wifi.on) {
             if let Some(verb) = self.wifi.apk.tick(now, band, setup::ap_up()) {
                 setup::hal(verb);
             }
@@ -4565,21 +4573,28 @@ impl Daemon {
         }
     }
 
-    /// Apply the link as stored: start or stop taking Wi-Fi hosts, hand the listener a new key; and when the request
-    /// came over a Wi-Fi link that the change cuts (a new key, a new band or a link that came, the link removed), close
-    /// that link: its host reconnects. The listener takes the AP's address, and a link that came or a new band restarts
-    /// the AP on the band at once (wifi::ApKeep). A band change on trial starts its wifi::BAND_TRIAL now (a band that
-    /// moved again starts it afresh); the band before asked again, or the link removed, ends it.
+    /// Apply the link as stored: start or stop taking Wi-Fi hosts, hand the listener a new key, restart the station
+    /// keeper for a new hotspot; and when the request came over a Wi-Fi link that the change cuts (a new key, a new
+    /// hotspot, a new mode or band, the link removed), close that link: its host reconnects. Mode `ap` (v2): the
+    /// listener takes the AP's address, and a new mode or band restarts the AP on the band at once (wifi::ApKeep). A
+    /// band change on trial starts its wifi::BAND_TRIAL now (a band that moved again starts it afresh); the band before
+    /// asked again, the hotspot mode set up, or the link removed, ends it.
     fn wifi_apply(&mut self, came: Option<Via>, before: Option<wifi::LinkConf>, now: Instant, direct_io: bool) {
         let conf = wifi::read_link_conf(wifi::LINK_FILE);
         let key_changed = before.as_ref().map(|c| &c.key) != conf.as_ref().map(|c| &c.key);
-        let (was, band) = (before.as_ref().map(|c| c.band), conf.as_ref().map(|c| c.band));
-        let moved = was != band;
+        let hotspot_changed = before.as_ref().map(|c| (&c.ssid, &c.psk)) != conf.as_ref().map(|c| (&c.ssid, &c.psk));
+        let (was_ap, ap) = (before.as_ref().and_then(|c| c.ap), conf.as_ref().and_then(|c| c.ap));
+        // The mode or mode ap's band (a band change is one too: the AP restarts on it).
+        let moved = was_ap != ap;
+        let had_hotspot = before.as_ref().is_some_and(|c| !c.ssid.is_empty());
         self.wifi.conf = conf.clone();
-        self.wifi.apk.restart = band.is_some() && (self.wifi.apk.restart || moved); // one still due stays due
-        // The link removed with no host's session up: the AP goes as after a session (the seam no longer keeps it);
-        // with one up, at that session's end.
-        if was.is_some() && band.is_none() && !self.present {
+        if let Some(s) = self.wifi.shared.as_ref() {
+            s.ap.store(ap.is_some(), std::sync::atomic::Ordering::Release);
+        }
+        self.wifi.apk.restart = ap.is_some() && (self.wifi.apk.restart || moved); // one still due stays due
+        // Out of mode `ap` (the hotspot mode, or the link removed) with no host's session up: the AP goes as after a
+        // session (the seam no longer keeps it); with one up, at that session's end.
+        if was_ap.is_some() && ap.is_none() && !self.present {
             setup::hal("wifi_ap_off");
         }
         match &conf {
@@ -4637,11 +4652,18 @@ impl Daemon {
                         Err(e) => eprintln!("[ocbmd] wifi: the listener could not start ({e}); USB only"),
                     }
                 }
+                // A keeper for a hotspot that came, changed or went (mode `ap` has none: it stops one there was).
+                if hotspot_changed && (had_hotspot || !c.ssid.is_empty()) {
+                    wifi::keeper_restart(!c.ssid.is_empty());
+                }
             }
+        }
+        if conf.is_none() && had_hotspot {
+            wifi::keeper_restart(false);
         }
         // The band's trial, where this start takes Wi-Fi hosts (a USB-only start on a serializing driver takes none: its
         // next start gives the trial its whole time, wifi::Side::resume_trial).
-        self.wifi.trial = match conf.as_ref().and_then(|c| c.band_prev.map(|p| (c.band, p))) {
+        self.wifi.trial = match conf.as_ref().and_then(|c| c.ap.zip(c.band_prev)) {
             Some((b, prev)) if self.wifi.on && (moved || self.wifi.trial.is_none()) => {
                 eprintln!(
                     "[ocbmd] wifi: mode ap: the band moved to {} GHz: on trial, back to {} GHz in {} s unless a Wi-Fi host \
@@ -4662,7 +4684,12 @@ impl Daemon {
             }
             None => {
                 if self.wifi.trial.is_some() {
-                    eprintln!("[ocbmd] wifi: mode ap: the band's trial ends ({})", if conf.is_some() { "the band before asked again" } else { "the link removed" });
+                    let why = match conf.as_ref() {
+                        None => "the link removed",
+                        Some(c) if c.ap.is_none() => "the hotspot mode set up",
+                        Some(_) => "the band before asked again",
+                    };
+                    eprintln!("[ocbmd] wifi: mode ap: the band's trial ends ({why})");
                 }
                 None
             }
@@ -4672,7 +4699,7 @@ impl Daemon {
             self.setup_end("done");
         }
         if let Some(Via::Wifi(id)) = came {
-            if conf.is_none() || key_changed || moved {
+            if conf.is_none() || key_changed || hotspot_changed || moved {
                 if let Some(i) = self.wifi.link_index(id) {
                     eprintln!("[ocbmd] wifi: link {id} closed after its own set-up changed it; its host reconnects");
                     self.wifi.links[i].close();
@@ -4699,14 +4726,14 @@ impl Daemon {
     fn band_back(&mut self, now: Instant) {
         self.wifi.trial = None;
         let Some(c) = self.link_unchanged("the band's trial is up") else { return };
-        let Some(prev) = c.band_prev else { return };
-        let back = wifi::LinkConf { key: c.key.clone(), band: prev, band_prev: None };
+        let Some((band, prev)) = c.ap.zip(c.band_prev) else { return };
+        let back = wifi::LinkConf::on_ap(c.key.clone(), prev, None);
         match wifi::store(Some(&back), wifi::LINK_FILE) {
             Ok(()) => {
                 eprintln!(
                     "[ocbmd] wifi: mode ap: no Wi-Fi host linked on {} GHz within {} s of the band's change: back to {} GHz \
                      (the AP moves once no phone's CarPlay session uses it)",
-                    c.band.name(),
+                    band.name(),
                     wifi::BAND_TRIAL.as_secs(),
                     prev.name()
                 );
@@ -4724,7 +4751,8 @@ impl Daemon {
     /// trial is kept when the AP runs the new band (wifi::ap_runs: a handshake on the band before, the AP not moved yet,
     /// keeps nothing), the band before forgotten, said once. Never with a set-up still to apply.
     fn wifi_band_heard(&mut self) {
-        if self.wifi.pending.is_some() || !self.wifi.conf.as_ref().is_some_and(|c| c.band_prev.is_some() && wifi::ap_runs(c.band)) {
+        let on_trial = |c: &wifi::LinkConf| c.ap.filter(|_| c.band_prev.is_some()).is_some_and(wifi::ap_runs);
+        if self.wifi.pending.is_some() || !self.wifi.conf.as_ref().is_some_and(on_trial) {
             return;
         }
         let Some(c) = self.link_unchanged("a Wi-Fi host linked") else { return };
@@ -4734,7 +4762,7 @@ impl Daemon {
         }
         eprintln!(
             "[ocbmd] wifi: mode ap: a Wi-Fi host linked on {} GHz: the band is kept ({} GHz forgotten)",
-            kept.band.name(),
+            kept.ap.map_or("?", wifi::Band::name),
             c.band_prev.map_or("?", wifi::Band::name)
         );
         self.wifi.conf = Some(kept);
@@ -4791,7 +4819,8 @@ impl Daemon {
             "[ocbmd] wifi: starting the CarPlay session with no host (Bluetooth up, the bonded phones paged, the video parked until a host attaches; {} B config kept)",
             cfg.len()
         );
-        self.selfs = Some(SelfSession { started: now, cfg, attached: false, left: None });
+        self.selfs = Some(SelfSession { started: now, cfg, attached: false, left: None, moved: false, looked: None });
+        wifi::set_parked(true);
         self.set_present(true);
     }
 
@@ -4815,6 +4844,7 @@ impl Daemon {
         if let Some(ss) = self.selfs.as_mut() {
             ss.attached = false;
             ss.left = Some(Instant::now());
+            wifi::set_parked(true);
         }
         eprintln!(
             "[ocbmd] wifi: the host left ({why}); the CarPlay session goes on, parked, {} s for a host to attach",
@@ -4824,11 +4854,35 @@ impl Daemon {
 
     /// End a self-started session no host came to in time: presence drops (the supervisor's complete teardown lets the
     /// phone go), and none starts again this boot; a host's arrival is then today's session start.
+    ///
+    /// ADDENDUM 9 (the hotspot mode): one radio, so while the AP runs on one channel and the hotspot is on another the
+    /// station never joins and no Wi-Fi host can reach the adapter. When the keeper says two looks in a row heard the
+    /// hotspot on a channel an AP may use and the AP is elsewhere (`elsewhere=`), a session with no host attached starts
+    /// again, once: presence dips (the supervisor's re-arm, as for a host with another config), the AP goes down, and
+    /// its next start takes the hotspot's channel (radio_ap_up.sh). The phone leaves CarPlay and comes back, about a
+    /// cold start; nobody watches a parked session. A session a host is attached to is never moved (ADDENDUM 6). Mode
+    /// `ap` has no keeper, so no such word.
     fn self_session_tick(&mut self, now: Instant) {
-        let Some(ss) = self.selfs.as_ref() else { return };
+        let Some(ss) = self.selfs.as_mut() else { return };
         if ss.attached {
             return;
         }
+        if !ss.moved && ss.looked.is_none_or(|t| now.duration_since(t) >= SELF_MOVE_LOOK) {
+            ss.looked = Some(now);
+            let now_s = box_common::timeline::now_ms().unwrap_or(0) / 1000;
+            let text = std::fs::read_to_string(wifi::STA_STATE).unwrap_or_default();
+            if let Some(ch) = wifi::elsewhere(&text, now_s, SELF_MOVE_FRESH) {
+                (ss.moved, ss.started, ss.left) = (true, now, None);
+                let ap = wifi::ap_channel(&wifi::ap_conf_text(wifi::AP_SESSION_CONF, wifi::HOSTAPD_CONF));
+                eprintln!(
+                    "[ocbmd] wifi: the hotspot is heard on channel {ch}, the AP runs on {ap}: no Wi-Fi host can \
+                     reach the adapter; the session with no host starts again on {ch} (once)"
+                );
+                self.rearm_presence_silently();
+                return;
+            }
+        }
+        let Some(ss) = self.selfs.as_ref() else { return };
         let (since, wait, why) = match ss.left {
             Some(t) => (t, SELF_HOLD, "no host came back"),
             None => (ss.started, SELF_FIRST_WAIT, "no host attached"),
@@ -4841,6 +4895,7 @@ impl Daemon {
             wait.as_secs()
         );
         self.selfs = None;
+        wifi::set_parked(false);
         let _ = std::fs::write(SELF_OVER_FILE, b"1\n");
         self.go_idle(false);
     }
@@ -5365,6 +5420,11 @@ fn main() {
     if let Some(code) = jffs2::cli(&args) {
         std::process::exit(code);
     }
+    // `ocbmd wpa [-p DIR] IFACE COMMAND...`: one request to the station's supplicant, for the keeper and the bench
+    // (wpa.rs). Also a tool run, before the lock.
+    if let Some(code) = wpa::cli(&args) {
+        std::process::exit(code);
+    }
     // Singleton guard BEFORE anything with a side effect — see [`PID_LOCK_FILE`]. The fd is held
     // (never closed) for the process lifetime; the kernel releases the lock when we exit.
     let _pid_lock = match acquire_pid_lock(PID_LOCK_FILE) {
@@ -5420,14 +5480,11 @@ fn main() {
             AccIo::Direct => "single-threaded (this unit's driver serializes reads and writes)",
         }
     );
-    // The Wi-Fi link (wifi.rs): with a link key on flash this start takes Wi-Fi hosts too. Without one, or for the one
-    // USB-only start after a USB host took the box on a serializing driver, this is the USB daemon of 2.7.1. A link
-    // file of the retired hotspot mode is removed here (its session config with it): no link.
+    // The Wi-Fi link (wifi.rs): with a link key on flash this start takes Wi-Fi hosts too, in its mode (the hotspot, or
+    // mode ap). Without one, or for the one USB-only start after a USB host took the box on a serializing driver, this
+    // is the USB daemon of 2.7.1.
     let usb_once = wifi::take_usb_once();
-    let (link_conf, retired) = wifi::start_link_conf(wifi::LINK_FILE);
-    if retired {
-        let _ = std::fs::remove_file(SESSION_CFG_FILE);
-    }
+    let link_conf = wifi::read_link_conf(wifi::LINK_FILE);
     let wifi_mode = link_conf.is_some() && !usb_once;
     if usb_once && link_conf.is_some() {
         eprintln!("[ocbmd] wifi: this start is USB only (a USB host took the box on a driver that serializes reads and writes)");
@@ -5605,7 +5662,9 @@ fn main() {
     if let Err(e) = File::create(ALIVE_FILE) {
         eprintln!("[ocbmd] cannot create {ALIVE_FILE} ({e}) — supervisor liveness unavailable");
     }
-    // M2: with the Wi-Fi link set up, the CarPlay session starts now, with no host (Daemon::self_session_start).
+    // M2: with the Wi-Fi link set up, the CarPlay session starts now, with no host (Daemon::self_session_start). A
+    // parked mark an earlier ocbmd left goes first (a USB-only start, say, has no session of its own).
+    wifi::set_parked(false);
     if d.wifi.on && self_start_wanted() {
         d.self_session_start(Instant::now());
     }
@@ -8115,7 +8174,7 @@ mod tests {
         [&[p::MGMT_WIFI_LINK, 2][..], &[key; 32], &[band]].concat()
     }
 
-    /// MGMT_WIFI_LINK v1, the retired hotspot form: `[0E][01][key 32][ssid_len][ssid][psk_len][psk]`.
+    /// MGMT_WIFI_LINK v1, the hotspot form: `[0E][01][key 32][ssid_len][ssid][psk_len][psk]`.
     fn v1(key: u8, ssid: &str, psk: &str) -> Vec<u8> {
         let mut b = vec![p::MGMT_WIFI_LINK, 1];
         b.extend_from_slice(&[key; 32]);
@@ -8150,10 +8209,10 @@ mod tests {
         assert!(!std::path::Path::new(wifi::LINK_FILE).exists(), "a refused body writes nothing");
         assert!(d.wifi.pending.is_none());
 
-        d.handle_mgmt(&v2(0x21, 0x02));
+        d.handle_mgmt(&v1(0x21, "Example Hotspot", &"ab".repeat(32)));
         assert_eq!(mgmt_acks(&mut d), vec![(p::MGMT_WIFI_LINK, 0)]);
         let c = wifi::read_link_conf(wifi::LINK_FILE).expect("stored");
-        assert_eq!((c.key.0, c.band), ([0x21; 32], wifi::Band::G24));
+        assert_eq!((c.key.0, c.ssid.as_str(), c.ap), ([0x21; 32], "Example Hotspot", None));
         let (at, came, before) = d.wifi.pending.clone().expect("an apply pending");
         assert_eq!((came, before), (Some(Via::Usb), None), "set up over USB, nothing before");
         // Not before its time: the ACK goes first.
@@ -8167,22 +8226,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
     }
 
-    /// The hotspot mode is retired (27 Nov 2026): a v1, any of its forms, is refused with status 2 (not 1: Carlink may
-    /// try a refused v2 again; a v1 never), the link stored before it untouched, nothing pending.
+    /// The hotspot mode again (round 3, 28 Nov 2026): the contract's pinned v1 vectors (notes/ocbm.md, fake values) are
+    /// taken, their ACK round 1's three bytes `820e00` (no tail), the hotspot mode stored and applied (the listener on
+    /// the station's network, MGMT_INFO round 1's object); a malformed v1 is status 1 and changes nothing. Status 2 is
+    /// never sent.
     #[test]
-    fn a_v1_is_refused_with_status_2_and_changes_nothing() {
+    fn a_v1_is_the_hotspot_mode_acked_as_in_round_1() {
         let _l = wifi_file_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
         ap_named();
+        let acks = |d: &mut Daemon| -> Vec<String> {
+            sent_lo(d).into_iter().filter(|(ch, _, pl)| *ch == p::CH_MGMT && pl.first() == Some(&p::MGMT_ACK)).map(|(_, _, pl)| ocbm_link::hex(&pl)).collect()
+        };
+        let unhex = |s: &str| -> Vec<u8> { (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect() };
+        let hotspot = unhex(&format!("0e01{}0f6578616d706c652d686f7473706f7440{}", "11".repeat(32), "30313233343536373839616263646566".repeat(4)));
         let mut d = td();
-        let kept = wifi::LinkConf { key: ocbm_link::LinkKey([0x61; 32]), band: wifi::Band::G5, band_prev: None };
-        wifi::store(Some(&kept), wifi::LINK_FILE).unwrap();
+        d.handle_mgmt(&hotspot);
+        assert_eq!(acks(&mut d), vec!["820e00".to_string()], "the 115 B vector: status 0, no tail");
+        let c = wifi::read_link_conf(wifi::LINK_FILE).expect("stored");
+        assert_eq!((c.key.0, c.ssid.as_str(), c.psk.as_str(), c.ap), ([0x11; 32], "example-hotspot", "0123456789abcdef".repeat(4).as_str(), None));
+        let (at, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at, false);
+        let ap_flag = |d: &Daemon| d.wifi.shared.as_ref().map(|s| s.ap.load(std::sync::atomic::Ordering::Acquire));
+        assert!(d.wifi.on && ap_flag(&d) == Some(false) && !d.wifi.apk.restart, "listening on the station's network; no AP kept");
+        assert_eq!(d.wifi.info(), format!("{{\"mode\":\"hotspot\",\"state\":\"joining\",\"channel\":0,\"ap_channel\":{}}}", wifi::ap_channel(&wifi::ap_conf_text(wifi::AP_SESSION_CONF, wifi::HOSTAPD_CONF))));
+        d.handle_mgmt(&unhex(&format!("0e01{}0000", "11".repeat(32))));
+        assert_eq!(acks(&mut d), vec!["820e00".to_string()], "the 36 B key-only vector: status 0");
+        let c = wifi::read_link_conf(wifi::LINK_FILE).expect("stored");
+        assert_eq!((c.ssid.as_str(), c.ap), ("", None), "the key alone: the hotspot mode with no hotspot");
+        let (at, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at, false);
+        assert!(d.wifi.info().starts_with("{\"mode\":\"hotspot\",\"state\":"), "{}", d.wifi.info());
         let before = std::fs::read(wifi::LINK_FILE).unwrap();
-        for body in [v1(0x62, "Example Hotspot", &"ab".repeat(32)), v1(0x62, "", ""), vec![p::MGMT_WIFI_LINK, 1]] {
-            d.handle_mgmt(&body);
-            assert_eq!(mgmt_acks(&mut d), vec![(p::MGMT_WIFI_LINK, wifi::STATUS_RETIRED)], "{} B", body.len());
+        for bad in [v1(0x62, "net", "short"), v1(0x62, "", &"ab".repeat(32)), vec![p::MGMT_WIFI_LINK, 1]] {
+            d.handle_mgmt(&bad);
+            assert_eq!(acks(&mut d), vec!["820e01".to_string()], "{} B: refused, status 1", bad.len());
             assert!(d.wifi.pending.is_none());
         }
-        assert_eq!(std::fs::read(wifi::LINK_FILE).unwrap(), before, "the mode-ap link as it was");
+        assert_eq!(std::fs::read(wifi::LINK_FILE).unwrap(), before, "the link as it was");
+        d.wifi.stop();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+    }
+
+    /// Hotspot -> ap is a mode change, not a band change: the AP restarts on the band, no trial (the head unit joins the
+    /// AP by hand, as at a first set-up); a band change in mode ap is on trial; a v1 then ends the trial and leaves mode
+    /// ap (no AP kept, the listener back on the station's network, round 1's MGMT_INFO object).
+    #[test]
+    fn a_mode_change_is_no_trial_and_a_v1_ends_one() {
+        let _l = wifi_file_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        ap_named();
+        let mut d = td();
+        d.handle_mgmt(&v1(0x74, "net", &"cd".repeat(32)));
+        let (at, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at, false);
+        let ap_flag = |d: &Daemon| d.wifi.shared.as_ref().map(|s| s.ap.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(ap_flag(&d), Some(false), "the hotspot mode: the station's network");
+        let at = v2_applied(&mut d, 0x74, 0x05);
+        let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
+        assert_eq!((c.ap, c.band_prev, c.ssid.as_str()), (Some(wifi::Band::G5), None, ""), "hotspot -> ap on 5 GHz: no trial, no hotspot");
+        assert!(d.wifi.trial.is_none() && d.wifi.apk.restart && ap_flag(&d) == Some(true), "the AP to the band at once; the AP's network");
+        assert!(d.wifi.info().ends_with(",\"band_pending\":false}"), "{}", d.wifi.info());
+        d.wifi.apk.restart = false;
+        let at2 = v2_applied(&mut d, 0x74, 0x02);
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().band_prev, Some(wifi::Band::G5), "5 -> 2.4 in mode ap: on trial");
+        assert_eq!(d.wifi.trial, Some(at2));
+        assert!(at2 >= at);
+        let _ = mgmt_acks(&mut d); // the ACKs so far
+        d.handle_mgmt(&v1(0x74, "net", &"cd".repeat(32)));
+        assert_eq!(mgmt_acks(&mut d), vec![(p::MGMT_WIFI_LINK, 0)]);
+        let (at3, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at3, false);
+        let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
+        assert_eq!((c.ap, c.band_prev, c.ssid.as_str()), (None, None, "net"), "ap -> hotspot: no band, nothing on trial");
+        assert!(d.wifi.trial.is_none() && !d.wifi.apk.restart && ap_flag(&d) == Some(false), "the trial over; no AP kept");
+        assert!(d.wifi.info().starts_with("{\"mode\":\"hotspot\""), "{}", d.wifi.info());
+        d.wifi_tick(at3 + wifi::BAND_TRIAL, false);
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().ap, None, "nothing goes back after a mode change");
+        d.wifi.stop();
         let _ = std::fs::remove_file(wifi::LINK_FILE);
         let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
     }
@@ -8192,21 +8314,21 @@ mod tests {
         let _l = wifi_file_lock();
         ap_named();
         let mut d = td_wifi();
-        let first = wifi::LinkConf { key: ocbm_link::LinkKey([0x31; 32]), band: wifi::Band::G24, band_prev: None };
+        let first = wifi::LinkConf::on_hotspot(ocbm_link::LinkKey([0x31; 32]), "net", &"cd".repeat(32));
         wifi::store(Some(&first), wifi::LINK_FILE).unwrap();
         d.wifi.conf = Some(first);
         let (l, _o, mut host) = wifi::test_link(9);
         d.wifi.links.push(l);
         let t = Instant::now();
         assert_eq!(d.admit(Via::Wifi(9), p::CH_CTRL, &hello(0x0900_0009, b""), t), Admit::Take);
-        // The same band, a new key: stored, ACKed over the link, then the link closes.
-        d.handle_mgmt(&v2(0x32, 0x02));
+        // The same hotspot, a new key: stored, ACKed over the link, then the link closes.
+        d.handle_mgmt(&v1(0x32, "net", &"cd".repeat(32)));
         let (at, came, _) = d.wifi.pending.clone().unwrap();
         assert_eq!(came, Some(Via::Wifi(9)));
         d.wifi_tick(at, false);
         assert!(d.wifi.pending.is_none());
         assert_eq!(d.wifi.conf.as_ref().map(|c| c.key.0), Some([0x32; 32]));
-        assert!(!d.wifi.apk.restart, "the same band: the AP stays as it is");
+        assert!(!d.wifi.apk.restart, "the hotspot mode: no AP kept, none restarted");
         host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut b = [0u8; 16];
         assert!(matches!(host.read(&mut b), Ok(0) | Err(_)), "the host's link was closed");
@@ -8238,7 +8360,7 @@ mod tests {
         d.handle_mgmt(&v2(0x02));
         let want = "820e000c4361724c696e6b2d303030300c6578616d706c652d70617373";
         assert_eq!(acks(&mut d).iter().map(|a| ocbm_link::hex(a)).collect::<Vec<_>>(), vec![want.to_string()], "B's vector");
-        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).map(|c| c.band), Some(wifi::Band::G24));
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).and_then(|c| c.ap), Some(wifi::Band::G24));
         let (at, came, before) = d.wifi.pending.take().unwrap();
         assert_eq!((came, before.is_none()), (Some(Via::Usb), true));
         d.wifi_apply(came, before, at, false);
@@ -8255,7 +8377,7 @@ mod tests {
         d.handle_mgmt(&v2(0x05));
         let (at, came, before) = d.wifi.pending.take().unwrap();
         d.wifi_apply(came, before, at, false);
-        assert!(d.wifi.apk.restart && d.wifi.conf.as_ref().map(|c| c.band) == Some(wifi::Band::G5));
+        assert!(d.wifi.apk.restart && d.wifi.conf.as_ref().and_then(|c| c.ap) == Some(wifi::Band::G5));
         d.wifi.stop();
         let _ = std::fs::remove_file(wifi::LINK_FILE);
         let _ = std::fs::remove_dir_all(root);
@@ -8295,16 +8417,16 @@ mod tests {
         assert!(d.wifi.trial.is_none() && d.wifi.info().ends_with(",\"band_pending\":false}"), "a first set-up: nothing to undo");
         let at = v2_applied(&mut d, 0x71, 0x05);
         let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
-        assert_eq!((c.band, c.band_prev), (wifi::Band::G5, Some(wifi::Band::G24)), "on flash: 5 GHz on trial, 2.4 kept");
+        assert_eq!((c.ap, c.band_prev), (Some(wifi::Band::G5), Some(wifi::Band::G24)), "on flash: 5 GHz on trial, 2.4 kept");
         assert_eq!(d.wifi.trial, Some(at), "its time runs from the apply");
         assert!(d.wifi.apk.restart, "the AP moves to 5 GHz at once, as for any change asked");
         let info = d.wifi.info();
         assert!(info.contains("\"ap_band\":\"5\"") && info.ends_with(",\"band_pending\":true}"), "{info}");
         d.wifi_tick(at + wifi::BAND_TRIAL - Duration::from_secs(1), false); // (ApKeep's look raises: no AP on the host)
-        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().band, wifi::Band::G5, "not before its time");
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().ap, Some(wifi::Band::G5), "not before its time");
         d.wifi_tick(at + wifi::BAND_TRIAL, false); // (ApKeep's next look is 2 s on: `back` left for it)
         let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
-        assert_eq!((c.band, c.band_prev, c.key.0), (wifi::Band::G24, None, [0x71; 32]), "back to 2.4 GHz on flash, the key kept");
+        assert_eq!((c.ap, c.band_prev, c.key.0), (Some(wifi::Band::G24), None, [0x71; 32]), "back to 2.4 GHz on flash, the key kept");
         assert!(d.wifi.trial.is_none() && d.wifi.apk.back, "done once; the AP to move by the rule for another band's AP");
         let info = d.wifi.info();
         assert!(info.contains("\"ap_band\":\"2.4\"") && info.ends_with(",\"band_pending\":false}"), "{info}");
@@ -8336,10 +8458,10 @@ mod tests {
         assert_eq!(d.wifi.trial, Some(at), "the same band again: the trial's time as it was");
         d.wifi_band_heard();
         let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
-        assert_eq!((c.band, c.band_prev), (wifi::Band::G5, None), "the AP on 5 GHz: kept, 2.4 forgotten on flash");
+        assert_eq!((c.ap, c.band_prev), (Some(wifi::Band::G5), None), "the AP on 5 GHz: kept, 2.4 forgotten on flash");
         assert!(d.wifi.trial.is_none() && d.wifi.info().ends_with(",\"band_pending\":false}"));
         d.wifi_tick(at + wifi::BAND_TRIAL, false);
-        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().band, wifi::Band::G5, "nothing goes back");
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().ap, Some(wifi::Band::G5), "nothing goes back");
         // Kept, then 2.4 GHz again: on trial back to 5. The band before asked again by the host ends that trial.
         v2_applied(&mut d, 0x72, 0x02);
         assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().band_prev, Some(wifi::Band::G5));
@@ -8358,10 +8480,10 @@ mod tests {
     fn a_trial_kept_from_before_a_start_runs_again_and_a_file_removed_under_ocbmd_stays_removed() {
         let _l = wifi_file_lock();
         ap_named();
-        let on_trial = wifi::LinkConf { key: ocbm_link::LinkKey([0x73; 32]), band: wifi::Band::G5, band_prev: Some(wifi::Band::G24) };
+        let on_trial = wifi::LinkConf::on_ap(ocbm_link::LinkKey([0x73; 32]), wifi::Band::G5, Some(wifi::Band::G24));
         wifi::store(Some(&on_trial), wifi::LINK_FILE).unwrap();
-        let (conf, retired) = wifi::start_link_conf(wifi::LINK_FILE);
-        assert_eq!((conf.as_ref(), retired), (Some(&on_trial), false), "the trial on flash, as the next start reads it");
+        let conf = wifi::read_link_conf(wifi::LINK_FILE);
+        assert_eq!(conf.as_ref(), Some(&on_trial), "the trial on flash, as the next start reads it");
         let mut d = td_wifi();
         d.wifi.conf = conf;
         let t0 = Instant::now();
@@ -8591,6 +8713,83 @@ mod tests {
         let _ = std::fs::remove_file(SELF_OVER_FILE);
     }
 
+    /// ADDENDUM 9: the hotspot heard on another channel than the AP's and no host attached: the session starts again,
+    /// once (the supervisor's re-arm), so the AP's next start takes the hotspot's channel; never on a stale word, never
+    /// twice, and its first wait runs again from there. The parked mark is there while no host is attached.
+    #[test]
+    fn a_self_started_session_with_no_host_starts_again_once_when_the_hotspot_is_heard_elsewhere() {
+        let _flag = presence_flag_lock();
+        let _ = std::fs::remove_file(SELF_OVER_FILE);
+        let parked = || std::path::Path::new(wifi::PARKED_FLAG).exists();
+        let state = |at: u64| format!("iface=sta0\nstate=joining\nchannel=0\nseen=6 {at}\nelsewhere=6 {at}\n");
+        let now_s = box_common::timeline::now_ms().unwrap() / 1000;
+        let mut d = td();
+        let t0 = Instant::now();
+        d.self_session_start(t0);
+        assert!(parked(), "the adapter's own session, no host: parked");
+        std::fs::write(wifi::STA_STATE, state(now_s.saturating_sub(SELF_MOVE_FRESH + 5))).unwrap();
+        d.presence_tick(t0 + Duration::from_secs(1));
+        assert!(d.rearm_deadline.is_none() && !d.selfs.as_ref().unwrap().moved, "the keeper's word too old: nothing");
+        std::fs::write(wifi::STA_STATE, state(now_s)).unwrap();
+        d.presence_tick(t0 + Duration::from_secs(2));
+        assert!(d.rearm_deadline.is_none(), "read again only every SELF_MOVE_LOOK");
+        let moved = t0 + Duration::from_secs(4);
+        d.presence_tick(moved);
+        assert!(d.rearm_deadline.is_some() && d.present, "the re-arm: the flag dips, the host-facing presence stays");
+        assert_eq!(std::fs::read_to_string(HOST_PRESENT_FLAG).unwrap().trim(), "0");
+        assert!(d.selfs.as_ref().is_some_and(|s| s.moved && s.started == moved) && parked());
+        d.presence_tick(moved + REARM_HOLD + Duration::from_secs(1));
+        let flag = || std::fs::read_to_string(HOST_PRESENT_FLAG).unwrap().trim().to_string();
+        assert_eq!(flag(), "1", "back up: the session starts again");
+        d.presence_tick(moved + Duration::from_secs(10));
+        assert!(d.rearm_deadline.is_none(), "never twice");
+        d.presence_tick(moved + SELF_FIRST_WAIT - Duration::from_secs(1));
+        assert!(d.selfs.is_some(), "its first wait runs from the move");
+        d.presence_tick(moved + SELF_FIRST_WAIT);
+        assert!(d.selfs.is_none() && !parked(), "then it ends, and the mark goes");
+        let _ = std::fs::remove_file(SELF_OVER_FILE);
+        let _ = std::fs::remove_file(wifi::STA_STATE);
+    }
+
+    #[test]
+    fn a_self_started_session_a_host_is_attached_to_is_never_moved() {
+        let _flag = presence_flag_lock();
+        let _ = std::fs::remove_file(SELF_OVER_FILE);
+        std::fs::write(SESSION_CFG_FILE, b"cfg: kept\n").unwrap();
+        let now_s = box_common::timeline::now_ms().unwrap() / 1000;
+        let mut d = td();
+        let t0 = Instant::now();
+        d.self_session_start(t0);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x2200_0009, b""));
+        subscribe(&mut d, b"cfg: kept\n");
+        assert!(!std::path::Path::new(wifi::PARKED_FLAG).exists(), "a host attached: not parked");
+        let word = format!("iface=sta0\nstate=joining\nchannel=0\nelsewhere=6 {now_s}\n");
+        std::fs::write(wifi::STA_STATE, word).unwrap();
+        d.presence_tick(t0 + Duration::from_secs(3));
+        assert!(d.rearm_deadline.is_none() && !d.selfs.as_ref().unwrap().moved, "nothing moves under a host");
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(std::path::Path::new(wifi::PARKED_FLAG).exists(), "the host left: parked again");
+        d.go_idle(false);
+        d.selfs = None;
+        wifi::set_parked(false);
+        let _ = std::fs::remove_file(SESSION_CFG_FILE);
+        let _ = std::fs::remove_file(wifi::STA_STATE);
+    }
+
+    #[test]
+    fn the_keepers_elsewhere_word_is_read_with_its_age() {
+        let full = "iface=sta0\nstate=joining\nchannel=0\nseen=6 100\nelsewhere=6 100\n";
+        assert_eq!(wifi::elsewhere(full, 120, 30), Some(6));
+        assert_eq!(wifi::elsewhere("elsewhere=11 100\n", 131, 30), None, "older than 30 s");
+        assert_eq!(wifi::elsewhere("elsewhere=11 100\n", 101, 30), Some(11));
+        assert_eq!(wifi::elsewhere("elsewhere=11 200\n", 101, 30), None, "said after now: not this boot's");
+        assert_eq!(wifi::elsewhere("seen=6 100\n", 100, 30), None);
+        assert_eq!(wifi::elsewhere("elsewhere=0 100\n", 100, 30), None);
+        assert_eq!(wifi::elsewhere("elsewhere=x 100\n", 100, 30), None);
+        let s = wifi::parse_sta_state(full);
+        assert!(!s.joined && s.channel == 0 && s.iface == "sta0", "the lines after channel= change nothing else");
+    }
+
     #[test]
     fn the_session_config_is_kept_only_while_the_link_is_set_up() {
         let _flag = presence_flag_lock();
@@ -8598,7 +8797,7 @@ mod tests {
         let mut d = td();
         subscribe(&mut d, b"cfg: a\n");
         assert!(!std::path::Path::new(SESSION_CFG_FILE).exists(), "no link: the config stays ephemeral, as in 2.7.1");
-        d.wifi.conf = Some(wifi::LinkConf { key: ocbm_link::LinkKey([1; 32]), band: wifi::Band::G24, band_prev: None });
+        d.wifi.conf = Some(wifi::LinkConf::on_hotspot(ocbm_link::LinkKey([1; 32]), "", ""));
         subscribe(&mut d, b"cfg: b\n");
         assert_eq!(std::fs::read(SESSION_CFG_FILE).unwrap(), b"cfg: b\n");
         let _ = std::fs::remove_file(SESSION_CFG_FILE);
@@ -8639,16 +8838,15 @@ mod tests {
         let t = Instant::now();
         assert!(d.link_frame(0, p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x5e70_0001, b"head unit"), t));
         assert!(d.link_frame(0, p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x5e70_0001, b"head unit"), t), "a HELLO again (Carlink's 500 ms)");
-        // A v1 first (an older Carlink's hotspot set-up): refused with status 2, the session goes on, nothing set up.
+        // The hotspot mode's set-up (v1) over the set-up network, as in round 1 (v2's is the next test).
         assert!(d.link_frame(0, p::CH_MGMT, p::F_SOM | p::F_EOM, &v1(0x41, "Example Hotspot", &"ef".repeat(32)), t));
-        assert!(!d.setup.linked && d.wifi.pending.is_none() && !std::path::Path::new(wifi::LINK_FILE).exists());
-        assert!(d.link_frame(0, p::CH_MGMT, p::F_SOM | p::F_EOM, &v2(0x41, 0x02), t));
         let got = frames_out(&mut out);
         let acks: Vec<_> = got.iter().filter(|(_, _, pl)| pl.first() == Some(&p::CT_HELLO_ACK)).collect();
         assert_eq!(acks.len(), 2, "{got:?}");
         assert_eq!(u32::from_le_bytes([acks[0].2[2], acks[0].2[3], acks[0].2[4], acks[0].2[5]]), p::CAP_WIFI_LINK, "no other capability");
-        let mgmt: Vec<_> = got.iter().filter(|(ch, _, _)| *ch == p::CH_MGMT).map(|(_, _, pl)| pl[..3].to_vec()).collect();
-        assert_eq!(mgmt, vec![vec![p::MGMT_ACK, p::MGMT_WIFI_LINK, wifi::STATUS_RETIRED], vec![p::MGMT_ACK, p::MGMT_WIFI_LINK, 0]], "{got:?}");
+        let mgmt: Vec<_> = got.iter().filter(|(ch, _, _)| *ch == p::CH_MGMT).map(|(_, _, pl)| pl.clone()).collect();
+        assert_eq!(mgmt, vec![vec![p::MGMT_ACK, p::MGMT_WIFI_LINK, 0]], "{got:?}");
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).map(|c| (c.ssid, c.ap)), Some(("Example Hotspot".to_string(), None)));
         assert_eq!((d.seq, d.out_hi.len()), (seq, queued), "the session's sequence and queues untouched");
         assert!(d.host_instance.is_none() && d.host_name.is_none() && !d.heard && !d.answered, "no host for the install's trials");
         assert!(d.wifi.via.is_none() && d.wifi.usb_out.is_none(), "it never held the box");
@@ -8757,13 +8955,13 @@ mod tests {
     #[test]
     fn on_a_serializing_driver_no_listener_runs_beside_the_loops_own_reads_of_the_device() {
         let _l = wifi_file_lock();
-        let c = wifi::LinkConf { key: ocbm_link::LinkKey([0x51; 32]), band: wifi::Band::G24, band_prev: None };
+        let c = wifi::LinkConf::on_ap(ocbm_link::LinkKey([0x51; 32]), wifi::Band::G24, None);
         wifi::store(Some(&c), wifi::LINK_FILE).unwrap();
         let mut d = td();
         d.wifi_apply(Some(Via::Usb), None, Instant::now(), true);
         assert!(!d.wifi.on && d.wifi.listener.is_none() && d.wifi.restart_when_idle, "the listener waits for the next start");
         // A band change on trial set up so: no trial in this start (it takes no Wi-Fi host); the next start's.
-        let on_trial = wifi::LinkConf { band: wifi::Band::G5, band_prev: Some(wifi::Band::G24), ..c.clone() };
+        let on_trial = wifi::LinkConf::on_ap(c.key.clone(), wifi::Band::G5, Some(wifi::Band::G24));
         wifi::store(Some(&on_trial), wifi::LINK_FILE).unwrap();
         let mut d = td();
         d.wifi_apply(Some(Via::Usb), Some(c.clone()), Instant::now(), true);

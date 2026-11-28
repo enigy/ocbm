@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # wifi_link_test.sh — radio_hal.sh's part of the Wi-Fi link (ADDENDUM 24 of the Wi-Fi link plan: mode ap, the head unit
-# on the adapter's own AP) and of M3's set-up network, on the host: which interface the AP takes, with no link and in
-# mode ap (the uAP beside the STA BSS, one interface, the 1 s wait for the pair), the link file read with no fork, what a
-# teardown downs (the AP's own interface, also once the link is removed), a session's teardown leaving mode ap's AP up,
-# wifi_ap_restart, the early 2 of wifi_ap_on, the band handed to the AP layer and the configuration written ahead only
-# for the AP's interface, and the set-up network's configuration (client isolation, its own pool, channel 6). A copy of
-# radio_hal.sh with /sys, the link file, hostapd.conf and /tmp moved into a scratch root, sourced for its functions (as
+# on the adapter's own AP; beside the hotspot mode's STA mode, whose cases are tools/wifi_sta_test.sh's) and of M3's
+# set-up network, on the host: which interface the AP takes, with no link, with a hotspot and in mode ap (the uAP beside
+# the STA BSS, one interface, the 1 s wait for the pair), the link file read with no fork, what a teardown downs (the
+# AP's own interface, also once the link is removed), a session's teardown leaving mode ap's AP up, wifi_ap_restart, the
+# early 2 of wifi_ap_on, the band handed to the AP layer and the configuration written ahead only for the AP's
+# interface, and the set-up network's configuration (client isolation, its own pool, channel 6). A copy of radio_hal.sh
+# with /sys, the link file, hostapd.conf and /tmp moved into a scratch root, sourced for its functions (as
 # tools/radio_ap_up_test.sh does), under every POSIX shell found (sh, dash), and BusyBox's by tools/busybox_suites.sh.
-# (The hotspot mode's station keeper and its suite, tools/wifi_sta_test.sh, were removed on 27 Nov 2026.)
 #
 #   tools/wifi_link_test.sh
 set -u
@@ -47,25 +47,25 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   : > "$R/calls"; hal "$R" "$sh" "${gr}link_ap; ap_iface >/dev/null; link_ap"
   check '[ ! -s "$R/calls" ]' "  and forks no grep doing it (the shell's own test of the link file first)"
   printf 'key=%s\n' "$KEY" > "$R/etc/ocbm/wifi_link"
-  check '[ "$(hal "$R" "$sh" "ap_iface")" = sta0 ] && ! hal "$R" "$sh" "link_ap"' \
-    "a link file of the retired hotspot mode, the key alone (no mode=ap): no link, the first interface"
+  check '[ "$(hal "$R" "$sh" "ap_iface")" = sta0 ] && ! hal "$R" "$sh" "link_ap" && ! hal "$R" "$sh" "sta_mode"' \
+    "the hotspot mode's key alone (no mode=ap, no hotspot): not mode ap, no station, the first interface"
   printf 'ssid_hex=6e6574\npsk=\n' >> "$R/etc/ocbm/wifi_link"
-  check '[ "$(hal "$R" "$sh" "ap_iface")" = sta0 ] && ! hal "$R" "$sh" "link_ap"' \
-    "  and a hotspot's (ssid_hex=, psk=): no link, the first interface"
+  check '[ "$(hal "$R" "$sh" "ap_iface")" = wlan0 ] && ! hal "$R" "$sh" "link_ap" && hal "$R" "$sh" "sta_mode"' \
+    "  and a hotspot's (ssid_hex=, psk=): STA mode, not mode ap; the AP on wlan0, the station's sta0 beside it"
   band() { hal "$R" "$sh" 'link_ap && echo "[$_lband]" || echo none'; }
-  aplink; check '[ "$(band)" = "[2.4]" ] && [ "$(hal "$R" "$sh" "ap_iface")" = wlan0 ] && [ "$(hal "$R" "$sh" "sta_bss_iface")" = sta0 ]' \
+  aplink; check '[ "$(band)" = "[2.4]" ] && [ "$(hal "$R" "$sh" "ap_iface")" = wlan0 ] && [ "$(hal "$R" "$sh" "sta_iface")" = sta0 ]' \
     "mode ap, no band line: 2.4 GHz, and the AP on the uAP interface wlan0 (the STA BSS sta0 idle)"
   aplink 5; check '[ "$(band)" = "[5]" ]' "  band=5: 5 GHz"
   : > "$R/calls"; hal "$R" "$sh" "${gr}link_ap"
   check '[ ! -s "$R/calls" ]' "  read with no fork"
   printf 'key=11\nmode=ap\n' > "$R/etc/ocbm/wifi_link"; check '[ "$(band)" = none ]' "  a file with no key of 64 hex: no mode ap"
   aplink 2.4; rm -rf "$R/sys/class/net/wlan0"
-  check '[ "$(hal "$R" "$sh" "ap_iface")" = sta0 ] && ! hal "$R" "$sh" "sta_bss_iface"' \
+  check '[ "$(hal "$R" "$sh" "ap_iface")" = sta0 ] && ! hal "$R" "$sh" "sta_iface"' \
     "mode ap with one wireless interface: the AP takes it"
-  st='log() { echo "log $*" >> "'"$R"'/calls"; }; pair_settle; echo "rc=$?"'
+  st='log() { echo "log $*" >> "'"$R"'/calls"; }; sta_settle; echo "rc=$?"'
   rm -f "$R/tmp/.radio_one_iface"; : > "$R/calls"; t0=$(date +%s)
-  check '[ "$(hal "$R" "$sh" "$st")" = rc=1 ] && [ -e "$R/tmp/.radio_one_iface" ] && grep -q "one wireless interface on this driver: mode ap.s AP takes it" "$R/calls"' \
-    "  the wait for its pair (pair_settle) ends once the driver's probe has settled, and marks it for the boot"
+  check '[ "$(hal "$R" "$sh" "$st")" = rc=1 ] && [ -e "$R/tmp/.radio_one_iface" ] && grep -q "one wireless interface on this driver: the AP takes it, and no station beside it" "$R/calls"' \
+    "  the wait for its pair (sta_settle) ends once the driver's probe has settled, and marks it for the boot"
   check '[ $(( $(date +%s) - t0 )) -le 3 ]' "  in about a second"
   : > "$R/calls"
   check '[ "$(hal "$R" "$sh" "$st")" = rc=1 ] && [ ! -s "$R/calls" ]' "  and at once after that, saying nothing"
@@ -85,6 +85,18 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   : > "$R/calls"; hal "$R" "$sh" "$off"
   check 'grep -qx "ifconfig wlan0 down" "$R/calls" && ! grep -q sta0 "$R/calls" && [ ! -e "$R/tmp/.radio_ap_link" ]' \
     "the link removed with mode ap's AP up (its mark): down on the interface it ran on (wlan0), not the first (sta0)"
+  printf 'interface=wlan0\nchannel=6\n' > "$R/etc/hostapd.conf"; echo "sta 6" > "$R/tmp/.radio_ap_link"
+  : > "$R/calls"; hal "$R" "$sh" "$off"
+  check 'grep -qx "ifconfig wlan0 down" "$R/calls" && ! grep -q sta0 "$R/calls" && [ ! -e "$R/tmp/.radio_ap_link" ]' \
+    "  and a hotspot's removed with STA mode's AP up on wlan0 (its mark, \"sta\"): down there too, not on sta0"
+  printf 'key=%s\nssid_hex=6e6574\npsk=\n' "$KEY" > "$R/etc/ocbm/wifi_link"; printf 'interface=wlan0\nchannel=6\n' > "$R/etc/hostapd.conf"
+  : > "$R/calls"; hal "$R" "$sh" "$off"
+  check 'grep -qx "ifconfig wlan0 down" "$R/calls" && ! grep -q sta0 "$R/calls"' \
+    "STA mode: a session's teardown downs the AP's wlan0, never the station's sta0 (no mode ap: the AP not kept)"
+  printf 'interface=sta0\nchannel=36\n' > "$R/etc/hostapd.conf"
+  : > "$R/calls"; hal "$R" "$sh" "$off"
+  check 'grep -qx "ifconfig sta0 0.0.0.0" "$R/calls" && ! grep -q "sta0 down" "$R/calls"' \
+    "  an AP raised on sta0 before the hotspot was set up: only its address goes, sta0 stays up for the station"
   aplink 2.4; printf 'interface=sta0\nchannel=36\n' > "$R/etc/hostapd.conf"
   : > "$R/calls"; hal "$R" "$sh" "_ap_force=1; $off"
   check 'grep -qx "ifconfig sta0 down" "$R/calls" && ! grep -q "ifconfig wlan0" "$R/calls"' \
@@ -147,7 +159,7 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   chmod 755 "$R/script/radio_ap_up.sh"
   echo "wlan0 CarLink-0a1b 192.168.43.1 36 0" > "$R/tmp/.radio_ap_prepared"; : > "$R/calls"
   hal "$R" "$sh" "${apoff}; ap_running() { [ -e '$R/up' ]; }; do_wifi_ap_on; echo \"rc=\$?\" >> '$R/calls'"
-  check 'grep -qx "ap_up wlan0 band=\[2.4\] channel=\[none\] AP" "$R/calls" && grep -qx "rc=0" "$R/calls"' \
+  check 'grep -qx "ap_up wlan0 band=\[2.4\] channel=\[\] AP" "$R/calls" && grep -qx "rc=0" "$R/calls"' \
     "  the configuration written ahead for wlan0: launched, the band handed to the AP layer (and no station's channel)"
   echo "sta0 CarLink-0a1b 192.168.43.1 36 0" > "$R/tmp/.radio_ap_prepared"; rm -f "$R/up"; : > "$R/calls"
   hal "$R" "$sh" "${apoff}; caps() { return 3; }; ap_running() { [ -e '$R/up' ]; }; do_wifi_ap_on >/dev/null; echo \"rc=\$?\" >> '$R/calls'"
@@ -155,13 +167,17 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
     "  one written ahead for sta0: not taken (the AP's interface is wlan0)"
   rm -f "$R/etc/ocbm/wifi_link"; rm -f "$R/up"; : > "$R/calls"
   hal "$R" "$sh" "${apoff}; ap_running() { [ -e '$R/up' ]; }; do_wifi_ap_on; echo \"rc=\$?\" >> '$R/calls'"
-  check 'grep -qx "ap_up sta0 band=\[\] channel=\[none\] AP" "$R/calls" && grep -qx "rc=0" "$R/calls"' \
-    "  no link: the configuration written ahead for sta0 launched as in 2.7.1, no band"
+  check 'grep -qx "ap_up sta0 band=\[\] channel=\[\] AP" "$R/calls" && grep -qx "rc=0" "$R/calls"' \
+    "  no link: the configuration written ahead for sta0 launched as in 2.7.1, no band, no channel to follow"
   rm -f "$R/tmp/.radio_ap_prepared" "$R/tmp/.radio_ap_link" "$R/up"
 done
-# The seam and the payload carry nothing of the retired hotspot mode's station.
-check '! grep -q -e wifi_sta_up -e sta_channel -e RADIO_AP_CHANNEL -e "ocbmd wpa" -e bench_sta_ "$REPO/ccpa/rootfs/script/radio_hal.sh" "$REPO/ccpa/rootfs/script/radio_ap_up.sh"' \
-  "radio_hal.sh and radio_ap_up.sh: no station verb, channel to follow, supplicant client or station bench lever"
-check '[ ! -e "$REPO/ccpa/rootfs/script/wifi_sta.sh" ] && [ ! -e "$REPO/ccpa/rootfs/script/wifi_sta_dhcp.sh" ] && ! bash "$REPO/tools/make_ocbm_installer.sh" --list | grep -q -e wpa -e wifi_sta' \
-  "no station keeper, DHCP hook or supplicant in the tree or the payload"
+# Round 3 (28 Nov 2026): the hotspot mode's station back in the seam, the AP layer and the payload; none of round 1's
+# bench levers for it (the module's words and patch, the join's switches, the keeper's debug mask and miss count).
+SCR="$REPO/ccpa/rootfs/script"
+check 'grep -q "^do_wifi_sta_up()" "$SCR/radio_hal.sh" && grep -q "^sta_channel()" "$SCR/radio_hal.sh" && grep -q "^ap_follow()" "$SCR/radio_ap_up.sh" && grep -q "^ap_join()" "$SCR/radio_ap_up.sh"' \
+  "radio_hal.sh and radio_ap_up.sh: the station's verb and its channel to follow, back"
+check '! grep -q -e "bench_sta_" -e "bench sta_" -e "^bench()" -e "^bench_load()" -e "^drv_patch()" -e "^drvdbg()" "$SCR/radio_hal.sh" "$SCR/radio_ap_up.sh" "$SCR/wifi_sta.sh"' \
+  "  and none of round 1's station bench levers"
+check '[ -e "$SCR/wifi_sta.sh" ] && [ -e "$SCR/wifi_sta_dhcp.sh" ] && WPA_INSTALL_DIR="$T/no_such_wpa_install" bash "$REPO/tools/make_ocbm_installer.sh" --list | grep -qx script/wifi_sta.sh' \
+  "the station keeper and its DHCP hook in the tree and in the payload again"
 [ "$fails" -eq 0 ] && echo "wifi_link_test: all passed" || { echo "wifi_link_test: $fails FAILED"; exit 1; }

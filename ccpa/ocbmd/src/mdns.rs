@@ -1,9 +1,10 @@
 //! The Wi-Fi link's discovery: a minimal mDNS / DNS-SD responder for `_ocbm._tcp`, on the listener's interface only
-//! (the adapter's own AP, mode `ap`).
+//! (the station's, on the phone's hotspot; the adapter's own AP in mode `ap`).
 //!
-//! The head unit's first way to the box is the AP's DHCP server address; this is the second, the standard one
-//! (Android's `NsdManager`, `dns-sd -B _ocbm._tcp` on a Mac). The record set, `<name>` being the box's name
-//! (CarLink-xxxx, the one its AP and Bluetooth carry):
+//! On the phone's hotspot the box's address comes from DHCP, so a host finds it the standard way (Android's
+//! `NsdManager`, `dns-sd -B _ocbm._tcp` on a Mac); in mode `ap` the head unit's first way to the box is the AP's DHCP
+//! server address and this is the second. The record set, `<name>` being the box's name (CarLink-xxxx, the one its AP
+//! and Bluetooth carry):
 //!
 //! ```text
 //!   _services._dns-sd._udp.local  PTR  _ocbm._tcp.local
@@ -29,10 +30,11 @@
 //! reaches both. It joins the group on the listener's address only, sends there only (replies go from the address the
 //! route picks: a socket bound to a group address has no source address of its own), and on Linux sets
 //! IP_MULTICAST_ALL to 0 so it hears only the groups it joined itself (by default a Linux socket hears a group joined
-//! by ANY socket on ANY interface). A query from outside the listener's subnet is not answered.
+//! by ANY socket on ANY interface, the AP's included). A query from outside the listener's subnet is not answered. So
+//! in the hotspot mode nothing of `_ocbm._tcp` reaches the phone on the box's own AP.
 //!
-//! The listener's address is the AP's own (ADDENDUM 24), so the advert runs on the AP's interface and subnet, where
-//! the head unit is. The phone on that AP hears it too: `id` says nothing about the key.
+//! MODE `ap` (ADDENDUM 24): the listener's address is the AP's own, so the advert runs on the AP's interface and
+//! subnet, where the head unit is. The phone on that AP hears it too: `id` says nothing about the key.
 
 use crate::wifi::Shared;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -262,7 +264,7 @@ fn run(shared: &Shared) {
     let mut last_answer = Instant::now() - Duration::from_secs(10);
     let mut last_announce = Instant::now();
     while !shared.stop.load(Ordering::Acquire) {
-        // Follow the listener: its address is the advert's (none until the AP serves).
+        // Follow the listener: its address is the advert's (none until the station has one, or the AP serves).
         let want = match (shared.bound(), shared.key()) {
             (Some(a), Some(k)) => Some(Advert { name: box_name(), addr: *a.ip(), port: a.port(), id: ocbm_link::box_id(&k) }),
             _ => None,
