@@ -71,7 +71,7 @@ START_QUIET=40          # s: the longest a CarPlay start keeps the keeper from s
 FIND_EVERY=60           # s: a look while a session runs on the AP and the station is not joined
 PARKED_FIND=20          # s: the same while the adapter's own session has no host (its video parked)
 IDLE_FIND=30            # s: a look while no AP is up and the station is not joined
-RESTART_AFTER=300       # s without joining (not paused): the supplicant starts afresh
+RESTART_AFTER=300       # s not joined, free to join (from its start or a pause's end): the supplicant starts afresh
 MISS_GUARD=3            # unanswered authentications in a row after which no join is tried while the AP runs
 AP_FREQS=2412-2462,5180-5240,5745-5825   # the channels an AP may use (ap_may_use), as SCAN's freq= ranges
 
@@ -95,8 +95,9 @@ stop_pidfile() {  # $1 pid file: SIGTERM, up to 2 s, then SIGKILL
   rm -f "$1"
 }
 IF=""
-# The supplicant and its monitor (a new supplicant gets a new one at once).
-stop_wpa() { stop_pidfile "$EV_PID"; stop_pidfile "$WPA_PID"; ev_next=0; }
+# The supplicant and its monitor (a new supplicant gets a new one at once); the next start at once (the 30 s between
+# starts, and their line, are for one that does not start or does not stay).
+stop_wpa() { stop_pidfile "$EV_PID"; stop_pidfile "$WPA_PID"; ev_next=0; wpa_next=0; }
 cleanup() {
   stop_pidfile "$DHCP_PID"
   stop_wpa
@@ -343,7 +344,9 @@ while :; do
         _w=$((_w + 1)); sleep 0.1
       done
     fi
-    paused=0; looked=0
+    # The restart's clock (RESTART_AFTER, below) starts here (empty while joined: the leave sets it); no wait before it
+    # counts (28 Nov bench: 22 min waiting for the AP on sta0 taken for 300 s not joined at this start's first pass).
+    paused=0; looked=0; [ -n "$down_since" ] && down_since=$now
   fi
   if ! pid_of "$WPA_PID" >/dev/null; then
     [ "$wpa_down" = 1 ] || log "the supplicant did not start, or did not stay (/tmp/wifi_sta.log): again every 30 s"
@@ -403,8 +406,13 @@ while :; do
     misses=0; read -r misses 2>/dev/null <"$MISSES"; case $misses in ''|*[!0-9]*) misses=0 ;; esac
     guard=$MISS_GUARD
     # The first look at this supplicant's start: no AP up, and no host but the adapter's own session (a USB host's
-    # start is never held up by a scan).
-    [ "$looked" = 0 ] && [ "$up" = 0 ] && [ "$hold" = 0 ] && { [ "$hp" != 1 ] || [ "$parked" = 1 ]; } && first_look
+    # start is never held up by a scan). Joined by the time its state is read again (the supplicant joins on what it
+    # hears meanwhile; 28 Nov bench: a join begun in the look, done 0.1 s after it): the next pass takes the join, and
+    # nothing below may pause or restart it.
+    if [ "$looked" = 0 ] && [ "$up" = 0 ] && [ "$hold" = 0 ] && { [ "$hp" != 1 ] || [ "$parked" = 1 ]; }; then
+      first_look
+      [ "$wstate" = COMPLETED ] && { [ -n "${WIFI_STA_ONCE:-}" ] && exit 0; sleep "$TICK"; continue; }
+    fi
     publish joining 0
     if [ "$up" = 1 ] || [ "$hp" = 1 ]; then [ -n "$ap_since" ] || ap_since=$now; else ap_since=""; fi
     starting=0; [ -n "$ap_since" ] && [ "$healthy" != 1 ] && [ $((now - ap_since)) -lt "$START_QUIET" ] && starting=1
@@ -454,8 +462,10 @@ while :; do
         last_find=$now; find_now "$AP_FREQS"; publish joining 0
       fi
     fi
-    # Stuck where it does not leave by itself (a hotspot back on another channel, say): start afresh, not paused.
-    if [ "$paused" = 0 ] && ! in_join && [ $((now - down_since)) -ge "$RESTART_AFTER" ]; then
+    # Stuck where it does not leave by itself (a hotspot back on another channel, say): start afresh, the clock running
+    # only while it may join (from its start, above, and each pause's end), never over a join under way.
+    if [ "$paused" = 1 ]; then down_since=$now
+    elif ! in_join && [ $((now - down_since)) -ge "$RESTART_AFTER" ]; then
       log "$IF not joined for ${RESTART_AFTER} s: the supplicant starts afresh"
       stop_wpa; down_since=$now
     fi

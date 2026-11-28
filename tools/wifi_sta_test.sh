@@ -6,9 +6,11 @@
 # publishes, the channel it keeps, the mismatch line, the scans around a CarPlay start (none while the phone joins the
 # AP, the AP's channel and a look a minute once the session runs), the first look and the adapter's own session's
 # (ADDENDUM 9), the hotspot's kept address, the supplicant's monitor, the channel plan in place (SET_NETWORK), the
-# retry of a held-back network, no pause or restart over a join, the station's own address, a start whose pid file
-# comes after its socket (ADDENDUM 11), its waits (no supplicant, one interface, an AP on the station's interface, the
-# seam's wlan lock), the 2.4 GHz fix before each supplicant start (`ocbmd edmac`, ADDENDUM 29), and its clean stop;
+# retry of a held-back network, no pause or restart over a join, the restart's clock (from the supplicant's start and
+# each pause's end; a join made in a look kept; the next start at once after a stop of its own: round 3b), the
+# station's own address, a start whose pid file comes after its socket (ADDENDUM 11), its waits (no supplicant, one
+# interface, an AP on the station's interface, the seam's wlan lock), the 2.4 GHz fix before each supplicant start
+# (`ocbmd edmac`, ADDENDUM 29), and its clean stop;
 # and radio_hal.sh's STA mode (mode ap and M3's set-up network are tools/wifi_link_test.sh's). Under every POSIX shell
 # found (sh, dash), and BusyBox's by tools/busybox_suites.sh.
 #
@@ -56,8 +58,10 @@ case "$1" in
   status) cat "$STUB_R/wpa_status" 2>/dev/null ;;
   # A look (ADDENDUM 9, 11): what the scratch wpa_find file says it heard, else nothing. It and list_networks note the
   # request only once their file is read, so a case that changes the file after seeing the note never races the read
-  # (ADDENDUM 12: a check that flaked once in 8 runs).
-  find) o=$(cat "$STUB_R/wpa_find" 2>/dev/null || echo "seen 0"); echo "wpa $iface $*" >> "$STUB_R/calls"; echo "$o" ;;
+  # (ADDENDUM 12: a check that flaked once in 8 runs). A join the supplicant makes while a look runs (round 3b, the 28
+  # Nov bench): the scratch wpa_find_joins file, once, is the status after it.
+  find) o=$(cat "$STUB_R/wpa_find" 2>/dev/null || echo "seen 0"); echo "wpa $iface $*" >> "$STUB_R/calls"
+        [ -e "$STUB_R/wpa_find_joins" ] && mv -f "$STUB_R/wpa_find_joins" "$STUB_R/wpa_status"; echo "$o" ;;
   list_networks) o=$(cat "$STUB_R/wpa_networks" 2>/dev/null); echo "wpa $iface $*" >> "$STUB_R/calls"; echo "$o" ;;
   # The supplicant's monitor (ADDENDUM 11): the scratch wpa_events file's lines, as the real one prints them.
   events) echo "wpa $iface $*" >> "$STUB_R/calls"; cat "$STUB_R/wpa_events" 2>/dev/null ;;
@@ -369,17 +373,92 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check 'grep -q "wpa sta0 disconnect" "$R/calls"' "  the join over (not joined): the pause"
   kill "$BG"; wait "$BG" 2>/dev/null; BG=""
 
-  # The supplicant's restart after 300 s not joined waits for a join under way; then it restarts.
+  # The supplicant's restart after 300 s not joined waits for a join under way; then it restarts. (Its first look is
+  # waited for: the first search says no "looking for the hotspot", a wait for which ran out its 10 s until round 3b.)
   R="$T/rs"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=SCANNING\n' > "$R/wpa_status"
   env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
     "$sh" "$KEEPER" >/dev/null 2>&1 &
   BG=$!
-  n=0; while [ "$n" -lt 100 ] && ! grep -q "looking for the hotspot" "$R/tmp/box.log" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "^wpa sta0 find" "$R/calls" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
   printf 'wpa_state=AUTHENTICATING\n' > "$R/wpa_status"; sleep 0.5; uptime_at "$R" 401; sleep 0.8
   check '! grep -q "not joined for 300 s" "$R/tmp/box.log"' "300 s not joined, a join under way: no restart over it"
   printf 'wpa_state=SCANNING\n' > "$R/wpa_status"
   n=0; while [ "$n" -lt 100 ] && ! grep -q "not joined for 300 s" "$R/tmp/box.log"; do n=$((n + 1)); sleep 0.1; done
   check 'grep -q "not joined for 300 s: the supplicant starts afresh" "$R/tmp/box.log"' "  the join over: the restart"
+  kill "$BG"; wait "$BG" 2>/dev/null; BG=""
+
+  # Round 3b, the 28 Nov bench: a keeper started at a set-up while the AP raised before it still ran on sta0 waited 22
+  # min for it to go. The first pass after its supplicant's start took that wait for 300 s not joined and restarted
+  # the supplicant over the join its first look had just seen made, and the 30 s between starts held the next one
+  # ("did not start, or did not stay"). The restart's clock starts with the supplicant; a join made in the look stays.
+  R="$T/b3"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=SCANNING\n' > "$R/wpa_status"; echo 6 > "$R/etc/ocbm/wifi_link_channel"
+  printf 'interface=sta0\nchannel=6\nhw_mode=g\n' > "$R/etc/hostapd.conf"; : > "$R/hostapd.running"
+  printf 'seen 6 -31\n' > "$R/wpa_find"; printf 'wpa_state=COMPLETED\nfreq=2437\n' > "$R/wpa_find_joins"
+  env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+    "$sh" "$KEEPER" >/dev/null 2>&1 &
+  BG=$!
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "the AP runs on sta0" "$R/tmp/box.log" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  uptime_at "$R" 1448; sleep 0.6; rm -f "$R/hostapd.running"
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "sta0 joined the hotspot" "$R/tmp/box.log"; do n=$((n + 1)); sleep 0.1; done
+  sleep 0.6
+  check 'grep -q "the AP runs on sta0" "$R/tmp/box.log" && grep -q "sta0 joined the hotspot on channel 6" "$R/tmp/box.log" && [ "$(grep -c "^wpa_supplicant" "$R/calls")" = 1 ]' \
+    "the AP on sta0 gone 22 min after the keeper's start, joined during the first look: kept (one supplicant start)"
+  check 'grep -q "the hotspot heard on channel 6 (-31 dBm)" "$R/tmp/box.log" && ! grep -q -e "not joined for 300 s" -e "did not start" "$R/tmp/box.log" && ! grep -q "^wpa sta0 disconnect" "$R/calls"' \
+    "  no restart, no pause, no failed start said over it"
+  kill "$BG"; wait "$BG" 2>/dev/null; BG=""
+  # The same wait, the join seconds after the start's first passes (not in the look): no restart at those either.
+  R="$T/b3s"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=SCANNING\n' > "$R/wpa_status"
+  printf 'interface=sta0\nchannel=6\nhw_mode=g\n' > "$R/etc/hostapd.conf"; : > "$R/hostapd.running"
+  env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+    "$sh" "$KEEPER" >/dev/null 2>&1 &
+  BG=$!
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "the AP runs on sta0" "$R/tmp/box.log" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  uptime_at "$R" 1448; sleep 0.6; rm -f "$R/hostapd.running"
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "^wpa sta0 find" "$R/calls" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  sleep 0.8
+  check '! grep -q "not joined for 300 s" "$R/tmp/box.log" && [ "$(grep -c "^wpa_supplicant" "$R/calls")" = 1 ]' \
+    "  the join not made yet at the start's first passes: no restart there"
+  printf 'wpa_state=COMPLETED\nfreq=2437\n' > "$R/wpa_status"
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "sta0 joined the hotspot on channel 6" "$R/tmp/box.log"; do n=$((n + 1)); sleep 0.1; done
+  check 'grep -q "sta0 joined the hotspot on channel 6" "$R/tmp/box.log" && [ "$(grep -c "^wpa_supplicant" "$R/calls")" = 1 ]' \
+    "  and the join seconds later kept"
+  kill "$BG"; wait "$BG" 2>/dev/null; BG=""
+  # The clock counts only time the supplicant is free to join: a pause (here the guard's, 3 unanswered authentications
+  # while the AP runs) starts it again at its end.
+  R="$T/rp"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=SCANNING\n' > "$R/wpa_status"
+  env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+    "$sh" "$KEEPER" >/dev/null 2>&1 &
+  BG=$!
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "^wpa sta0 find" "$R/calls" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  uptime_at "$R" 300; sleep 0.6
+  echo 1 > "$R/tmp/session_healthy"; echo 3 > "$R/tmp/wifi_sta_misses"; : > "$R/hostapd.running"
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "^wpa sta0 disconnect" "$R/calls"; do n=$((n + 1)); sleep 0.1; done
+  uptime_at "$R" 600; sleep 0.6; rm -f "$R/hostapd.running"
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "^wpa sta0 reconnect" "$R/calls"; do n=$((n + 1)); sleep 0.1; done
+  sleep 0.6
+  check 'grep -q "^wpa sta0 reconnect" "$R/calls" && ! grep -q "not joined for 300 s" "$R/tmp/box.log"' \
+    "500 s not joined, the last 300 held still (the guard while the AP ran): no restart at the pause's end"
+  uptime_at "$R" 899; sleep 0.8
+  check '! grep -q "not joined for 300 s" "$R/tmp/box.log"' "  299 s free to join since: none yet"
+  uptime_at "$R" 901
+  n=0; while [ "$n" -lt 100 ] && [ "$(grep -c "^wpa_supplicant" "$R/calls")" -lt 2 ]; do n=$((n + 1)); sleep 0.1; done
+  check 'grep -q "not joined for 300 s: the supplicant starts afresh" "$R/tmp/box.log" && [ "$(grep -c "starting the supplicant on sta0" "$R/tmp/box.log")" = 2 ] && ! grep -q "did not start" "$R/tmp/box.log"' \
+    "  300 s: the restart, the new supplicant at once, said as a start"
+  kill "$BG"; wait "$BG" 2>/dev/null; BG=""
+  # A stop of the keeper's own never waits out the 30 s between starts: the station's interface gone and back (a
+  # driver load) 10 s after the start: the supplicant again at once, said as a start (before: "did not start").
+  R="$T/ig"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=SCANNING\n' > "$R/wpa_status"
+  env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+    "$sh" "$KEEPER" >/dev/null 2>&1 &
+  BG=$!
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "^wpa sta0 find" "$R/calls" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  uptime_at "$R" 110; rm -rf "$R/sys/class/net/sta0"
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "sta0 is gone" "$R/tmp/box.log"; do n=$((n + 1)); sleep 0.1; done
+  mkdir -p "$R/sys/class/net/sta0/wireless"
+  n=0; while [ "$n" -lt 100 ] && [ "$(grep -c "^wpa_supplicant" "$R/calls")" -lt 2 ]; do n=$((n + 1)); sleep 0.1; done
+  sleep 0.4
+  check '[ "$(grep -c "^wpa_supplicant" "$R/calls")" = 2 ] && [ "$(grep -c "starting the supplicant on sta0" "$R/tmp/box.log")" = 2 ] && ! grep -q "did not start" "$R/tmp/box.log"' \
+    "the station's interface gone and back 10 s after the start: the supplicant again at once, said as a start"
   kill "$BG"; wait "$BG" 2>/dev/null; BG=""
 
   # ADDENDUM 13: hostapd starting, the station held still by the AP layer (radio_ap_up.sh's mark, its live pid): no look,
