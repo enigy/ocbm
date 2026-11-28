@@ -23,6 +23,9 @@
 # starting (radio_ap_up.sh's AP_START), no scan and no join; after MISS_GUARD unanswered authentications in a row, none
 # while the AP runs (ADDENDUM 15: they reset no radio on this firmware, so the guard only spares the AP's phone the
 # station's tries). The AP follows the station's channel at its start; nothing moves an AP under a host.
+# THE 2.4 GHZ FIX (ADDENDUM 29, 28 Nov 2026): the IW416's firmware kept its energy detect on at 2.4 GHz and read every
+# 2.4 GHz channel busy, so no 2.4 GHz join worked; before each supplicant start `ocbmd edmac` turns it off through the
+# station's interface, once per driver load (edmac_off; radio_ap_up.sh does the same before a 2.4 GHz AP starts).
 #
 # /etc/ocbm/wifi_link (ocbmd's, 0600): key=, ssid_hex= (the name in hex), psk= (64 hex digits, the PBKDF2 hash; or the
 # passphrase; or empty: open). Beside it, written when they change (0600, never logged): the hotspot's last channel
@@ -252,7 +255,17 @@ watch_events() {
   ( ocbmd wpa -p "$CTRL" "$IF" events 0 "$MISSES" >> "$BOXLOG" 2>/dev/null </dev/null & echo $! > "$EV_PID" )
 }
 ap_starting() { _as=""; read -r _as 2>/dev/null <"$AP_START" && [ -n "$_as" ] && kill -0 "$_as" 2>/dev/null; }
+# The Wi-Fi link's 2.4 GHz fix (ADDENDUM 29, 28 Nov 2026; ocbmd src/edmac.rs): before each supplicant start, the radio
+# firmware's energy detect off through the station's interface (up by then): `ocbmd edmac`, NXP's moal driver only
+# (/proc/mwlan), once per driver load (it says nothing when it went already), its one line in the box log; a failure is
+# said and is not fatal (the station then joins as the firmware lets it). The keeper runs only with a hotspot set up.
 # (Round 1's bench switches here, sta_drvdbg and sta_miss_guard, are gone since 28 Nov 2026.)
+edmac_off() {
+  [ -d "$R/proc/mwlan" ] || return 0
+  _edo=$(ocbmd edmac "$IF" 2>&1)
+  [ -n "$_edo" ] && log "$_edo"
+  return 0
+}
 
 log "keeping the station on the hotspot set up in $CONF"
 mkdir -p "$CTRL" "$R/var/run" 2>/dev/null
@@ -319,6 +332,7 @@ while :; do
       write_conf "" "$_lf"
     fi
     ifconfig "$IF" 0.0.0.0 up 2>/dev/null
+    edmac_off
     stop_pidfile "$EV_PID"; ev_next=0   # a monitor of the one before, if it is still there
     [ "$wpa_down" = 1 ] || log "starting the supplicant on $IF"
     if "$WPA" -B -P "$WPA_PID" -D nl80211,wext -i "$IF" -c "$WPACONF" >> "$WPALOG" 2>&1; then

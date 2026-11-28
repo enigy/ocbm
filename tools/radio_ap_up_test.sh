@@ -119,8 +119,9 @@ EOF
 cat > "$S/hostapd" <<EOF
 #!/bin/sh
 # A stand-in hostapd: its pid for pidof, its AP-ENABLED half a second in (its stdout is the box log), then running. It
-# notes the configuration it was given, and refuses at once one on the channel $S/refuse names (ADDENDUM 6).
-echo "\$1" >> "$S/hostapd.confs"
+# notes the configuration it was given (in $S/order too, beside ocbmd edmac's), and refuses at once one on the channel
+# $S/refuse names (ADDENDUM 6).
+echo "\$1" >> "$S/hostapd.confs"; echo "hostapd \$1" >> "$S/order"
 grep -qx "channel=\$(cat "$S/refuse" 2>/dev/null)" "\$1" 2>/dev/null && { echo "Could not set channel for kernel driver"; exit 1; }
 echo \$\$ > "$S/hostapd.pid"
 sleep 0.5; echo "sta0: AP-ENABLED "
@@ -135,6 +136,17 @@ mkdir -p "\$AP_PROC/\$\$"; echo "\$\$ (busybox) S 1 \$\$" > "\$AP_PROC/\$\$/stat
 if [ -n "\${OLD_DHCP:-}" ] && kill -0 "\$OLD_DHCP" 2>/dev/null; then echo "old there"; else echo "old gone"; fi > "$S/udhcpd.start"
 [ -e "$S/udhcpd.exit" ] && { echo "\$\$ (busybox) Z 1 \$\$" > "\$AP_PROC/\$\$/stat"; exit 1; }
 while :; do sleep 0.1; done
+EOF
+cat > "$S/ocbmd" <<EOF
+#!/bin/sh
+# ocbmd edmac IFACE (ocbmd src/edmac.rs, ADDENDUM 29): noted in $S/order; its one line as the real one says it, or with
+# $S/edmac.fail there the firmware's refusal, exit 1.
+[ "\$1" = edmac ] || exit 2
+echo "edmac \$2" >> "$S/order"
+if [ -e "$S/edmac.fail" ]; then
+  echo "2.4 GHz fix: \$2: energy detect NOT off (EDMAC_CFG 0x0130): firmware result 2 (not supported); non-fatal, 2.4 GHz as the firmware has it"; exit 1
+fi
+echo "2.4 GHz fix: \$2: energy detect off (EDMAC_CFG 0x0130, all fields 0): firmware result 0 (ok), until the driver loads again"
 EOF
 cat > "$S/ps" <<EOF
 #!/bin/sh
@@ -595,6 +607,51 @@ EOF
   check '[ "$(cat "$R.rc")" = 0 ] && [ ! -e "$R/tmp/.radio_ap_link" ] && [ ! -e "$R/tmp/hostapd_session.conf" ] && [ "$(cat "$S/hostapd.confs")" = "$R/etc/hostapd.conf" ]' \
     "the link removed (no band): hostapd.conf as before, an earlier mode-ap AP's mark and session configuration gone"
   ended; rm -f "$S/hostapd.confs"
+
+  # ---- the Wi-Fi link's 2.4 GHz fix (ADDENDUM 29, 28 Nov 2026): `ocbmd edmac` just before hostapd starts on a 2.4 GHz
+  # channel, through the AP's interface, only with a link set up and NXP's moal driver (/proc/mwlan); its line said; a
+  # failure stops nothing. No link, 5 GHz, or another driver: no ocbmd run at all.
+  echo "== $sh: the 2.4 GHz fix: ocbmd edmac just before a 2.4 GHz hostapd, with a link and moal only"
+  R="$T/ap/$TAG"; adapter "$R"; mkdir -p "$R/sys/class/net/sta0/wireless" "$R/proc/mwlan/adapter0/sta0"
+  standins_ended; ended; rm -f "$S"/if.* "$S/udhcpd.exit" "$S/ps.extra" "$S/hostapd.confs" "$S/refuse" "$S/order" "$S/edmac.fail"
+  order() { tr '\n' ';' < "$S/order" 2>/dev/null; }
+  K=$(printf '11%.0s' $(seq 32))
+  BAND=2.4; start_ap "$sh"; unset BAND
+  check '[ "$(cat "$R.rc")" = 0 ] && [ "$(order)" = "hostapd $R/tmp/hostapd_session.conf;" ]' \
+    "no link file: no ocbmd edmac, even on 2.4 GHz (the released radio as it was)"
+  ended; rm -f "$S/order"; printf 'key=%s\nmode=ap\nband=2.4\n' "$K" > "$R/etc/ocbm/wifi_link"
+  BAND=2.4; start_ap "$sh"; unset BAND
+  check '[ "$(cat "$R.rc")" = 0 ] && [ "$(order)" = "edmac sta0;hostapd $R/tmp/hostapd_session.conf;" ]' \
+    "mode ap on 2.4 GHz: ocbmd edmac through the AP's interface, then hostapd"
+  check 'grep -qF "[radio_ap_up] 2.4 GHz fix: sta0: energy detect off (EDMAC_CFG 0x0130, all fields 0): firmware result 0 (ok)" "$R/tmp/box.log" && grep -qF "2.4 GHz fix: sta0: energy detect off" "$R.out"' \
+    "  its line said, in the box log too"
+  ended; rm -f "$S/order"; BAND=5; start_ap "$sh"; unset BAND
+  check '[ "$(cat "$R.rc")" = 0 ] && [ "$(order)" = "hostapd $R/etc/hostapd.conf;" ]' "mode ap on 5 GHz (36): no edmac"
+  ended; rm -f "$S/order"; printf 'key=%s\nssid_hex=6e6574\npsk=\n' "$K" > "$R/etc/ocbm/wifi_link"
+  FOLLOW=6; start_ap "$sh"; unset FOLLOW
+  check '[ "$(cat "$R.rc")" = 0 ] && [ "$(order)" = "edmac sta0;hostapd $R/tmp/hostapd_session.conf;" ]' \
+    "STA mode, the station on 6: edmac, then hostapd on 6"
+  check '[ "$(cat "$R/tmp/.radio_ap_link")" = "sta 6" ]' "  its mark says STA mode's AP (no band: never a trial's), for the seam's teardown"
+  ended; rm -f "$S/order"; FOLLOW=149; start_ap "$sh"; unset FOLLOW
+  check '[ "$(order)" = "hostapd $R/tmp/hostapd_session.conf;" ]' "  the station on 149: no edmac"
+  ended; rm -f "$S/order"; FOLLOW=0; start_ap "$sh"; unset FOLLOW
+  check '[ "$(order)" = "hostapd $R/etc/hostapd.conf;" ]' "  not on the hotspot, the AP on its own 36: no edmac (the keeper sends it before its supplicant)"
+  ended; rm -f "$S/order"; : > "$S/edmac.fail"; FOLLOW=6; start_ap "$sh"; unset FOLLOW
+  check '[ "$(cat "$R.rc")" = 0 ] && [ "$(order)" = "edmac sta0;hostapd $R/tmp/hostapd_session.conf;" ] && grep -qF "energy detect NOT off (EDMAC_CFG 0x0130): firmware result 2 (not supported); non-fatal" "$R/tmp/box.log" && grep -q "AP up: .* ch=6 " "$R.out"' \
+    "the firmware refusing it: said, and the AP comes up all the same"
+  ended; rm -f "$S/order" "$S/edmac.fail"; mv "$R/proc/mwlan" "$R/proc/mwlan.x"; FOLLOW=6; start_ap "$sh"; unset FOLLOW
+  check '[ "$(cat "$R.rc")" = 0 ] && [ "$(order)" = "hostapd $R/tmp/hostapd_session.conf;" ]' "another driver (no /proc/mwlan): no ocbmd run"
+  ended; rm -f "$S/order"; mv "$R/proc/mwlan.x" "$R/proc/mwlan"
+  # A refusal's fallback onto a 2.4 GHz own channel (the vendor's /etc/wifi_use_24G: 6): edmac before that launch.
+  : > "$R/etc/wifi_use_24G"; printf 'key=%s\nmode=ap\nband=5\n' "$K" > "$R/etc/ocbm/wifi_link"; echo 36 > "$S/refuse"
+  BAND=5; start_ap "$sh"; unset BAND
+  check '[ "$(cat "$R.rc")" = 0 ] && [ "$(order)" = "hostapd $R/tmp/hostapd_session.conf;edmac sta0;hostapd $R/etc/hostapd.conf;" ] && grep -q "AP up: .* ch=6 " "$R.out"' \
+    "  5 GHz refused (36), the AP's own 6: edmac just before the fallback's hostapd"
+  ended; rm -f "$S/order" "$S/refuse" "$S/hostapd.confs" "$R/etc/wifi_use_24G" "$R/etc/ocbm/wifi_link"
+  fork='grep() { echo grep >> "'"$R"'/calls"; command grep "$@"; }; ocbmd() { echo ocbmd >> "'"$R"'/calls"; }; '
+  : > "$R/calls"
+  env RADIO_AP_UP_FUNCS=1 AP_ROOT="$R" "$sh" -c "${fork}"'. "$1"; edmac_off sta0 6; edmac_off sta0 36' sh "$AP" 2>/dev/null
+  check '[ ! -s "$R/calls" ]' "  with no link: edmac_off forks nothing (the shell's own test of the file first)"
 
   # do_wifi_ap_off itself, its commands stood in for (the second review, item 5): the AP's server seen gone before it
   # returns, so that a teardown which killed and went on (2.6.1's) fails here.

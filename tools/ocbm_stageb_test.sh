@@ -347,6 +347,9 @@ echo 40 > '$d/run/ocbmd_heard'; exit 1"
   selftest PROC="$d/proc"; rc=$?
   check '[ $rc = 1 ] && tail -1 "$d/st.out" | grep -q "ocbmd is not running$"' \
     "an ocbmd wpa run (the keeper's monitor) is not the daemon"
+  printf 'ocbmd\0edmac\0wlan0\0' > "$d/proc/$ocbmd_pid/cmdline"; selftest PROC="$d/proc"; rc=$?
+  check '[ $rc = 1 ] && tail -1 "$d/st.out" | grep -q "ocbmd is not running$"' \
+    "  nor an ocbmd edmac run (the radio scripts' 2.4 GHz fix, ADDENDUM 29)"
   printf '/usr/sbin/ocbmd\0' > "$d/proc/$ocbmd_pid/cmdline"; selftest PROC="$d/proc"; rc=$?
   check '[ $rc = 0 ] && [ "$(tail -1 "$d/st.out")" = "PASSED in 0 s" ]' "  the daemon itself is"
   rm -rf "$d/proc"

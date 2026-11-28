@@ -43,10 +43,11 @@ node_ok() { [ -e "$DEVDIR/usb_accessory" ]; }
 # it matches all of argv[0], so it never sees an ocbmd started as /usr/sbin/ocbmd (factory bench,
 # 2026-10-28: a healthy trial reverted). pgrep -x is for hosts without pidof (macOS, the tests).
 # Left out by their command line: the Wi-Fi link keeper's `ocbmd wpa` runs, one of which (its supplicant's monitor)
-# lives as long as the supplicant (ADDENDUM 11, 25 Nov 2026); it is no daemon.
+# lives as long as the supplicant (ADDENDUM 11, 25 Nov 2026), and the radio scripts' short `ocbmd edmac` runs (ADDENDUM
+# 29, 28 Nov 2026); they are no daemon.
 ocbmd_pids() {
   for _p in $(if command -v pidof >/dev/null 2>&1; then pidof "$OCBMD"; else pgrep -x "$OCBMD"; fi 2>/dev/null); do
-    case " $(tr '\0' ' ' 2>/dev/null <"$PROC/$_p/cmdline") " in *" wpa "*) ;; *) echo "$_p" ;; esac
+    case " $(tr '\0' ' ' 2>/dev/null <"$PROC/$_p/cmdline") " in *" wpa "*|*" edmac "*) ;; *) echo "$_p" ;; esac
   done
 }
 ocbmd_ok() { [ -n "$(ocbmd_pids)" ]; }

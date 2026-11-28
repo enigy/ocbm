@@ -8,7 +8,8 @@
 # (ADDENDUM 9), the hotspot's kept address, the supplicant's monitor, the channel plan in place (SET_NETWORK), the
 # retry of a held-back network, no pause or restart over a join, the station's own address, a start whose pid file
 # comes after its socket (ADDENDUM 11), its waits (no supplicant, one interface, an AP on the station's interface, the
-# seam's wlan lock), and its clean stop; and radio_hal.sh's STA mode (mode ap and M3's set-up network are tools/wifi_link_test.sh's). Under every POSIX shell
+# seam's wlan lock), the 2.4 GHz fix before each supplicant start (`ocbmd edmac`, ADDENDUM 29), and its clean stop;
+# and radio_hal.sh's STA mode (mode ap and M3's set-up network are tools/wifi_link_test.sh's). Under every POSIX shell
 # found (sh, dash), and BusyBox's by tools/busybox_suites.sh.
 #
 #   tools/wifi_sta_test.sh
@@ -41,6 +42,12 @@ EOF
 # directory (else no answer, and said); `status` prints the scratch state file; every other request is noted.
 cat > "$S/ocbmd" <<'EOF'
 #!/bin/sh
+# ocbmd edmac IFACE (src/edmac.rs, ADDENDUM 29): noted; its line as the real one says it.
+if [ "$1" = edmac ]; then
+  echo "edmac $2" >> "$STUB_R/calls"
+  echo "2.4 GHz fix: $2: energy detect off (EDMAC_CFG 0x0130, all fields 0): firmware result 0 (ok), until the driver loads again"
+  exit 0
+fi
 [ "$1" = wpa ] || exit 2
 shift; dir=""; [ "$1" = -p ] && { dir=$2; shift 2; }
 iface=$1; shift
@@ -426,6 +433,21 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check '[ "$(grep -c "^wpa sta0 reconnect" "$R/calls")" = 2 ] && grep -q "scans every channel (no AP up)" "$R/tmp/box.log"' \
     "  the AP gone: on again, every channel (a reset then drops no phone of the AP's)"
   kill "$BG"; wait "$BG" 2>/dev/null; BG=""
+
+  # ADDENDUM 29 (28 Nov 2026): before each supplicant start, `ocbmd edmac` turns the radio firmware's 2.4 GHz energy
+  # detect off through the station's interface (up by then), NXP's moal driver only (/proc/mwlan), its line in the box
+  # log; with another driver nothing is run. Round 1's bench switch sta_drvdbg is gone: its file changes nothing.
+  R="$T/ed"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=SCANNING\n' > "$R/wpa_status"
+  mkdir -p "$R/proc/mwlan/adapter0/sta0"; : > "$R/proc/mwlan/adapter0/sta0/debug"; : > "$R/tmp/bench_sta_drvdbg"
+  keep "$R" "$sh"
+  seq_of() { grep -e "^ifconfig sta0 0.0.0.0 up$" -e "^edmac " -e "^wpa_supplicant " "$R/calls" | sed 's/ .*//' | tr '\n' ' '; }
+  check '[ "$(seq_of)" = "ifconfig edmac wpa_supplicant " ] && grep -qx "edmac sta0" "$R/calls"' \
+    "the station's interface up, ocbmd edmac through it, then the supplicant: in that order"
+  check 'grep -q "^\[wifi_sta\] \[up [0-9.]*\] 2.4 GHz fix: sta0: energy detect off (EDMAC_CFG 0x0130, all fields 0): firmware result 0 (ok)" "$R/tmp/box.log"' \
+    "  its line in the box log"
+  check '[ ! -s "$R/proc/mwlan/adapter0/sta0/debug" ] && ! grep -q "sta_drvdbg" "$R/tmp/box.log"' "  round 1's sta_drvdbg file: read by nothing"
+  R="$T/ed2"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=SCANNING\n' > "$R/wpa_status"; keep "$R" "$sh"
+  check '! grep -q "^edmac" "$R/calls" && grep -q "^wpa_supplicant " "$R/calls"' "no /proc/mwlan (not NXP's moal driver): no ocbmd edmac, the supplicant as before"
 
   # The station's own address against its last start's (whether the phone sees the same device), never logged.
   R="$T/sa"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=SCANNING\naddress=02:aa:bb:cc:dd:01\n' > "$R/wpa_status"

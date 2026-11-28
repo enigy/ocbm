@@ -446,6 +446,19 @@ ap_band_conf() {
   else _bw="not written: its own"; fi
   say "mode ap: $RADIO_AP_BAND GHz, channel $ch ($_bw)"
 }
+# The Wi-Fi link's 2.4 GHz fix (ADDENDUM 29, 28 Nov 2026; ocbmd src/edmac.rs): with a link set up, just before hostapd
+# starts on a 2.4 GHz channel, the radio firmware's energy detect off through the AP's interface (up by then):
+# `ocbmd edmac`, NXP's moal driver only (/proc/mwlan), once per driver load, its one line here and in the box log; a
+# failure is said and is not fatal. With no link, or on 5 GHz: nothing, not even a fork. $1 the interface, $2 the
+# channel.
+edmac_off() {
+  [ -f "${AP_ROOT:-}/etc/ocbm/wifi_link" ] || return 0
+  case "$2" in [1-9]|1[0-4]) ;; *) return 0 ;; esac
+  [ -d "${AP_ROOT:-}/proc/mwlan" ] || return 0
+  _edo=$(ocbmd edmac "$1" 2>&1)
+  [ -n "$_edo" ] && say "$_edo"
+  return 0
+}
 [ "${RADIO_AP_UP_FUNCS:-}" = 1 ] && return 0
 
 # The root the start works under, "" on the adapter, beside AP_PROC (above): a test hook. tools/radio_ap_up_test.sh runs
@@ -542,6 +555,7 @@ if ! pidof hostapd >/dev/null 2>&1; then
   if [ -n "${RADIO_AP_BAND:-}" ]; then ap_band_conf "$AP_ROOT"
   elif [ -n "${RADIO_AP_CHANNEL:-}" ]; then ap_follow "$AP_ROOT"
   elif [ -e "$AP_ROOT$AP_SESSION" ]; then rm -f "$AP_ROOT$AP_SESSION"; fi
+  edmac_off "$IF" "$ch"
   setsid hostapd "$_hrun" </dev/null >>"$AP_BOXLOG" 2>&1 &
   _hapd=$!
   tl_stamp ap_start
@@ -637,6 +651,7 @@ if hapd_refused; then
   say "$_mw: hostapd did not start on channel $ch - the AP takes its own channel $_own"
   rm -f "$_hrun"; ch=$_own; _hrun="$AP_ROOT/etc/hostapd.conf"
   [ -n "$_ae_mark" ] && echo "$_ae_mark" 2>/dev/null >> "$AP_BOXLOG"
+  edmac_off "$IF" "$ch"
   setsid hostapd "$_hrun" </dev/null >>"$AP_BOXLOG" 2>&1 &
   _hapd=$!
   ap_converge

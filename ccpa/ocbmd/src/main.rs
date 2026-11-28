@@ -13,6 +13,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod edmac;
 mod jffs2;
 mod mdns;
 mod meta;
@@ -5423,6 +5424,11 @@ fn main() {
     // `ocbmd wpa [-p DIR] IFACE COMMAND...`: one request to the station's supplicant, for the keeper and the bench
     // (wpa.rs). Also a tool run, before the lock.
     if let Some(code) = wpa::cli(&args) {
+        std::process::exit(code);
+    }
+    // `ocbmd edmac IFACE`: the radio firmware's 2.4 GHz energy detect off through IFACE, once per driver load, for the
+    // radio scripts with a Wi-Fi link set up (edmac.rs, ADDENDUM 29). Also a tool run, before the lock.
+    if let Some(code) = edmac::cli(&args) {
         std::process::exit(code);
     }
     // Singleton guard BEFORE anything with a side effect — see [`PID_LOCK_FILE`]. The fd is held
