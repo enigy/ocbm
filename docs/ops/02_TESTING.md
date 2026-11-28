@@ -372,45 +372,104 @@ that never reached CarPlay, a wired preempt), so a second session's line counts 
 session's carplayd's. The phantom's pages count as absent. When ocbmd rotated `box.log` (it empties it at its cap) between
 the host's arrival and the first frame, the PSK count is a lower bound: `PSK mismatches >=N (box.log cut)`.
 
-### Wi-Fi link switches (branch `wifi-link`, 24-27 Nov 2026)
+### Wi-Fi link switches (branch `wifi-link`, 24-28 Nov 2026)
 
-Mode `ap` (ADDENDUM 24, 27 Nov 2026; not benched): set up from Carlink (MGMT_WIFI_LINK v2); the link file then has
-`mode=ap` and `band=`. What to look for in the box log: `[ocbmd] wifi: mode ap: no AP up: wifi_ap_on on 2.4 GHz` soon
-after power-up (or `the mode or the band changed: wifi_ap_restart on ...`), `[radio_ap_up] mode ap: 2.4 GHz, channel 6
-(hw_mode=g, 20 MHz)`, `AP up: ... ch=6 if=wlan0`, `[ocbmd] wifi: listening on 192.168.43.1:7020 (OCBW v1, the AP's
+Two modes, as Carlink sets them up (MGMT_WIFI_LINK): the hotspot mode (v1: the adapter joins the phone's hotspot as a
+client, the head unit on the same hotspot; retired on 27 Nov, back on 28 Nov) and mode `ap` (v2: the head unit joins
+the adapter's own AP). The link file says which: `ssid_hex=` and `psk=` lines, or `mode=ap` and `band=` (read it by
+hand, never paste it anywhere: the key is in it, and a hotspot's WPA key).
+
+The 2.4 GHz fix (ADDENDUM 29, 28 Nov 2026; docs/wireless/01_BT_AND_RADIO.md, "The IW416's 2.4 GHz energy detect"):
+with a link set up, `ocbmd edmac` turns the radio firmware's energy detect off just before the first 2.4 GHz use of each
+driver load, once per interface. What to look for in the box log: `[radio_ap_up] 2.4 GHz fix: wlan0: energy detect off
+(EDMAC_CFG 0x0130, all fields 0): firmware result 0 (ok), until the driver loads again` before a 2.4 GHz AP's
+`[radio] hostapd starting on wlan0`, and `[wifi_sta] [up N] 2.4 GHz fix: sta0: energy detect off (...)` before the
+keeper's `starting the supplicant on sta0`; `cat /tmp/.radio_edmac` (`wlan0 <ifindex>`, `sta0 <ifindex>`). A failure
+says `2.4 GHz fix: wlan0: energy detect NOT off (EDMAC_CFG 0x0130): firmware result N (...)` or `...: the ioctl
+failed (...)`, `; non-fatal, 2.4 GHz as the firmware has it`, and the AP or the supplicant starts all the same. No link:
+no such line, no `/tmp/.radio_edmac`, the released radio. By hand, over the console: `ocbmd edmac wlan0` (its line;
+nothing when it went through wlan0 already on this driver load; `rm /tmp/.radio_edmac` to send it again). On the air:
+the 2.4 GHz AP shows in a scan (the 28 Nov bench's way: a Mac's scan, the test AP on an odd beacon interval to tell it
+apart).
+
+Mode `ap` (ADDENDUM 24, 27 Nov 2026; not benched on the air before the fix): the link file has `mode=ap` and `band=`.
+What to look for in the box log: `[ocbmd] wifi: mode ap: no AP up: wifi_ap_on on 2.4 GHz` soon after power-up (or `the
+mode or the band changed: wifi_ap_restart on ...`), `[radio_ap_up] mode ap: 2.4 GHz, channel 6 (hw_mode=g, 20 MHz)`,
+the 2.4 GHz fix's line, `AP up: ... ch=6 if=wlan0`, `[ocbmd] wifi: listening on 192.168.43.1:7020 (OCBW v1, the AP's
 address, from wlan0 only)`, `[ocbmd] mdns: advertising CarLink-xxxx._ocbm._tcp.local at 192.168.43.1:7020`, and at each
 session's end `[radio_hal] ... mode ap: the AP stays up (the head unit's network)`. `cat /tmp/.radio_ap_link` (`2.4 6`),
-`ps | grep -c "[h]ostapd"` (1, between sessions too), and no station, supplicant or keeper at all (the hotspot mode is
-retired). MGMT_INFO: `"wifi_link":{"mode":"ap","state":"up",...,"band_pending":false}`, `linked` while Carlink holds the
-box over Wi-Fi. A v1 (an older Carlink's hotspot set-up) is answered `MGMT_ACK` status 2 with `[ocbmd] wifi: refused a
-MGMT_WIFI_LINK v1 (the hotspot mode is retired ...)`; an adapter that held a hotspot link says once at its start
-`[ocbmd] wifi: /etc/ocbm/wifi_link held a link of the retired hotspot mode (MGMT_WIFI_LINK v1): removed, ...`.
+`ps | grep -c "[h]ostapd"` (1, between sessions too), and no station, supplicant or keeper. MGMT_INFO:
+`"wifi_link":{"mode":"ap","state":"up",...,"band_pending":false}`, `linked` while Carlink holds the box over Wi-Fi.
 
 A band change on trial (27 Nov 2026, `wifi::BAND_TRIAL` 180 s; docs/wireless/01_BT_AND_RADIO.md, "A band change on
 trial"): after a v2 with the other band, `[ocbmd] wifi: mode ap: the band moved to 5 GHz: on trial, back to 2.4 GHz in
-180 s unless a Wi-Fi host links on 5 GHz`, `band_prev=2.4` in the link file (read it by hand, never paste it anywhere:
-the key is in it) and `"band_pending":true` in MGMT_INFO. Then either `a Wi-Fi host linked on 5 GHz: the band is kept
-(2.4 GHz forgotten)` (a handshake while `/tmp/.radio_ap_link` says `5 ...`), or, 180 s on with none, `no Wi-Fi host
-linked on 5 GHz within 180 s of the band's change: back to 2.4 GHz (...)` and, once no phone's CarPlay session uses the
-AP, `mode ap: the band went back after its trial, no CarPlay on the AP: wifi_ap_restart on 2.4 GHz`. A start (a power
-cut) with the trial on flash says `the band's change to 5 GHz is still on trial: back to 2.4 GHz in 180 s ...`.
+180 s unless a Wi-Fi host links on 5 GHz`, `band_prev=2.4` in the link file and `"band_pending":true` in MGMT_INFO.
+Then either `a Wi-Fi host linked on 5 GHz: the band is kept (2.4 GHz forgotten)` (a handshake while
+`/tmp/.radio_ap_link` says `5 ...`), or, 180 s on with none, `no Wi-Fi host linked on 5 GHz within 180 s of the band's
+change: back to 2.4 GHz (...)` and, once no phone's CarPlay session uses the AP, `mode ap: the band went back after its
+trial, no CarPlay on the AP: wifi_ap_restart on 2.4 GHz`. A start (a power cut) with the trial on flash says `the
+band's change to 5 GHz is still on trial: back to 2.4 GHz in 180 s ...`. A hotspot set up over mode ap (a v1) ends a
+trial (`the band's trial ends (the hotspot mode set up)`); mode ap set up over a hotspot (a v2) is no band change: no
+trial.
+
+The hotspot mode (24-25 Nov, restored 28 Nov 2026): the link file has `ssid_hex=` and `psk=`. ocbm_boot.sh says
+`[ocbm-boot] wifi link: station keeper starting`; the keeper's `[wifi_sta]` lines and `[ocbmd] wifi:` lines are in the
+box log, MGMT_INFO's `wifi_link` is round 1's `{"mode":"hotspot","state":"joining"|"joined"|"linked"|"unsupported",
+"channel":C,"ap_channel":A}`. A join, start to end: `station interface: sta0`, `starting the supplicant on sta0` (the
+2.4 GHz fix's line just before it), `sta0 joined the hotspot on channel N`, then `[ocbmd] wifi: listening on
+<the station's address>:7020 (OCBW v1, the station's address, from sta0 only)` and the mDNS line; for a join, dmesg's
+`HostMlme` lines (the IW416's driver: `send auth to bssid`, `Received auth frame`, `auth success`, `Connected to bssid
+... successfully`). The supplicant by hand, over the console: `ocbmd wpa sta0 status`, `ocbmd wpa sta0 scan`, `ocbmd wpa
+sta0 scan_results`, `ocbmd wpa sta0 list_networks` (`[TEMP-DISABLED]`: held back after failed joins), `ocbmd wpa sta0
+select_network 0` (tries again now; `enable_network 0` does not clear a back-off) (the first word goes in capitals, the
+rest as typed, so any wpa_cli command spelled as its control command works, e.g. `status-verbose`; exit 1 and a line on
+stderr when no supplicant answers), and `ocbmd wpa sta0 events 60`: its join events for 60 s, as the keeper's monitor
+logs them all along (below). A bench supplicant goes in `/tmp/bin` (`wpa_supplicant`; no wpa_cli is needed or shipped;
+a debug build there is the one way to the supplicant's own log, the shipped one has none).
+The AP on the hotspot's channel at power-up (ADDENDUM 9, 24 Nov 2026; 2.4 GHz is the truck's case): the keeper's
+`[wifi_sta]` lines say what it scans when that changes (`the adapter's own session starting, no AP yet: scans and joins
+on the hotspot's channel N only`, `CarPlay is starting: no scans until it runs (40 s at most)`, `scans and joins on the
+AP's channel N only; a look over the channels an AP may use every 20 s` (60 s with a host), `scans every channel (no AP
+up); ...`), each look whose result changed (`the hotspot heard on channel N (D dBm)`, with `, its name hidden: known
+by its address` when the hotspot's beacon hid its name, `the hotspot not heard (channels ...)`), the supplicant's state
+(`supplicant: SCANNING`, one line in 10 s at most) and, from its monitor (ADDENDUM 11), each join as it happens with
+its steps' times (`supplicant: authenticating freq=2437`, `trying freq=2437 (+N ms)`, `associated (+N ms)`, `connected
+(+N ms)`; `no answer to the authentication (+N ms, now SCANNING)` for a step that ended unsaid; `auth-reject ...
+status_code=N`, `assoc-reject status_code=N`, `ssid-temp-disabled auth_failures=N duration=D reason=CONN_FAILED`;
+repeats in one `again in the last 60 s: ...` line a minute: names and codes only). radio_ap_up.sh says `STA mode, the
+adapter's own session: channel N, heard there by the station's look (waited M ms for the station)` (or `the hotspot's
+last (not heard now)`, `the station joined the hotspot there`, `the hotspot not heard and no last channel`) and `STA
+mode: the AP follows the station to channel 6 (hw_mode=g, 20 MHz)`; ocbmd, when the adapter's own session with no host
+starts again on the hotspot's channel, `wifi: the hotspot is heard on channel N, the AP runs on M: ... starts again on N
+(once)`. By hand: `ocbmd wpa sta0 find 2412-2462,5180-5240,5745-5825 /etc/ocbm/wifi_link_bssid` (one frequency, or none
+for every channel; the kept address's file, or none to look by name alone) prints `seen <channel> <dBm>` per sighting,
+`hidden` after one known by the kept address alone, or `seen 0`; it scans only when the supplicant's own results of the
+last 4 s did not hear the hotspot and no join is under way. `/tmp/wifi_link_state` holds the last look's
+`seen=<channel> <uptime>` and, while two looks in a row heard the hotspot on another channel than the AP's,
+`elsewhere=`; `/tmp/wifi_self_parked` is there while the adapter's own session has no host.
+`/etc/ocbm/wifi_link_bssid` and `/etc/ocbm/wifi_link_sta` hold the hotspot's and the station's addresses (0600; read
+them by hand, never paste them anywhere public). The station's joins keep round 1's rules with round 1's default values
+(ADDENDUM 13): the AP of the adapter's own session waits up to 6 s for a join under way, then holds the station still
+while hostapd starts (`held still while hostapd starts`, the keeper's `the AP is starting: no scans and no joins until
+it is up`); after 3 unanswered authentications in a row no join is tried while an AP is up (`3 authentications in a row
+unanswered: no joins while the AP runs`).
+Round 1's station bench switches (`sta_modparam`, `sta_drvpatch`, `sta_drvdbg`, `sta_join_wait`, `sta_join_first`,
+`sta_ap_hold`, `sta_miss_guard`) and the 2.4 GHz fault's no-flash steps are gone (27-28 Nov 2026: the fault was the
+firmware's energy detect, which no switch reached; in git, this document at d100800); an adapter may still hold
+`/etc/ocbm/bench_sta_*` files, which nothing reads.
 
 `/tmp/bench_wifi_selfstart_off` or `/etc/ocbm/bench_wifi_selfstart_off` (set unless "off"; the owner's
 `/etc/ocbm/wifi_selfstart_off` too): no CarPlay session without a host (M2 off) on an adapter with the link set up.
 `/tmp/bench_wifi_link_if` holding an interface name: ocbmd's listener binds that interface's address instead of the
-AP's (never the AP's or NCM's subnet), e.g. a wired bench; a handshake there keeps no band on trial. A link's end lines
-(`wifi: link N reader ended: ...`, `... writer ended: ...`) say who closed it (`the host closed the link` after the
-host's FIN, `the box closed the link (...)` after the box's own shutdown), the uptime, both ways' records, bytes and
-how long ago the last went, and the socket's own view: `tcp state 8` (close-wait: the host's FIN came first), `4`/`5`
-(fin-wait: the box shut first), `7` (a reset), then `unacked`, `retrans`, `rtt`, `data in`/`out` and `acked ... ms ago`,
-`queued` B; while a Wi-Fi host holds the box the same counters come every 30 s beside the health line (`wifi: link N at
-uptime ...`). At an attach, and at the same host's return: `session: <why>: the session's metadata replayed (N B:
-nowPlaying x2, location, ...)` (or `... goes at the end of the record under way`, or `no metadata of the session's kept
-to replay`) and `projection mode -> host: 2 (live: ...)`.
-The hotspot mode's station switches (`sta_modparam`, `sta_drvpatch`, `sta_drvdbg`, `sta_join_wait`, `sta_join_first`,
-`sta_ap_hold`, `sta_miss_guard`), its `ocbmd wpa` commands and the 2.4 GHz fault's no-flash steps were removed with the
-mode on 27 Nov 2026 (in git: this document at d100800); an adapter may still hold `/etc/ocbm/bench_sta_*` files, which
-nothing reads now.
+station's or the AP's (never the AP's or NCM's subnet), e.g. a wired bench; a handshake there keeps no band on trial. A
+link's end lines (`wifi: link N reader ended: ...`, `... writer ended: ...`) say who closed it (`the host closed the
+link` after the host's FIN, `the box closed the link (...)` after the box's own shutdown), the uptime, both ways'
+records, bytes and how long ago the last went, and the socket's own view: `tcp state 8` (close-wait: the host's FIN came
+first), `4`/`5` (fin-wait: the box shut first), `7` (a reset), then `unacked`, `retrans`, `rtt`, `data in`/`out` and
+`acked ... ms ago`, `queued` B; while a Wi-Fi host holds the box the same counters come every 30 s beside the health
+line (`wifi: link N at uptime ...`). At an attach, and at the same host's return: `session: <why>: the session's
+metadata replayed (N B: nowPlaying x2, location, ...)` (or `... goes at the end of the record under way`, or `no
+metadata of the session's kept to replay`) and `projection mode -> host: 2 (live: ...)`.
 The set-up network (M3): off with `/tmp/bench_wifi_setup_off` or `/etc/ocbm/bench_wifi_setup_off` (the owner's
 `/etc/ocbm/wifi_setup_off` too); offered only on an adapter never used, so a bench adapter needs `OCBM_WIFI_RESET` on a
 stick first (it removes the link and `/etc/ocbm/host_seen` and leaves `/etc/ocbm/wifi_setup_once`, in any mode, an

@@ -805,38 +805,53 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
 
 ### Wireless transport — the RCS DataStream and the BT→WiFi path
 
-- **The Wi-Fi link (branch `wifi-link`, 24-27 Nov 2026): built and unit-tested, NOT benched.** Since 27 Nov one mode:
-  the head unit joins the adapter's own AP (mode `ap`, MGMT_WIFI_LINK v2; docs/wireless/01_BT_AND_RADIO.md, "The Wi-Fi
-  link in mode ap"). Open: (1) CarPlay and a head unit together on the uAP at 2.4 GHz channel 6 HT20 (the video over
-  one channel twice), the AP up from power-up and between sessions (its draw, a phone that stays on it after its
-  session), the head unit's join with the password Carlink shows, a band change while a phone projects, and the set-up
-  network on channel 6; (2) the band's trial (27 Nov: a band changed while a link exists goes back to the band before
-  after 180 s with no Wi-Fi host on the new one): whether 180 s covers a head unit's rejoin and Carlink's next link, the
-  AP's move once no phone's CarPlay session uses it, and a change made over USB (kept only once Carlink links over
-  Wi-Fi in the time, a USB holder keeping Wi-Fi hosts out); (3) M2's self-started session: the phone's audio goes
-  nowhere while no host is attached (60 s / 180 s holds); (4) M3 (the set-up network) is built, not benched: whether the
-  stock hostapd takes `ap_isolate=1` (it refuses an unknown key, and then no set-up network is offered), and what the
-  set-up AP raised 20 s into a boot with no host yet costs a head unit that connects later; its set-up code (24 Nov,
-  ADDENDUM 5) is built, not benched: UNMEASURED whether a phone's Bluetooth list (and the car's) shows the adapter's
-  changed name `CarLink code NNNN` in reasonable time, and whether it lists a controller in inquiry scan alone (no page
-  scan, chosen so nothing can connect or bond to the code's name) by its EIR name; the code needs btd's armed state, so
-  an adapter whose Bluetooth is not armed (the preload or the arm switched off, an arm that failed) shows none and the
-  driver cannot confirm (the set-up then fails safe); (5) on a serializing USB driver (AccIo::Direct, the truck's) a USB
-  host's frame restarts ocbmd for one plain USB start, which ends a self-started (M2) session: the phone's session
-  starts again under that host, so M2's attach is not kept for USB hosts there (the loop cannot write the device while a
-  reader thread waits in acc_read; interrupting that reader is the one route, untried for writes). Wi-Fi hosts attach as
-  on other units. Benched 24 Nov (ADDENDUM 7): after Wi-Fi hosts, a USB host got no answer and no log line for 7
-  minutes; the reader's one read, parked since ocbmd's start, never completed. Now its read is issued afresh, the device
-  opened again, every 10 s (a signal ends it: EINTR) and a second after a failed read. Not benched: that this module
-  completes the fresh read, and that its wait takes the signal. The update package (27 Nov, round 2) needs 3,447 KB of
-  a final adapter's 3,900 (round 1: 3,880, of which 376 KB the supplicant).
-- **RETIRED 27 Nov 2026: the Wi-Fi link's hotspot mode** (the adapter as a station on the phone's hotspot, its keeper
-  and its bundled wpa_supplicant 2.11; docs/wireless/01_BT_AND_RADIO.md, "RETIRED 27 Nov 2026"). Closed with it: the
-  supplicant's bundling and its flash (545,712 B, 376 KB of an update's room), the AP beside a station and on the
-  hotspot's channel, WPA3-only hotspots, the hidden hotspot's address, and the station's 2.4 GHz fault (the
-  authentication answered only as the driver's 2.4 s remain-on-channel ends, the association then unanswered: not
-  fixed from the host on three firmwares, ADDENDA 10-23, ranked causes in the radio document). A newer driver (the
-  plan's option 2) was judged a no-go on 27 Nov.
+- **The Wi-Fi link (branch `wifi-link`, 24-28 Nov 2026): built and unit-tested, NOT benched in its round-3 form.** Two
+  modes since 28 Nov: the hotspot mode (MGMT_WIFI_LINK v1: the adapter a station on the phone's hotspot, the head unit
+  on the same hotspot; retired 27 Nov, restored on the owner's word 28 Nov) and mode `ap` (v2: the head unit on the
+  adapter's own AP; docs/wireless/01_BT_AND_RADIO.md, "The Wi-Fi link in mode ap"). Open: (1) THE 2.4 GHZ FAULT, ROOT
+  CAUSE FOUND 28 Nov (ADDENDUM 29): the IW416 firmware's energy detect (ED-MAC) read every 2.4 GHz channel 92-100 % busy
+  on this board, so the AP sent nothing and the station's joins crawled or failed (ADDENDA 10-28's fault, on two units).
+  With a link set up `ocbmd edmac` turns it off before the first 2.4 GHz use of each driver load
+  (docs/wireless/01_BT_AND_RADIO.md, "The IW416's 2.4 GHz energy detect"). Benched by hand on the dev adapter (a bench
+  tool, three boots): the 2.4 GHz AP on the air, a client join with DHCP and no ping loss. Not yet: the shipped carrier
+  on the box, the truck's unit, a phone or a head unit on the 2.4 GHz AP, CarPlay over it, more than 8 minutes; and one
+  hard reset, unexplained, about 75 s after NXP's ETSI values were sent by hand (not repeated). **REGULATORY, the
+  owner's decision before any release:** energy detect is a regulatory requirement in ETSI countries; this build turns
+  it off, on both bands until the driver loads again, whenever a Wi-Fi link is set up (adapters with no link keep the
+  firmware's default); NXP's own ETSI values silence this board as the default does; (2) the hotspot mode (round 1's
+  code, its bench levers dropped), with the fix: the station's join at 2.4 GHz (the owner's truck runs its hotspot
+  there), the AP following the station's channel (ADDENDUM 6: never a radar channel, 20 MHz at 2.4 GHz, one channel
+  shared by the phone's CarPlay, the station and the head unit), the adapter's own session waiting for the station's
+  first look at power-up (ADDENDUM 9), the hidden hotspot found by its kept address (ADDENDUM 11), the waits and the
+  hold around hostapd's start (ADDENDUM 13, its defaults); WPA3-only hotspots are not supported (WPA2 and mixed are: the
+  box gets the PBKDF2 hash, the supplicant has no SAE); the bundled supplicant (`/usr/sbin/ocbm-wpa_supplicant`,
+  wpa_supplicant 2.11 with libnl 3.12.0, 545,712 B; never `/usr/sbin/wpa_supplicant`, which flips the IW416 driver mode
+  on every unit; `tools/build_wpa_supplicant.sh` checks its downloaded sources against the SHA-256 pinned 24 Nov) costs
+  376 KB of an update's room; (3) mode `ap`: CarPlay and a head unit together on the uAP at 2.4 GHz channel 6 HT20 (the
+  video over one channel twice), the AP up from power-up and between sessions (its draw, a phone that stays on it after
+  its session), the head unit's join with the password Carlink shows, a band change while a phone projects, and the
+  set-up network on channel 6, which (no link on its adapter) runs without the 2.4 GHz fix: silent at 2.4 GHz on the
+  IW416 until the owner decides otherwise; (4) the band's trial (27 Nov: a band changed while a mode-ap link exists goes
+  back to the band before after 180 s with no Wi-Fi host on the new one): whether 180 s covers a head unit's rejoin and
+  Carlink's next link, the AP's move once no phone's CarPlay session uses it, and a change made over USB (kept only once
+  Carlink links over Wi-Fi in the time, a USB holder keeping Wi-Fi hosts out); (5) M2's self-started session: the
+  phone's audio goes nowhere while no host is attached (60 s / 180 s holds); (6) M3 (the set-up network) is built, not
+  benched: whether the stock hostapd takes `ap_isolate=1` (it refuses an unknown key, and then no set-up network is
+  offered), and what the set-up AP raised 20 s into a boot with no host yet costs a head unit that connects later; its
+  set-up code (24 Nov, ADDENDUM 5) is built, not benched: UNMEASURED whether a phone's Bluetooth list (and the car's)
+  shows the adapter's changed name `CarLink code NNNN` in reasonable time, and whether it lists a controller in inquiry
+  scan alone (no page scan, chosen so nothing can connect or bond to the code's name) by its EIR name; the code needs
+  btd's armed state, so an adapter whose Bluetooth is not armed (the preload or the arm switched off, an arm that
+  failed) shows none and the driver cannot confirm (the set-up then fails safe); (7) on a serializing USB driver
+  (AccIo::Direct, the truck's) a USB host's frame restarts ocbmd for one plain USB start, which ends a self-started (M2)
+  session: the phone's session starts again under that host, so M2's attach is not kept for USB hosts there (the loop
+  cannot write the device while a reader thread waits in acc_read; interrupting that reader is the one route, untried
+  for writes). Wi-Fi hosts attach as on other units. Benched 24 Nov (ADDENDUM 7): after Wi-Fi hosts, a USB host got no
+  answer and no log line for 7 minutes; the reader's one read, parked since ocbmd's start, never completed. Now its read
+  is issued afresh, the device opened again, every 10 s (a signal ends it: EINTR) and a second after a failed read. Not
+  benched: that this module completes the fresh read, and that its wait takes the signal. The update package needs room
+  for the supplicant again (round 1: 3,880 KB of a final adapter's 3,900; round 2, without it: 3,447; this round's
+  figure in the hand-off notes). A newer driver (the plan's option 2) was judged a no-go on 27 Nov.
 
 - **An inbound RCS `'sync'` obliges a `'rply'`; the box logs and does not send one — BLOCKED, not
   merely unstarted.** `_controlServer_sendResponseInternal` writes `messageType = 0` while the
