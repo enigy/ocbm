@@ -606,8 +606,9 @@ their description is in git (this document at d100800).
   Driver load for it: the verb `wifi_sta_up`, under the wlan lock; while that lock is
   held (the boot preload loading the driver) it looks for its interface every 0.2 s instead of queueing behind it, 15 s
   at most, and waits for its supplicant's socket rather than a fixed second. A supplicant that does not start, or does
-  not stay, is started again no sooner than 30 s after its last start and said once until it runs. With no supplicant or
-  no station it publishes `seen=0`, so no AP start waits for a look that cannot come.
+  not stay, is started again no sooner than 30 s after its last start and said once until it runs; one the keeper
+  stopped itself (the restart below, its interface gone) is started again at once (round 3b, 28 Nov 2026). With no
+  supplicant or no station it publishes `seen=0`, so no AP start waits for a look that cannot come.
 - **Scans on the one radio** (ADDENDUM 9 of the hand-off plan, 24 Nov 2026, for the looks). None while joined. Not
   joined: at each supplicant start with no AP up, and no host but the adapter's own session (M2), the *first look*: the
   hotspot's last channel alone (the supplicant's own first scan too, `initial_freq_list`; a fraction of a second where
@@ -630,7 +631,11 @@ their description is in git (this document at d100800).
   nothing (`wpa_supplicant_req_sched_scan`), and nothing on this radio has shown that the driver reports them. What it
   scans and joins on changes in place (ADDENDUM 11): its network's `scan_freq` and `freq_list` through SET_NETWORK,
   which leaves a join under way alone (a RECONFIGURE deauthenticates first); the adapter's own session's start pause
-  (DISCONNECT) and the restart after 300 s not joined wait for a join under way to end.
+  (DISCONNECT) and the restart after 300 s not joined wait for a join under way to end. Those 300 s count from the
+  supplicant's start and from each pause's end, never a wait before the start (the AP still on the station's
+  interface, as after a set-up while it ran) or a pause; a join made during the first look ends that pass, so nothing
+  pauses or restarts it (round 3b, after the 28 Nov bench: a 22 min wait for the AP taken for 300 s not joined, and a
+  join undone seconds after it was made).
 - **The hotspot with its name hidden** (ADDENDUM 10 and 11 of the hand-off plan, 25 Nov 2026). An iPhone's Personal
   Hotspot leaves its name out of its beacons whenever the phone's hotspot screen is not open (locked, or another screen
   in front), also while a client is joined: a scan that names nothing lists it as a strong entry with an empty name,
@@ -672,7 +677,9 @@ their description is in git (this document at d100800).
   its authentication began (`authenticating freq=2437`, `trying freq=2437 (+2412 ms)`, `associated (+2450 ms)`,
   `connected (+2610 ms)`); a step that ends with no event of its own is said from STATUS (`no answer to the
   authentication (+2405 ms, now SCANNING)`: 2.11 says nothing when the driver ends one, sme.c
-  `sme_event_auth_timed_out`). Within a minute each line comes once, then one line with the repeats (`again in the
+  `sme_event_auth_timed_out`), read after the events that came with its reply and never at COMPLETED, the join made,
+  which its own `connected` ends (round 3b: the 28 Nov bench said `no answer to the key handshake (+421 ms, now
+  COMPLETED)` before `connected`). Within a minute each line comes once, then one line with the repeats (`again in the
   last 60 s: authenticating freq=2437 x5, no answer to the authentication x5`); the hotspot not found after a scan is
   left out (the looks say that). It ends with its supplicant (TERMINATING, or no PONG after 10 s of silence) and
   starts again with the next. By hand, `ocbmd wpa sta0 events 60` prints the same for 60 s. Being an `ocbmd` process
