@@ -594,19 +594,15 @@ fn events(dir: &Path, iface: &str, secs: u64, client_dir: &Path, misses: Option<
     let mut live = true;
     while live && Instant::now() < end {
         let wait = Instant::now() + if w.step.is_some() { POLL } else { PING_EVERY };
+        let mut st = None;
         if !c.event(wait.min(end))? && Instant::now() < end {
             if w.step.is_some() {
-                let st = c.ask("STATUS", REPLY_WAIT)?;
-                w.status(&st);
+                st = Some(c.ask("STATUS", REPLY_WAIT)?);
             } else {
                 live = c.ask("PING", PING_WAIT).is_ok_and(|r| r.starts_with(b"PONG"));
             }
         }
-        let evs = std::mem::take(&mut c.events);
-        for e in &evs {
-            live &= !e.starts_with("CTRL-EVENT-TERMINATING");
-            w.event(e);
-        }
+        live &= w.turn(&std::mem::take(&mut c.events), st.as_deref());
         w.roll(!live || Instant::now() >= end);
         if !w.out.is_empty() {
             let up = std::fs::read_to_string("/proc/uptime").ok();
@@ -694,9 +690,34 @@ impl Watch {
         self.show(m, line);
     }
 
-    /// STATUS while a step is under way: it has ended when the supplicant left the join's states (or after 20 s).
+    /// One turn of [`events`]: the events that came, then STATUS's reply if one was asked. Those that came while the
+    /// reply was awaited were sent before it (wpa_supplicant 2.11 sends a monitor's event at once unless its socket is
+    /// half full, then queues it; a reply never waits), so they end their step first: the 28 Nov bench's join said
+    /// "no answer to the key handshake (+421 ms, now COMPLETED)", then "connected". False once the supplicant ends.
+    fn turn(&mut self, evs: &[String], st: Option<&[u8]>) -> bool {
+        let mut live = true;
+        for e in evs {
+            live &= !e.starts_with("CTRL-EVENT-TERMINATING");
+            self.event(e);
+        }
+        if let Some(st) = st {
+            self.status(st);
+        }
+        live
+    }
+
+    /// STATUS while a step is under way: it has ended when the supplicant left the join's states (or after 20 s). Not
+    /// at COMPLETED, the join made: its CTRL-EVENT-CONNECTED (sent before the state is set, wpa_supplicant.c
+    /// `wpa_supplicant_set_state`) ends the step with its time, also when queued behind this reply; none by the 20 s,
+    /// the step ends unsaid (nothing went unanswered).
     fn status(&mut self, st: &[u8]) {
-        if self.step.is_some_and(|(t, _)| !in_join(st) || t.elapsed() > Duration::from_secs(20)) {
+        let Some((t, _)) = self.step else { return };
+        let late = t.elapsed() > Duration::from_secs(20);
+        if state(st) == "COMPLETED" {
+            if late {
+                self.step = None;
+            }
+        } else if late || !in_join(st) {
             self.silent(state(st));
         }
     }
@@ -1257,5 +1278,54 @@ mod tests {
         w.event("Trying to associate with 02:11:22:33:44:55 (SSID='Example' freq=2437 MHz)");
         w.status(b"wpa_state=DISCONNECTED\n");
         assert!(w.out[3].starts_with("no answer to the association (+"), "{:?}", w.out);
+    }
+
+    /// Round 3b (the 28 Nov bench's second join: "no answer to the key handshake (+421 ms, now COMPLETED)", then
+    /// "connected"): the events that came with STATUS's reply end their step before the reply is read; COMPLETED is the
+    /// join made, never a silent end, whether its CTRL-EVENT-CONNECTED came with the reply or comes after it.
+    #[test]
+    fn a_join_made_while_status_was_asked_ends_on_its_own_event() {
+        let auth = "SME: Trying to authenticate with 02:11:22:33:44:55 (SSID='Example' freq=2437 MHz)";
+        let conn = || vec!["CTRL-EVENT-CONNECTED - Connection to 02:11:22:33:44:55 completed [id=0]".to_string()];
+        let joining = || {
+            let mut w = Watch::new(None);
+            w.event(auth);
+            w.event("Associated with 02:11:22:33:44:55");
+            assert!(w.step.is_some_and(|(_, s)| s == "the key handshake"));
+            w
+        };
+        let mut w = joining();
+        assert!(w.turn(&conn(), Some(b"wpa_state=COMPLETED\n")));
+        assert!(w.step.is_none() && w.out.len() == 3 && w.out[2].starts_with("connected (+"), "{:?}", w.out);
+        // Its event queued behind the reply: no line from the reply, the event ends the step when it comes.
+        let mut w = joining();
+        assert!(w.turn(&[], Some(b"wpa_state=COMPLETED\n")));
+        assert!(w.step.is_some() && w.out.len() == 2, "{:?}", w.out);
+        assert!(w.turn(&conn(), None));
+        assert!(w.step.is_none() && w.out[2].starts_with("connected (+"), "{:?}", w.out);
+        // None by the 20 s: the step ends unsaid.
+        let mut w = joining();
+        w.step = w.step.map(|(t, s)| (t.checked_sub(Duration::from_secs(21)).unwrap_or(t), s));
+        w.turn(&[], Some(b"wpa_state=COMPLETED\n"));
+        assert!(w.step.is_none() && w.out.len() == 2, "{:?}", w.out);
+        // A refusal that came with a reply reading DISCONNECTED: its own line only, and an answer (no miss counted).
+        let dir = scratch("turn");
+        let f = dir.join("misses");
+        let mut w = Watch::new(f.to_str());
+        w.event(auth);
+        let rej = vec!["CTRL-EVENT-AUTH-REJECT 02:11:22:33:44:55 auth_type=0 status_code=17".to_string()];
+        assert!(w.turn(&rej, Some(b"wpa_state=DISCONNECTED\n")));
+        assert_eq!(w.out.len(), 2, "{:?}", w.out);
+        let said = |w: &Watch, p: &str| w.out.iter().any(|l| l.starts_with(p));
+        assert!(w.out[1].starts_with("auth-reject ") && !said(&w, "no answer"), "{:?}", w.out);
+        assert_eq!(std::fs::read_to_string(&f).unwrap_or_default(), "", "no unanswered authentication counted");
+        // Still the step's own silent end when nothing came: the reply alone (the repeated attempt's line folded).
+        w.event(auth);
+        assert!(w.turn(&[], Some(b"wpa_state=SCANNING\n")));
+        assert!(w.out.len() == 3 && w.out[2].starts_with("no answer to the authentication (+"), "{:?}", w.out);
+        assert!(w.out[2].ends_with(" ms, now SCANNING)"), "{:?}", w.out);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "1\n", "that one counted");
+        assert!(!Watch::new(None).turn(&["CTRL-EVENT-TERMINATING ".to_string()], None), "the supplicant's end");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
