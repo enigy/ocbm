@@ -379,7 +379,7 @@ explicitly requests `CONSOLE`. New modes are pure additions — no rewrite.
 | `0x0025` | TUNNEL | box→host: route A's tunnels to the phone's proxy (`setProxyParameters`), so the video the phone hands off is fetched over the phone's network (box seam `:9006`; `[u32 BE "TUNL"][u32 BE len][op][id][data]`, the metadata seam's shape). Ops `TUNNEL_OPEN 0x01` (host→box `[port u16 BE][the proxyUrl's host]`), `TUNNEL_DATA 0x02` (both ways), `TUNNEL_CLOSE 0x03` (both ways; box→host carries the reason), `TUNNEL_OPENED 0x04`. Host→box rides INPUT as `INPUT_TUNNEL 0x0B` `[op][id][data ≤ 16 KiB]`. The bytes are the host's TLS 1.3 PSK session with the proxy, so ocbmd read-gates this seam on its own queue and never drops a frame; carplayd connects a tunnel only to the phone's own address or a link-local one on its link (`receiver::tunnel`), never elsewhere on the box's network. Always on since OCBM 2.0; see "Route A" below (2026-11-11) | route A |
 | `0x0030` | INPUT | host→box: **binary `INPUT_*` sub-frames** — `INPUT_TOUCH 0x01` (normalized u16 coords) / `INPUT_KEYFRAME 0x02` / `INPUT_MEDIA_BTN 0x03` (Consumer-Control HID uid 2) / `INPUT_COMMAND 0x04` / `INPUT_NAV 0x05` (D-Pad HID uid 3, `NAV_*`) / `INPUT_KEYFRAME_ALT 0x06` (re-IDRs the ALT/cluster stream **specifically**; a bare `INPUT_KEYFRAME` only re-IDRs main) / `INPUT_KNOB 0x07` (Knob HID uid 4) / `INPUT_TELEPHONY 0x08` (Telephony HID). `INPUT_COMMAND`'s payload is the `CMD_*` set — `CMD_REQUEST_UI 0x01`, `CMD_REQUEST_SIRI 0x02` *(deprecated, iOS ignores it)*, `CMD_SIRI_DOWN 0x03` / `CMD_SIRI_UP 0x04`, `CMD_NAV_START 0x05` / `CMD_NAV_STOP 0x06` / `CMD_NAV_CARD 0x07` / `CMD_NAV_APP 0x0A`, `CMD_LIMITED_UI_ON 0x08` / `CMD_LIMITED_UI_OFF 0x09`, `CMD_NAV_APPEARANCE 0x0B`, `CMD_NAV_ZOOM_IN 0x0C` / `CMD_NAV_ZOOM_OUT 0x0D`, `CMD_UI_APPEARANCE 0x0E` / `CMD_MAP_APPEARANCE 0x0F` / `CMD_NIGHT_MODE 0x10`, `CMD_VIEW_AREA 0x11` (`[cmd][index]` → `updateViewArea` for the MAIN display, refused if `/info` never declared the index; 2026-09-07), `CMD_REQUEST_UI_URL 0x12` (`[cmd][url…]`, UTF-8, no terminator, 1..=255 bytes → `requestUI{url}` on the MAIN screen, e.g. `maps:` / `nowplaying:`; empty, over-long or non-UTF-8 is refused with a log line; 2026-10-25, for the Carlink3 split-screen pane). ocbmd relays every sub-frame opaquely to carplayd; carplayd taps the iPhone HID devices for touch/media/nav/knob/telephony, dispatches `INPUT_COMMAND` as an AirPlay `/command`, and turns `INPUT_KEYFRAME` / `INPUT_KEYFRAME_ALT` into a `forceKeyFrame` on the event channel (main / `VideoStream.Alt1`). Constants are authoritative in `crates/ocbm-proto/src/lib.rs` | all |
 | `0x0031` | MIC | host→box: mic-uplink PCM (S16LE at the CT_UPLINK-negotiated rate/ch); ocbmd relays to carplayd's mic-ingest seam → RTP uplink to the iPhone | projection |
-| `0x0040` | MGMT | box management, request/response (the app's "CCPA" tab): host→box `MGMT_GET_INFO 0x01` / `MGMT_REBOOT 0x02` / `MGMT_FORGET_ALL 0x03` / `MGMT_FORGET_DEVICE 0x04` / `MGMT_RESTART_WIRELESS 0x05` / `MGMT_ENTER_NCM 0x06` (added 2026-09-03: box arms the persistent `/script/ncm_only` flag, drops any `/script/ocbm_trial` dead-man, ACKs, reboots into NCM maintenance mode; sticky — return over ssh with `rm /script/ncm_only; reboot`. Bench: `ocbm-host ncm`); `MGMT_INSTALL_CONFIRM 0x0A` / `MGMT_GO_STOCK 0x0B` (added 2026-10-28 for the one-file install, advertised as `CAP_INSTALL 0x100`; `MGMT_INFO` carries `"install":"trial"\|"confirmed"\|"final"\|"none"`. CONFIRM moves `/script/ocbm_mode` from `trial` to `confirmed`, and when that session ends, or at the next start if the power was cut first, the box removes the Carlinkit stack for good (`ccpa/installer/ocbm_finish.sh`), so only an app that shows the user "Go back to stock" for the rest of the session may send it. GO_STOCK, while stock is still kept, ACKs and runs `ocbm_revert.sh`, which restarts the box on stock firmware; status 1 in `final` or on a box without the one-file install. Bench: `ocbm-host install [vid pid] info\|confirm\|stock`); `MGMT_SET_POLICY 0x07` / `MGMT_CONNECT_DEVICE 0x08` (`CAP_PHONE_POLICY 0x40`); `MGMT_SWITCH_DEVICE 0x0D` `[ascii MAC]` (added 2026-11-01, `CAP_PHONE_SWITCH 0x400`: the device screen's Connect while another phone projects. With another phone's WIRELESS session live, btd ends it through the arbiter-preempt go-quiet teardown, pages the named phone, and for 45 s refuses every other phone so the dropped one cannot re-dial in first; idle or already that phone, it is a connect. Never ends a wired session. `MGMT_ACK` 1 = not a MAC, not bonded, or btd unreachable); `MGMT_WIFI_LINK 0x0E` `[1][link key 32][ssid_len][ssid][psk_len][psk]` (the hotspot mode), `[2][link key 32][band]` (mode `ap`, 27 Nov 2026: its ACK 0 carries the AP's name and passphrase) or no body (added 24 Nov 2026, `CAP_WIFI_LINK 0x800`: set up or remove the Wi-Fi link, below; ACK 0 = stored, applied half a second later beside the session that asked); `MGMT_WIFI_SCAN 0x0F` `[kind]` (added 30 Nov 2026, `CAP_WIFI_SCAN 0x1000`: the networks the adapter's station hears, answered with an `MGMT_ACK` that carries the list; "`MGMT_WIFI_SCAN`" below); box→host `MGMT_INFO 0x81` (with `"wifi_link":{"mode","state","channel","ap_channel"}` with no link or in the hotspot mode, `{"mode","state","ap_band","ap_channel","band_pending"}` in mode `ap`, and with a link stored a last key `"usb_only"`, below) / `MGMT_ACK 0x82` | all |
+| `0x0040` | MGMT | box management, request/response (the app's "CCPA" tab): host→box `MGMT_GET_INFO 0x01` / `MGMT_REBOOT 0x02` / `MGMT_FORGET_ALL 0x03` / `MGMT_FORGET_DEVICE 0x04` / `MGMT_RESTART_WIRELESS 0x05` / `MGMT_ENTER_NCM 0x06` (added 2026-09-03: box arms the persistent `/script/ncm_only` flag, drops any `/script/ocbm_trial` dead-man, ACKs, reboots into NCM maintenance mode; sticky — return over ssh with `rm /script/ncm_only; reboot`. Bench: `ocbm-host ncm`); `MGMT_INSTALL_CONFIRM 0x0A` / `MGMT_GO_STOCK 0x0B` (added 2026-10-28 for the one-file install, advertised as `CAP_INSTALL 0x100`; `MGMT_INFO` carries `"install":"trial"\|"confirmed"\|"final"\|"none"`. CONFIRM moves `/script/ocbm_mode` from `trial` to `confirmed`, and when that session ends, or at the next start if the power was cut first, the box removes the Carlinkit stack for good (`ccpa/installer/ocbm_finish.sh`), so only an app that shows the user "Go back to stock" for the rest of the session may send it. GO_STOCK, while stock is still kept, ACKs and runs `ocbm_revert.sh`, which restarts the box on stock firmware; status 1 in `final` or on a box without the one-file install. Bench: `ocbm-host install [vid pid] info\|confirm\|stock`); `MGMT_SET_POLICY 0x07` / `MGMT_CONNECT_DEVICE 0x08` (`CAP_PHONE_POLICY 0x40`); `MGMT_SWITCH_DEVICE 0x0D` `[ascii MAC]` (added 2026-11-01, `CAP_PHONE_SWITCH 0x400`: the device screen's Connect while another phone projects. With another phone's WIRELESS session live, btd ends it through the arbiter-preempt go-quiet teardown, pages the named phone, and for 45 s refuses every other phone so the dropped one cannot re-dial in first; idle or already that phone, it is a connect. Never ends a wired session. `MGMT_ACK` 1 = not a MAC, not bonded, or btd unreachable); `MGMT_WIFI_LINK 0x0E` `[1][link key 32][ssid_len][ssid][psk_len][psk]` (the hotspot mode), `[2][link key 32][band]` (mode `ap`, 27 Nov 2026: its ACK 0 carries the AP's name and passphrase) or no body (added 24 Nov 2026, `CAP_WIFI_LINK 0x800`: set up or remove the Wi-Fi link, below; ACK 0 = stored, applied half a second later beside the session that asked); `MGMT_WIFI_SCAN 0x0F` `[kind]` (added 30 Nov 2026, `CAP_WIFI_SCAN 0x1000`: the networks the adapter's station hears, answered with an `MGMT_ACK` that carries the list; kind `0x02` FORCE and status 5 `BUSY_AP` the same day, no new bit; "`MGMT_WIFI_SCAN`" below); box→host `MGMT_INFO 0x81` (with `"wifi_link":{"mode","state","channel","ap_channel"}` with no link or in the hotspot mode, `{"mode","state","ap_band","ap_channel","band_pending"}` in mode `ap`, and with a link stored a last key `"usb_only"`, below) / `MGMT_ACK 0x82` | all |
 | `0x0042` | LOG | **box→host only:** the box's own logs, streamed live. Payload = one or more back-to-back entries, `[source u8][flags u8][seq u16 LE][unix_ms u64 LE][len u16 LE][text]`, packed up to a 4096 B payload per frame. Off until the host sends `CT_LOG_CTL`. See below | all |
 | `0xF000–0xFFFF` | reserved: **experimental / vendor** | — | — |
 
@@ -749,10 +749,11 @@ permission (the owner, 30 Nov 2026). Only on a box whose `HELLO_ACK` carries `CA
 session on USB or the Wi-Fi link alike (a USB-only start too); never on a set-up link (M3), whose `HELLO_ACK` carries
 `CAP_WIFI_LINK` alone and which any verb but `MGMT_WIFI_LINK` closes. **Not supported:** a box without the bit (every
 build before 30 Nov 2026) sends nothing back for an unknown verb (ocbmd's `handle_mgmt` passes it by), so the request
-only times out: gate on the bit, never on a timeout.
+only times out: gate on the bit, never on a timeout. Kind `0x02` FORCE and status `5` BUSY_AP (below) came the same day
+with no bit of their own: no firmware with `CAP_WIFI_SCAN` and without them ever shipped.
 
-Request, 2 B exactly: `[0x0F][kind]`, kind `0x00` LAST or `0x01` FRESH. Reply, always one `MGMT_ACK`, the list after
-its status as in `MGMT_WIFI_LINK` v2's:
+Request, 2 B exactly: `[0x0F][kind]`, kind `0x00` LAST, `0x01` FRESH or `0x02` FORCE. Reply, always one `MGMT_ACK`, the
+list after its status as in `MGMT_WIFI_LINK` v2's:
 
 ```
 [0x82][0x0F][status u8][age u16 LE][count u8], then count entries of
@@ -762,7 +763,9 @@ its status as in `MGMT_WIFI_LINK` v2's:
 - `status`: `0` OK; `1` BUSY, a FRESH could not run now (below): ask again in a few seconds; `2` FAILED, the last FRESH's
   scan failed or did not end, or the request was malformed (any other length or kind: no list, nothing starts); `3`
   NO_RADIO, this adapter has no station to scan with (one wireless interface, no mapped radio backend, no supplicant),
-  for the boot; `4` SCANNING, a FRESH's scan is under way.
+  for the boot; `4` SCANNING, a FRESH's scan is under way; `5` BUSY_AP, a scan is refused only because the CarPlay access
+  point holds the station's interface and no link is stored: a FORCE scan would work, at the cost of restarting CarPlay
+  (below). A FORCE's outcome is a FRESH's (FORCE below; "FRESH" in this section covers both unless it says otherwise).
 - `age`: how many seconds ago the OLDEST entry of the list was heard, at most `0xFFFE`; `0xFFFF` with no list (none
   heard since ocbmd started, or not known).
 - The entries, `count` of them, at most 32, one per NETWORK NAME: the adapter collapses duplicates (a name on several
@@ -791,10 +794,11 @@ FRESH's list however old (in ocbmd's RAM: gone when ocbmd starts again), or none
 FRESH starts one scan of every channel the station's driver offers on both bands (no channel list: the radar channels
 are listened to) and answers at once: `4` started (or one under way already: never two), `0` with the last FRESH's list
 when that scan ended under 10 s ago (no new scan), `2` when it could not be started at all. Whether the radio lets it
-scan is the adapter's scripts' to say, a moment later: BUSY (`1`) and NO_RADIO (`3`) come as LAST's status, usually
-within half a second (as built on 30 Nov 2026; a host that takes every status from either reply needs nothing else).
-Its outcome: ask LAST about once a second while it says `4`. The scan ends within 40 s of the FRESH (most in about 10 s: not measured), and LAST then says `0` with the list that
-scan heard (its age a few seconds), or `1`, `2` or `3`. Not one delayed reply: Carlink's MGMT lane takes one request at a
+scan is the adapter's scripts' to say, a moment later: BUSY (`1`), BUSY_AP (`5`) and NO_RADIO (`3`) come as LAST's
+status, usually within half a second (as built on 30 Nov 2026; a host that takes every status from either reply needs
+nothing else). Its outcome: ask LAST about once a second while it says `4`. The scan ends within 40 s of the FRESH (most
+in about 10 s: not measured), and LAST then says `0` with the list that scan heard (its age a few seconds), or `1`, `2`,
+`3` or `5`. Not one delayed reply: Carlink's MGMT lane takes one request at a
 time, waits 5 s for an answer and 10 s for the line, a full scan can outlast both, and the scan itself can drop a Wi-Fi
 link (below); the lane's other long jobs (`MGMT_UPDATE`, `MGMT_WIFI_LINK`'s apply) answer at once and are followed the
 same way.
@@ -803,18 +807,37 @@ BUSY, when a FRESH would meet: a CarPlay session starting (`/tmp/session_healthy
 phase (`/tmp/bt_phase` 1 to 6) or handed the AP (`/tmp/carplay_transport`), or a host's or the adapter's own session
 raised `/tmp/host_present` under 40 s ago, by the uptime ocbmd stamped then: the station keeper's own quiet); a radio
 bring-up holding the wlan lock (an AP's start, the boot preload, the set-up network's); with no hotspot set up, an AP on
-the station's interface; in the hotspot mode, hostapd starting, the keeper's pause for a CarPlay start, or the keeper
-or its supplicant not up.
+the station's interface other than the CarPlay AP of an adapter with no link (the set-up network; the key alone's AP, a
+link being stored); in the hotspot mode, hostapd starting, the keeper's pause for a CarPlay start, or the keeper or its
+supplicant not up. Every one of these stays `1`; only the state below is `5`.
 
-**With no link and a phone's wireless CarPlay on the adapter, a FRESH is BUSY for that whole session** (the first set-up's
-usual state). An adapter with no link runs its AP as 2.7.1 does, on the first wireless interface, the station's `sta0`;
-the other, `wlan0`, is the driver's uAP interface, and the IW416's factory moal (437.p20) will not make it a station:
-its `woal_cfg80211_change_virtual_intf` says "Skip change virtual intf type on uap", and nothing on the adapter can add
-an interface. So there is no station to scan with beside that AP short of restarting it (the phone's CarPlay would
-drop and come back), which this build never does. The scan works there with no phone on Wi-Fi (no AP up), once that
-session ends, or with a link set up (both modes put the AP on `wlan0`, the station on `sta0`). Moving the no-link AP to
-`wlan0` too would make it work in every state, at the cost of changing every no-link adapter's radio from 2.7.1's (the
-owner's decision; not built).
+**BUSY_AP: with no link stored, the CarPlay AP holds the station's interface.** An adapter with no link runs its AP as
+2.7.1 does, on the first wireless interface, the station's `sta0`; the other, `wlan0`, is the driver's uAP interface,
+and the IW416's factory moal (437.p20) will not make it a station: its `woal_cfg80211_change_virtual_intf` says "Skip
+change virtual intf type on uap", and nothing on the adapter can add an interface. That AP is up from a host's arrival
+to its departure whenever wireless is on, phone or no phone (the supervisor raises it beside Bluetooth as the host comes,
+`ap_enabled` about 1.2 s after), so with no link a FRESH meets it for the whole of a host's session over USB: the first
+set-up's usual state. There a FRESH's outcome is `5` (the first build of 30 Nov said `1`), and only when a FORCE could
+scan: an adapter with no station to scan with says `3` there, as it does with no AP up. FRESH scans with no AP up
+(`wireless: false`, the radios inhibited, a wired session holding them) and with a link set up (both modes put the AP on
+`wlan0`, the station on `sta0`). Moving the no-link AP to `wlan0` too would make a FRESH work in every state, at the cost
+of changing every no-link adapter's radio from 2.7.1's (the owner's decision; not built).
+
+FORCE (`0x02`; the owner's decision of 30 Nov 2026, "Option B"): Carlink sends it only when the driver asked for it after
+a `5` ("Scan anyway: CarPlay will restart"). It answers as FRESH does (`4` at once, `0` with a list under 10 s old, `2`
+when nothing could start), and its outcome is polled with LAST the same way. In the BUSY_AP state it takes the AP down,
+scans every channel on both bands with its own supplicant on `sta0` (FRESH's no-link path), then brings the AP back
+exactly as a normal session start does, so the phone's CarPlay reconnects by itself: the phone's CarPlay session is ended
+first, by the session's normal teardown (as `MGMT_RESTART_WIRELESS` ends it), so the phone is not left on a network that
+went away; the AP comes back on its own channel and settings; the bonded phone is paged again at once by the session's
+start, its defaults unchanged. The host stays connected throughout and sees the phone's session end and start again
+through the usual messages (`CT_PROJ_MODE` to none and back, `CT_BT_PHASE`, the video's new key), as after Restart
+wireless: nothing of it is an adapter fault. CarPlay is gone for about 20 s. If the scan fails, the AP comes back all
+the same. In any other state FORCE is FRESH: it never takes down an AP a scan can run beside, and never touches the
+hotspot mode's or mode `ap`'s arrangement. FORCE is never implied: a FRESH in the BUSY_AP state still ends in `5`.
+During a call, as far as the adapter can tell (the head unit's microphone stream to the phone open: a call from dialling
+or answering to its end, and Siri), a FORCE in the BUSY_AP state ends in `1` and nothing restarts; a call still ringing
+opens no such stream, so Carlink offers no FORCE while it shows any call.
 
 Where it scans. ocbmd runs `/script/wifi_sta.sh scan fresh|last` and reads its stdout through a pipe: the list as
 `ocbmd wpa ... list` prints it (`L`, the age as u16 LE, then the list as above) or a word, `busy`, `none` or `failed`.
@@ -848,7 +871,8 @@ starting`, `wifi_scan: busy, the wlan lock held`, `wifi_scan: busy, an AP holds 
 
 Example (the test vector in ocbmd's `scan.rs`): LAST answered with two networks, the list 3 s old: `Example Net` on
 channel 6 at -40 dBm, WPA2-PSK, the hotspot the link holds; and the 4 bytes `43 61 66 e9` (not UTF-8) on 36 at -71 dBm,
-open. Then a FRESH just started with nothing known yet.
+open. Then a FRESH just started with nothing known yet. Then, with no link and the CarPlay AP up, LAST after that FRESH
+with nothing heard before (`5`, no list), and the FORCE the driver then asks for (the request, `[0x0F][0x02]`).
 
 ```
 82 0f 00 03 00 02
@@ -856,6 +880,9 @@ open. Then a FRESH just started with nothing known yet.
 04 43 61 66 e9 3c 14 b9 00 04
 
 82 0f 04 ff ff 00
+
+82 0f 05 ff ff 00
+0f 02
 ```
 
 ## Route A: the phone's video inside CarPlay (OCBM 2.0, 12 Nov 2026)
