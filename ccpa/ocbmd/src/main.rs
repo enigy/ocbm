@@ -4191,8 +4191,10 @@ impl Daemon {
                     if self.wifi.on {
                         self.release_box("it sent CT_STOP");
                     } else if self.wifi.conf.is_some() {
-                        // A USB-only start: back to Wi-Fi hosts once USB is quiet (Daemon::back_at).
+                        // A USB-only start: back to Wi-Fi hosts once USB is quiet (Daemon::back_at), and with no
+                        // session without a host at that start: this host ended its own (Daemon::mark_back_after_stop).
                         self.wifi.back = Some(Instant::now());
+                        self.wifi.back_stopped = true;
                     }
                 } else if pl.first() == Some(&p::CT_RADIO) {
                     // App-commanded mid-session radio kill switch (docs/carplay/04_CAPABILITIES_AND_CONFIG.md radio gating). Actuation
@@ -4575,6 +4577,10 @@ impl Daemon {
         let quiet = self.last_frame.is_none_or(|t| now.saturating_duration_since(t) >= wifi::HOLD_SILENCE);
         if self.wifi.restart_when_idle && self.wifi.via.is_none() && !self.present && self.rearm_deadline.is_none() && quiet {
             eprintln!("[ocbmd] wifi: restarting now that no host holds the box (the transports start afresh)");
+            self.mark_back_after_stop(); // a link set up over USB: this exit comes first after its host's CT_STOP
+            if cfg!(test) {
+                return; // the tests stop at the decision: the exit is the process's
+            }
             clear_session_state_for_exit(INSTALL_MODE_FILE, start_install_finish);
             std::process::exit(0);
         }
@@ -4583,6 +4589,7 @@ impl Daemon {
         if let Some(t) = at.filter(|t| now >= *t) {
             let quiet = now.saturating_duration_since(t) + wifi::HOLD_SILENCE;
             eprintln!("[ocbmd] wifi: USB host quiet for {} s: back to Wi-Fi hosts", quiet.as_secs());
+            self.mark_back_after_stop();
             self.wifi.back = None;
             if cfg!(test) {
                 return; // the tests stop at the decision: the exit is the process's
@@ -4611,6 +4618,17 @@ impl Daemon {
             return None;
         }
         Some(self.last_frame.map_or(since, |t| t.max(since)) + wifi::HOLD_SILENCE)
+    }
+
+    /// Just before an exit for the start that takes Wi-Fi hosts again (30 Nov 2026, the owner's decision): when this
+    /// start's USB host ended its session with CT_STOP and has not come back (wifi::Side::back_stopped: the display
+    /// off, Close app, Reset connection), that start begins no session without a host (wifi::BACK_AFTER_STOP_FLAG,
+    /// [`Daemon::self_session_at_start`]). A USB host that never spoke in this start, or one whose heartbeat stopped,
+    /// ended nothing: the next start's own session runs as at power-up.
+    fn mark_back_after_stop(&self) {
+        if self.wifi.back.is_some() && self.wifi.back_stopped {
+            wifi::set_back_after_stop();
+        }
     }
 
     /// Apply the link as stored: start or stop taking Wi-Fi hosts, hand the listener a new key, restart the station
@@ -4840,6 +4858,26 @@ fn self_start_wanted() -> bool {
 
 /// M2, the session this adapter starts by itself (Wi-Fi mode).
 impl Daemon {
+    /// At ocbmd's start in Wi-Fi mode: the session with no host starts now ([`Daemon::self_session_start`]), save at the
+    /// start a USB-only start went back to Wi-Fi hosts with after its USB host's CT_STOP (`after_stop`,
+    /// wifi::BACK_AFTER_STOP_FLAG; the owner's decision of 30 Nov 2026). That host ended its session (the display off,
+    /// Close app, Reset connection), so no phone is paged into CarPlay with nobody watching for up to SELF_FIRST_WAIT:
+    /// Bluetooth stays as between sessions, and a host's SUBSCRIBE starts that host's session, as with M2 switched off.
+    /// The boot's M2 is not spent (no SELF_OVER_FILE): a later start's runs as before.
+    fn self_session_at_start(&mut self, after_stop: bool, now: Instant) {
+        if !self.wifi.on {
+            return;
+        }
+        if after_stop {
+            eprintln!(
+                "[ocbmd] wifi: back to Wi-Fi hosts after the USB host's CT_STOP: no session without a host this start \
+                 (no phone paged); the adapter waits for a host"
+            );
+        } else if self_start_wanted() {
+            self.self_session_start(now);
+        }
+    }
+
     /// Start the CarPlay session with no host: the kept config landed for carplayd and the supervisor, and presence
     /// raised as a host's SUBSCRIBE raises it, so the supervisor's own session start runs (Bluetooth, the bonded phones
     /// paged, the AP, carplayd). The connect timeline's origin is this moment.
@@ -5540,6 +5578,8 @@ fn main() {
     // mode ap). Without one, or for the one USB-only start after a USB host took the box on a serializing driver, this
     // is the USB daemon of 2.7.1.
     let usb_once = wifi::take_usb_once();
+    // The start a USB-only start went back to Wi-Fi hosts with after its USB host's CT_STOP: no session without a host.
+    let after_stop = wifi::take_back_after_stop();
     let link_conf = wifi::read_link_conf(wifi::LINK_FILE);
     let wifi_mode = link_conf.is_some() && !usb_once;
     if usb_once && link_conf.is_some() {
@@ -5729,12 +5769,11 @@ fn main() {
     if let Err(e) = File::create(ALIVE_FILE) {
         eprintln!("[ocbmd] cannot create {ALIVE_FILE} ({e}) — supervisor liveness unavailable");
     }
-    // M2: with the Wi-Fi link set up, the CarPlay session starts now, with no host (Daemon::self_session_start). A
-    // parked mark an earlier ocbmd left goes first (a USB-only start, say, has no session of its own).
+    // M2: with the Wi-Fi link set up, the CarPlay session starts now, with no host (Daemon::self_session_start), save
+    // after a USB host's CT_STOP (Daemon::self_session_at_start). A parked mark an earlier ocbmd left goes first (a
+    // USB-only start, say, has no session of its own).
     wifi::set_parked(false);
-    if d.wifi.on && self_start_wanted() {
-        d.self_session_start(Instant::now());
-    }
+    d.self_session_at_start(after_stop, Instant::now());
     let mut last_alive_touch: Option<Instant> = None;
     let mut usb_rearmed = Instant::now();
     // Auto-reap forked children (the CONSOLE root shell) so exited console sessions don't become
@@ -9194,6 +9233,12 @@ mod tests {
 
     // ---- 30 Nov 2026: a USB-only start goes back to Wi-Fi hosts once its USB host has left --------------------------
 
+    /// The tests that write or read wifi::BACK_AFTER_STOP_FLAG (the exits after a USB host's CT_STOP), one at a time.
+    fn back_after_stop_lock() -> std::sync::MutexGuard<'static, ()> {
+        static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        L.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A USB-only start's daemon (main: a USB host took the box on a serializing driver, a link stored): no Wi-Fi side,
     /// and its USB host away from `t` until its HELLO or SUBSCRIBE (wifi::Side::back).
     fn td_usb_only(t: Instant) -> Daemon {
@@ -9207,10 +9252,14 @@ mod tests {
     /// of silence", no restart) and every Wi-Fi try was refused for the rest of the boot. Now: once its USB host has
     /// said CT_STOP, HOLD_SILENCE with no USB frame (a frame after it starts the time again) and no host's session
     /// takes the box back to Wi-Fi hosts; a start whose USB host never spoke goes back as well. The alarm that ends a
-    /// read the driver keeps follows the time (here its field: the tests send no signal).
+    /// read the driver keeps follows the time (here its field: the tests send no signal). After its host's CT_STOP the
+    /// exit leaves the mark that keeps the next start from paging a phone (the owner's decision, 30 Nov); with no host
+    /// in the start, none.
     #[test]
     fn a_usb_only_start_goes_back_to_wifi_hosts_once_its_usb_host_has_left_and_usb_is_quiet() {
         let _flag = presence_flag_lock();
+        let _mark = back_after_stop_lock();
+        let _ = std::fs::remove_file(wifi::BACK_AFTER_STOP_FLAG);
         let t0 = Instant::now();
         let mut d = td_usb_only(t0);
         assert_eq!(d.back_at(), Some(t0 + wifi::HOLD_SILENCE), "no host yet: from the start");
@@ -9219,6 +9268,7 @@ mod tests {
         assert_eq!(d.wifi.wake, Some(t0 + wifi::HOLD_SILENCE), "the alarm set for it");
         d.wifi_tick(t0 + wifi::HOLD_SILENCE, true);
         assert!(d.wifi.back.is_none(), "back to Wi-Fi hosts (the tests stop at the decision)");
+        assert!(!wifi::take_back_after_stop(), "no host ended a session here: the next start's own session runs");
         // A host's session, then its CT_STOP.
         let mut d = td_usb_only(Instant::now());
         d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x0700_0001, b""), Instant::now());
@@ -9233,8 +9283,80 @@ mod tests {
         d.last_frame = Some(stop + Duration::from_secs(5));
         d.wifi_tick(stop + Duration::from_secs(14), true);
         assert!(d.wifi.back.is_some() && d.wifi.wake == Some(stop + Duration::from_secs(15)), "the alarm moved with it");
+        assert!(!std::path::Path::new(wifi::BACK_AFTER_STOP_FLAG).exists(), "no mark before the exit");
         d.wifi_tick(stop + Duration::from_secs(15), true);
         assert!(d.wifi.back.is_none(), "back");
+        assert!(wifi::take_back_after_stop(), "after its CT_STOP: the next start begins no session without a host");
+        assert!(!wifi::take_back_after_stop(), "taken once");
+        let _ = std::fs::remove_file(CARPLAY_CFG_FILE);
+    }
+
+    /// A link set up over USB on such a driver restarts ocbmd once its USB host is quiet (restart_when_idle), which
+    /// after that host's CT_STOP comes before the return: the same mark, so the start it restarts into pages no phone
+    /// either. A host whose heartbeat stopped (no CT_STOP) ended nothing on purpose: no mark.
+    #[test]
+    fn a_link_set_up_over_usb_restarts_after_its_hosts_ct_stop_with_the_same_mark() {
+        let _flag = presence_flag_lock();
+        let _mark = back_after_stop_lock();
+        let _ = std::fs::remove_file(wifi::BACK_AFTER_STOP_FLAG);
+        // A plain USB start (no link at its start) whose host set the link up over USB: Wi-Fi hosts from the next start.
+        let usb_set_up = || {
+            let mut d = td();
+            d.wifi.conf = Some(wifi::LinkConf::on_ap(ocbm_link::LinkKey([0x53; 32]), wifi::Band::G24, None));
+            d.wifi.restart_when_idle = true;
+            d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x0700_0003, b""), Instant::now());
+            subscribe(&mut d, b"cfg: usb\n");
+            d
+        };
+        let mut d = usb_set_up();
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        let stop = d.wifi.back.expect("its CT_STOP");
+        d.last_frame = Some(stop);
+        d.wifi_tick(stop + wifi::HOLD_SILENCE - Duration::from_millis(1), true);
+        assert!(!std::path::Path::new(wifi::BACK_AFTER_STOP_FLAG).exists(), "not before");
+        d.wifi_tick(stop + wifi::HOLD_SILENCE, true);
+        assert!(wifi::take_back_after_stop(), "the restart after its CT_STOP: the next start pages no phone");
+        // Its heartbeat stopped instead.
+        let mut d = usb_set_up();
+        d.go_idle(true);
+        let t = Instant::now();
+        d.last_frame = Some(t);
+        d.wifi_tick(t + wifi::HOLD_SILENCE, true);
+        assert!(!d.present && !wifi::take_back_after_stop(), "no CT_STOP: the next start's own session runs");
+        let _ = std::fs::remove_file(CARPLAY_CFG_FILE);
+    }
+
+    /// The start ocbmd goes back to after its USB host's CT_STOP (the mark taken) begins no session without a host: no
+    /// presence, no parked mark, no phone paged, and the boot's M2 not spent. A host's SUBSCRIBE then starts its own
+    /// session, as with M2 switched off, and its CT_STOP ends it at once (no hold). Any other start in Wi-Fi mode begins
+    /// the adapter's own session as at power-up; a start not in Wi-Fi mode, none.
+    #[test]
+    fn the_start_after_a_usb_hosts_ct_stop_pages_no_phone_until_a_host_comes() {
+        let _flag = presence_flag_lock();
+        let _ = std::fs::remove_file(SELF_OVER_FILE);
+        std::fs::write(SESSION_CFG_FILE, b"cfg: kept\n").unwrap();
+        let parked = || std::path::Path::new(wifi::PARKED_FLAG).exists();
+        wifi::set_parked(false);
+        let mut d = td_wifi();
+        d.self_session_at_start(true, Instant::now());
+        assert!(!d.present && d.selfs.is_none() && !parked(), "no session without a host: no phone paged");
+        assert!(self_start_wanted(), "the boot's own session not spent: a later start's runs");
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x2200_0003, b""));
+        subscribe(&mut d, b"cfg: kept\n");
+        assert!(d.present && d.subscribed && d.selfs.is_none(), "the host's own session");
+        assert_eq!(std::fs::read_to_string(HOST_PRESENT_FLAG).unwrap().trim(), "1", "the supervisor's session start");
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(!d.present && d.selfs.is_none(), "its CT_STOP ends it at once");
+        // Any other Wi-Fi-mode start: the adapter's own session, as at power-up.
+        let mut d = td_wifi();
+        d.self_session_at_start(false, Instant::now());
+        assert!(d.present && d.selfs.is_some() && parked(), "M2 as before");
+        wifi::set_parked(false);
+        // Not in Wi-Fi mode (no link, a USB-only start): none either way.
+        let mut d = td();
+        d.self_session_at_start(false, Instant::now());
+        assert!(!d.present && d.selfs.is_none());
+        let _ = std::fs::remove_file(SESSION_CFG_FILE);
         let _ = std::fs::remove_file(CARPLAY_CFG_FILE);
     }
 

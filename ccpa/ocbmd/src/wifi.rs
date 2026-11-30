@@ -65,6 +65,14 @@ pub const STA_STATE: &str = "/tmp/ocbmd_selftest_wifi_link_state";
 pub const USB_ONCE_FLAG: &str = "/tmp/ocbmd_usb_once";
 #[cfg(test)]
 pub const USB_ONCE_FLAG: &str = "/tmp/ocbmd_selftest_usb_once";
+/// One start with no CarPlay session without a host (M2), then gone (30 Nov 2026, the owner's decision): set just
+/// before a start that took no Wi-Fi host exits to take them again after its USB host ended its session with CT_STOP
+/// ([`Side::back_stopped`]: the display off, Close app, Reset connection), so a display-off stop does not page the
+/// phone and park it for up to 180 s. tmpfs: a power-up never sees it.
+#[cfg(not(test))]
+pub const BACK_AFTER_STOP_FLAG: &str = "/tmp/ocbmd_back_after_stop";
+#[cfg(test)]
+pub const BACK_AFTER_STOP_FLAG: &str = "/tmp/ocbmd_selftest_back_after_stop";
 /// The bench's interface lever: the listener binds this interface's address instead of the station's or the AP's (a
 /// wired bench over NCM, say). Never the AP's subnet. Read at each look; "off" or empty reads as unset.
 #[cfg(not(test))]
@@ -1319,6 +1327,15 @@ pub fn set_usb_once() {
     let _ = std::fs::write(USB_ONCE_FLAG, b"1\n");
 }
 
+/// True once, if [`BACK_AFTER_STOP_FLAG`] was set; removes it.
+pub fn take_back_after_stop() -> bool {
+    std::fs::remove_file(BACK_AFTER_STOP_FLAG).is_ok()
+}
+
+pub fn set_back_after_stop() {
+    let _ = std::fs::write(BACK_AFTER_STOP_FLAG, b"1\n");
+}
+
 /// Which transport a host frame came over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Via {
@@ -1357,6 +1374,10 @@ pub struct Side {
     /// CT_STOP; None from a host's HELLO or SUBSCRIBE until its CT_STOP. [`HOLD_SILENCE`] on from the later of this and
     /// USB's last frame, with no host's session up, ocbmd starts again taking Wi-Fi hosts (main.rs `Daemon::back_at`).
     pub back: Option<Instant>,
+    /// Set with `back` at its USB host's CT_STOP and never cleared: `back` set at the start comes before any, so `back`
+    /// with this set runs from a CT_STOP, and the start ocbmd then goes back to begins no session without a host
+    /// ([`BACK_AFTER_STOP_FLAG`], main.rs `Daemon::mark_back_after_stop`).
+    pub back_stopped: bool,
     /// When the alarm that ends a read of the device the driver keeps until the host writes is set for (`back_at`).
     pub wake: Option<Instant>,
     /// The link as stored.
@@ -1397,6 +1418,7 @@ impl Side {
             pending: None,
             restart_when_idle: false,
             back: None,
+            back_stopped: false,
             wake: None,
             conf: None,
             apk: ApKeep::default(),
