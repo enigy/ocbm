@@ -460,6 +460,10 @@ firmware's energy detect, which no switch reached; in git, this document at d100
 
 `/tmp/bench_wifi_selfstart_off` or `/etc/ocbm/bench_wifi_selfstart_off` (set unless "off"; the owner's
 `/etc/ocbm/wifi_selfstart_off` too): no CarPlay session without a host (M2 off) on an adapter with the link set up.
+ocbmd's own `/tmp/ocbmd_back_after_stop` (no switch: written as a USB-only start exits after its USB host's `CT_STOP`,
+taken by the next start) turns M2 off for that one start (`wifi: back to Wi-Fi hosts after the USB host's CT_STOP: no
+session without a host this start (no phone paged); the adapter waits for a host`); on the dev adapter
+`/tmp/ocbmd_acc_direct_io` gives it the truck's single loop until a power-off.
 `/tmp/bench_wifi_link_if` holding an interface name: ocbmd's listener binds that interface's address instead of the
 station's or the AP's (never the AP's or NCM's subnet), e.g. a wired bench; a handshake there keeps no band on trial. A
 link's end lines (`wifi: link N reader ended: ...`, `... writer ended: ...`) say who closed it (`the host closed the

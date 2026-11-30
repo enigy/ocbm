@@ -850,10 +850,13 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   answer and no log line for 7 minutes; the reader's one read, parked since ocbmd's start, never completed. Now its read
   is issued afresh, the device opened again, every 10 s (a signal ends it: EINTR) and a second after a failed read. Not
   benched: that this module completes the fresh read, and that its wait takes the signal. That USB-only start now goes
-  back to Wi-Fi hosts 10 s after its USB host's CT_STOP with no USB frame (30 Nov: the truck stayed USB only for the rest
-  of each boot after one fall-back; MGMT_INFO `wifi_link` `usb_only`); not benched: the return on either unit, and that
-  the SIGALRM that ends the loop's own read of the device at the 10 s mark is taken by the truck's module (its quiet
-  restart after a USB set-up on 30 Nov, inferred from Carlink's log, suggests its loop did not wait in that read). The
+  back to Wi-Fi hosts 10 s after its USB host's CT_STOP with no USB frame (30 Nov: the truck stayed USB only for the
+  rest of each boot after one fall-back; MGMT_INFO `wifi_link` `usb_only`), and the start it goes back to begins no M2
+  session (the owner's decision, 30 Nov: a display-off stop paged the phone into CarPlay for up to 180 s), so a host
+  coming back within those 180 s gets a cold start (the phone paged at its SUBSCRIBE), not an attach; not benched: the
+  return and that start on either unit, and that the SIGALRM that ends the loop's own read of the device at the 10 s
+  mark is taken by the truck's module (its quiet restart after a USB set-up on 30 Nov, inferred from Carlink's log,
+  suggests its loop did not wait in that read). The
   update package needs room
   for the supplicant again (round 1: 3,880 KB of a final adapter's 3,900; round 2, without it: 3,447; this round's
   figure in the hand-off notes). A newer driver (the plan's option 2) was judged a no-go on 27 Nov.

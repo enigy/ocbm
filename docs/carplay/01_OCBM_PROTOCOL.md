@@ -680,14 +680,21 @@ once its USB host has said `CT_STOP` and no USB frame has come for 10 s, with no
 taking Wi-Fi hosts (`wifi: USB host quiet for N s: back to Wi-Fi hosts`); likewise when no USB host speaks in the first
 10 s of that start. A USB host that is there keeps the start USB only, silent or not, until its own `CT_STOP` (from its
 `CT_HELLO` or `CT_SUBSCRIBE`; a heartbeat lost past the grace ends its session but sends nothing back), so a host that
-comes back over USB pays one restart, as at power-up; the start it goes back to is a Wi-Fi-mode start like a
-power-up's, the adapter's own session with no host included (M2, below). The USB transport dropping restarts `ocbmd`
-too, in Wi-Fi mode. On a driver whose read waits for the host, an alarm (SIGALRM, its handler a no-op) ends that read
-at the 10 s mark; it is set only while the USB host is away. A host that finds the adapter USB only should keep looking
-on Wi-Fi for 20 s after its own `CT_STOP` (the restart takes up to about 14 s). MGMT_INFO's `wifi_link` ends, with a
-link stored, in `"usb_only":true|false`: true while this start takes no Wi-Fi host (that USB-only start, a link set up
-over USB on such a driver, which takes effect at `ocbmd`'s next start, or a listener that could not start); with no link
-there is no such key. Read it leniently: a box before 30 Nov 2026 sends none.
+comes back over USB pays one restart, as at power-up. The start it goes back to is a Wi-Fi-mode start; after its USB
+host's `CT_STOP` (Carlink's display off, Close app, Reset connection) it begins no session without a host (the owner's
+decision of 30 Nov 2026: M2, below, would page the phone into CarPlay with nobody watching for up to 180 s of a stop).
+Bluetooth stays as between sessions, no phone is paged, and a host's `CT_SUBSCRIBE` starts that host's session
+(`wifi: back to Wi-Fi hosts after the USB host's CT_STOP: no session without a host this start ...`; ocbmd's
+`/tmp/ocbmd_back_after_stop`, written as the USB-only start exits, taken at the next start). The restart a link set up
+over USB on such a driver waits for, which after its host's `CT_STOP` comes first, does the same. With no USB host in
+that start, or one whose heartbeat stopped, the start it goes back to begins the adapter's own session as a power-up's
+does. The USB transport dropping restarts `ocbmd` too, in Wi-Fi mode. On a driver whose read waits for the host, an
+alarm (SIGALRM, its handler a no-op) ends that read at the 10 s mark; it is set only while the USB host is away. A host
+that finds the adapter USB only should keep looking on Wi-Fi for 20 s after its own `CT_STOP` (the restart takes up to
+about 14 s). MGMT_INFO's `wifi_link` ends, with a link stored, in `"usb_only":true|false`: true while this start takes
+no Wi-Fi host (that USB-only start, a link set up over USB on such a driver, which takes effect at `ocbmd`'s next start,
+or a listener that could not start); with no link there is no such key. Read it leniently: a box before 30 Nov 2026
+sends none.
 
 2.4 GHz on the IW416 (ADDENDUM 29, 28 Nov 2026): its firmware's energy detect read every 2.4 GHz channel busy on this
 board, so nothing was sent at 2.4 GHz, AP or station; with a link set up the box turns it off before the first 2.4 GHz
@@ -697,14 +704,15 @@ Wi-Fi link is set up, and the owner decides about that before any release. (A ro
 with `MGMT_ACK` status 2 and removed a hotspot's link file at its start; status 2 is no longer sent.)
 
 With a link set up the adapter also starts its CarPlay session at power-up with no host, video parked, and a host
-attaches to it at SUBSCRIBE (M2). At that attach, and when the same host comes back over a running session (its link
-lost within the heartbeat grace), the box sends one live `CT_PROJ_MODE` (no `F_REPLAY`) right after its replayed one,
-and replays on CH_METADATA what the phone said on the metadata seam meanwhile, kept in Wi-Fi mode only (`src/meta.rs`:
-the latest now-playing, route guidance, maneuver, lane, call, location and vehicle-status records, the corner mask and
-the artwork; not the command plists or route A's `dataStream` requests), as the seam's own records and at a record
-boundary of the channel's stream; a host takes them as the phone's, and one it already had changes nothing. ocbmd
-`src/wifi.rs`, `src/mdns.rs`, `src/meta.rs` and `src/edmac.rs`, and the Wi-Fi link section of
-docs/wireless/01_BT_AND_RADIO.md, have the rest; the hand-off notes of 24-28 Nov hold the contract with Carlink.
+attaches to it at SUBSCRIBE (M2; not at the start after a USB host's `CT_STOP` on a serializing driver, above). At that
+attach, and when the same host comes back over a running session (its link lost within the heartbeat grace), the box
+sends one live `CT_PROJ_MODE` (no `F_REPLAY`) right after its replayed one, and replays on CH_METADATA what the phone
+said on the metadata seam meanwhile, kept in Wi-Fi mode only (`src/meta.rs`: the latest now-playing, route guidance,
+maneuver, lane, call, location and vehicle-status records, the corner mask and the artwork; not the command plists or
+route A's `dataStream` requests), as the seam's own records and at a record boundary of the channel's stream; a host
+takes them as the phone's, and one it already had changes nothing. ocbmd `src/wifi.rs`, `src/mdns.rs`, `src/meta.rs` and
+`src/edmac.rs`, and the Wi-Fi link section of docs/wireless/01_BT_AND_RADIO.md, have the rest; the hand-off notes of
+24-28 Nov hold the contract with Carlink.
 
 First set-up with no USB (M3, `src/setup.rs`, not benched): an adapter NEVER USED (no link, no host's HELLO ever taken
 on it, no bonded phone, no kept host config, no update record) offers, 20 s after ocbmd's start if no host has spoken

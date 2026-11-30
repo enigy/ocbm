@@ -439,8 +439,9 @@ that never writes it (`start_acc_reader`); that read, parked from ocbmd's start,
 the single loop got a fresh read at each respawn; a failed read is followed by a fresh open a second later. A USB host's
 first frame there restarts ocbmd for one start on the single loop, USB only; that start goes back to Wi-Fi hosts 10 s
 after its USB host's `CT_STOP` with no USB frame since (30 Nov 2026, docs/carplay/01_OCBM_PROTOCOL.md "The Wi-Fi link"),
-and since its loop's own read may wait for the host on a module like the dev adapter's, a SIGALRM (no-op handler, no
-SA_RESTART), set only while that host is away, ends the read at that mark.
+to a start that pages no phone by itself (no M2 session there: `/tmp/ocbmd_back_after_stop`), and since its loop's own
+read may wait for the host on a module like the dev adapter's, a SIGALRM (no-op handler, no SA_RESTART), set only while
+that host is away, ends the read at that mark.
 
 ### The two physical ports
 
