@@ -76,6 +76,14 @@ const PING_EVERY: Duration = Duration::from_secs(10);
 const PING_WAIT: Duration = Duration::from_secs(2);
 /// `events`: the most different lines shown in a window.
 const MAX_SHOWN: usize = 16;
+/// `events`: [`mask`]'s word for the supplicant's failed PTK install (wpa.c `wpa_supplicant_install_ptk`), never a line
+/// of its own: the key handshake's third message came and opened with this key, which only the right key does, and the
+/// join had already ended (the 30 Nov bench: the hotspot deauthenticated it 12-45 ms after the fourth message).
+const KEY_NOT_SET: &str = "the key not set";
+/// `events`: [`mask`]'s word for the supplicant's "4-Way Handshake failed - pre-shared key may be incorrect".
+const FOUR_WAY: &str = "4-way handshake failed (the key?)";
+/// `events`: the joins in a row the hotspot ends, the key right, before one line says so.
+const ENDED_IN_A_ROW: u32 = 3;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// The subcommand, when `args` asks for it: the exit status. None: ocbmd runs as the daemon.
@@ -545,7 +553,8 @@ fn mask(e: &str) -> Option<String> {
         ("Associated with", "associated"),
         // events.c wpa_supplicant_timeout: no key handshake within 10 s of the association.
         ("Authentication with", "the key handshake timed out"),
-        ("WPA: 4-Way Handshake failed", "4-way handshake failed (the key?)"),
+        ("WPA: 4-Way Handshake failed", FOUR_WAY),
+        ("WPA: Failed to set PTK", KEY_NOT_SET),
         // sme.c's own 5 s timers (sme_auth_timer, sme_assoc_timer), at LEVEL 2.
         ("SME: Authentication timeout", "no answer to the authentication in 5 s"),
         ("SME: Association timeout", "no answer to the association in 5 s"),
@@ -619,7 +628,8 @@ fn events(dir: &Path, iface: &str, secs: u64, client_dir: &Path, misses: Option<
 
 /// `events`' state: the join step under way (when its authentication began, which step), the window's lines and how
 /// often each came again (two lists: no new generic code on flash), the lines to print, and the unanswered
-/// authentications in a row with the file they are kept in.
+/// authentications in a row with the file they are kept in; and (30 Nov 2026) whether this join's key opened the key
+/// handshake's third message ([`KEY_NOT_SET`]), when it was made, and the joins in a row the hotspot ended.
 struct Watch {
     step: Option<(Instant, &'static str)>,
     since: Instant,
@@ -627,6 +637,9 @@ struct Watch {
     again: Vec<u32>,
     out: Vec<String>,
     miss: Option<(String, u32)>,
+    key_seen: bool,
+    joined: Option<Instant>,
+    ended: u32,
 }
 
 impl Watch {
@@ -635,7 +648,50 @@ impl Watch {
     fn new(misses: Option<&str>) -> Watch {
         let had = |f: &str| std::fs::read_to_string(f).map_or(0, |s| s.trim().parse().unwrap_or(0));
         let miss = misses.map(|f| (f.to_string(), had(f)));
-        Watch { step: None, since: Instant::now(), keys: Vec::new(), again: Vec::new(), out: Vec::new(), miss }
+        Watch {
+            step: None,
+            since: Instant::now(),
+            keys: Vec::new(),
+            again: Vec::new(),
+            out: Vec::new(),
+            miss,
+            key_seen: false,
+            joined: None,
+            ended: 0,
+        }
+    }
+
+    /// A join's end as said (30 Nov 2026: "4-way handshake failed (the key?)" sent the diagnosis to the password while
+    /// the hotspot was deauthenticating the station right after its key handshake). A disconnect the hotspot sent (not
+    /// locally generated) says so with its reason; the key handshake's failure after its third message opened with this
+    /// key ([`KEY_NOT_SET`]) is the hotspot's end of the join too, and the supplicant's WRONG_KEY for it is marked not
+    /// the key; with no third message, the key's line as before. Counts the joins in a row the hotspot ended, the key
+    /// right: after the handshake, or within [`WINDOW`] of the join made; a key that failed or timed out, or a join
+    /// that held, starts the count over.
+    fn say(&mut self, m: &str) -> String {
+        if m.starts_with("authenticating") || m.starts_with("trying") {
+            self.key_seen = false;
+        } else if m.starts_with("connected") {
+            self.joined = Some(Instant::now());
+        } else if let Some(r) = m.strip_prefix("disconnected reason=").filter(|r| !r.contains(' ')) {
+            if let Some(t) = self.joined.take() {
+                self.ended = if t.elapsed() < WINDOW { self.ended + 1 } else { 0 }; // a join that held is no row's
+            }
+            return format!("the hotspot ended the join (reason {r})");
+        } else if m.starts_with("disconnected") {
+            self.joined = None;
+        } else if m == FOUR_WAY {
+            if self.key_seen {
+                self.ended += 1;
+                return "the hotspot ended the join after the key handshake (the key is right)".into();
+            }
+            self.ended = 0;
+        } else if m.starts_with("the key handshake timed out") {
+            self.ended = 0;
+        } else if self.key_seen && m.starts_with("ssid-temp-disabled") && m.ends_with("reason=WRONG_KEY") {
+            return format!("{m} (not the key: the hotspot ended the join)");
+        }
+        m.into()
     }
 
     /// ADDENDUM 13: an authentication that went unanswered (`true`), or one answered (`false`: the association tried,
@@ -657,6 +713,10 @@ impl Watch {
         if m == "network-not-found" {
             return;
         }
+        if m == KEY_NOT_SET {
+            self.key_seen = true;
+            return;
+        }
         if ["trying", "auth-reject", "connected"].iter().any(|p| m.starts_with(p)) {
             self.missed(false);
         } else if m.starts_with("no answer to the authentication") {
@@ -666,9 +726,11 @@ impl Watch {
         if m.starts_with("authenticating") || m.starts_with("ssid-temp-disabled") {
             self.silent("");
         }
+        let ended = self.ended;
+        let said = self.say(&m);
         let line = match self.step {
-            Some((t, _)) => format!("{m} (+{} ms)", t.elapsed().as_millis()),
-            None => m.clone(),
+            Some((t, _)) => format!("{said} (+{} ms)", t.elapsed().as_millis()),
+            None => said.clone(),
         };
         const ENDS: [&str; 8] = [
             "connected", "auth-reject", "assoc-reject", "disconnected", "no answer", "the driver refused", "4-way",
@@ -687,7 +749,11 @@ impl Watch {
         } else {
             self.step
         };
-        self.show(m, line);
+        self.show(said, line);
+        if ended < ENDED_IN_A_ROW && self.ended >= ENDED_IN_A_ROW {
+            let alert = format!("the hotspot keeps ending the join ({ENDED_IN_A_ROW} in a row): turn it off and on");
+            self.show(alert.clone(), alert);
+        }
     }
 
     /// One turn of [`events`]: the events that came, then STATUS's reply if one was asked. Those that came while the
@@ -942,6 +1008,11 @@ mod tests {
             ("Associated with 02:11:22:33:44:55", Some("associated")),
             ("Authentication with 02:11:22:33:44:55 timed out.", Some("the key handshake timed out")),
             ("WPA: 4-Way Handshake failed - pre-shared key may be wrong", Some("4-way handshake failed (the key?)")),
+            ("WPA: 4-Way Handshake failed - pre-shared key may be incorrect", Some(FOUR_WAY)), // 2.11's spelling
+            (
+                "WPA: Failed to set PTK to the driver (alg=3 keylen=16 auth_addr=02:11:22:33:44:55 idx=0 key_flag=0x2c)",
+                Some(KEY_NOT_SET),
+            ),
             ("SME: Authentication timeout", Some("no answer to the authentication in 5 s")),
             ("SME: Association timeout", Some("no answer to the association in 5 s")),
             ("SME: Authentication request to the driver failed", Some("the driver refused the authentication")),
@@ -1278,6 +1349,95 @@ mod tests {
         w.event("Trying to associate with 02:11:22:33:44:55 (SSID='Example' freq=2437 MHz)");
         w.status(b"wpa_state=DISCONNECTED\n");
         assert!(w.out[3].starts_with("no answer to the association (+"), "{:?}", w.out);
+    }
+
+    /// The 30 Nov bench (masked): the hotspot deauthenticated the station 12-45 ms after the key handshake's fourth
+    /// message, before its key was set, and the supplicant called that "4-Way Handshake failed - pre-shared key may be
+    /// incorrect" and WRONG_KEY; or 355-370 ms after, once joined. Both are the hotspot ending the join, the key right
+    /// (its third message opened with it), and are said so; a key the hotspot never sent that message for keeps the
+    /// key's line, and the supplicant's WRONG_KEY stays unmarked then.
+    #[test]
+    fn a_join_the_hotspot_ends_is_told_apart_from_a_key_that_failed() {
+        let mut w = Watch::new(None);
+        let join = |w: &mut Watch| {
+            w.event("SME: Trying to authenticate with 02:11:22:33:44:55 (SSID='Example' freq=2437 MHz)");
+            w.event("Trying to associate with 02:11:22:33:44:55 (SSID='Example' freq=2437 MHz)");
+            w.event("Associated with 02:11:22:33:44:55");
+        };
+        let wrong_key = "CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid=\"Example\" auth_failures=1 duration=10 reason=WRONG_KEY";
+        // Before the key was set: its install failed (the driver had the hotspot's deauthentication), the supplicant
+        // left with reason 1 and blamed the key.
+        join(&mut w);
+        w.event("WPA: Failed to set PTK to the driver (alg=3 keylen=16 auth_addr=02:11:22:33:44:55 idx=0 key_flag=0x2c)");
+        w.event("CTRL-EVENT-DISCONNECTED bssid=02:11:22:33:44:55 reason=1 locally_generated=1");
+        w.event("WPA: 4-Way Handshake failed - pre-shared key may be incorrect");
+        w.event(wrong_key);
+        assert!(w.out[3].starts_with("disconnected reason=1 locally_generated=1 (+"), "{:?}", w.out);
+        assert_eq!(w.out[4], "the hotspot ended the join after the key handshake (the key is right)");
+        let not_key = "ssid-temp-disabled auth_failures=1 duration=10 reason=WRONG_KEY (not the key: the hotspot ended the join)";
+        assert_eq!(w.out[5], not_key);
+        // Once joined: the hotspot's own disconnect, its reason.
+        join(&mut w);
+        w.event("CTRL-EVENT-CONNECTED - Connection to 02:11:22:33:44:55 completed [id=0 id_str=]");
+        w.event("CTRL-EVENT-DISCONNECTED bssid=02:11:22:33:44:55 reason=3");
+        assert_eq!(w.out.last().unwrap(), "the hotspot ended the join (reason 3)");
+        // A key the hotspot never answered with its third message: the hotspot's reason, then the key's line, and the
+        // supplicant's WRONG_KEY as it said it.
+        w.roll(true);
+        w.out.clear();
+        join(&mut w);
+        w.event("CTRL-EVENT-DISCONNECTED bssid=02:11:22:33:44:55 reason=15");
+        w.event("WPA: 4-Way Handshake failed - pre-shared key may be incorrect");
+        w.event(&wrong_key.replace("auth_failures=1 duration=10", "auth_failures=2 duration=20"));
+        assert!(w.out[3].starts_with("the hotspot ended the join (reason 15) (+"), "{:?}", w.out);
+        assert_eq!(w.out[4], FOUR_WAY);
+        assert_eq!(w.out[5], "ssid-temp-disabled auth_failures=2 duration=20 reason=WRONG_KEY");
+        assert!(w.out.iter().all(|l| !l.contains("02:11") && !l.contains("Example") && !l.contains("keeps")), "{:?}", w.out);
+    }
+
+    /// The hotspot ending ENDED_IN_A_ROW joins in a row, the key right, is said once; a key that failed starts the
+    /// count over, and so does a join that held (here one made more than WINDOW ago).
+    #[test]
+    fn the_hotspot_ending_joins_in_a_row_is_said_once() {
+        let alert = "the hotspot keeps ending the join (3 in a row): turn it off and on";
+        let mut w = Watch::new(None);
+        let ended_after_handshake = |w: &mut Watch| {
+            w.event("SME: Trying to authenticate with 02:11:22:33:44:55 (SSID='Example' freq=2437 MHz)");
+            w.event("Associated with 02:11:22:33:44:55");
+            w.event("WPA: Failed to set PTK to the driver (alg=3 keylen=16 auth_addr=02:11:22:33:44:55 idx=0 key_flag=0x2c)");
+            w.event("CTRL-EVENT-DISCONNECTED bssid=02:11:22:33:44:55 reason=1 locally_generated=1");
+            w.event("WPA: 4-Way Handshake failed - pre-shared key may be incorrect");
+        };
+        let ended_once_joined = |w: &mut Watch| {
+            w.event("SME: Trying to authenticate with 02:11:22:33:44:55 (SSID='Example' freq=2437 MHz)");
+            w.event("CTRL-EVENT-CONNECTED - Connection to 02:11:22:33:44:55 completed [id=0 id_str=]");
+            w.event("CTRL-EVENT-DISCONNECTED bssid=02:11:22:33:44:55 reason=3");
+        };
+        let said = |w: &Watch| w.out.iter().filter(|l| *l == alert).count();
+        ended_after_handshake(&mut w);
+        ended_once_joined(&mut w);
+        assert_eq!(said(&w), 0, "two: not yet");
+        ended_after_handshake(&mut w);
+        assert_eq!(said(&w), 1, "the third: said");
+        assert_eq!(w.out.last().unwrap(), alert, "after the line that made it three");
+        ended_once_joined(&mut w);
+        w.roll(true); // a new window: a fourth would show again if it were said again
+        ended_after_handshake(&mut w);
+        assert_eq!(said(&w), 1, "once for the row");
+        // A key that failed: the count starts over, and three more say it again.
+        w.event("SME: Trying to authenticate with 02:11:22:33:44:55 (SSID='Example' freq=2437 MHz)");
+        w.event("Associated with 02:11:22:33:44:55");
+        w.event("WPA: 4-Way Handshake failed - pre-shared key may be incorrect");
+        assert_eq!(w.ended, 0);
+        for _ in 0..ENDED_IN_A_ROW {
+            ended_once_joined(&mut w);
+        }
+        assert_eq!(said(&w), 2, "a new row");
+        // A join that held, then ended by the hotspot: no row's, the count starts over.
+        w.event("CTRL-EVENT-CONNECTED - Connection to 02:11:22:33:44:55 completed [id=0 id_str=]");
+        w.joined = w.joined.and_then(|t| t.checked_sub(WINDOW + Duration::from_secs(1)));
+        w.event("CTRL-EVENT-DISCONNECTED bssid=02:11:22:33:44:55 reason=3");
+        assert_eq!(w.ended, 0);
     }
 
     /// Round 3b (the 28 Nov bench's second join: "no answer to the key handshake (+421 ms, now COMPLETED)", then
