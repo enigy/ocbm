@@ -130,6 +130,27 @@ persists it. [`docs/carplay/04_CAPABILITIES_AND_CONFIG.md`](docs/carplay/04_CAPA
 Rejected alternatives and why, so they are not re-litigated:
 [`docs/carplay/00_ARCHITECTURE.md`](docs/carplay/00_ARCHITECTURE.md).
 
+## The Wi-Fi link's hotspot mode: one radio, one channel
+
+Carlink can also reach the adapter over Wi-Fi (OCBM over TCP, [`docs/carplay/01_OCBM_PROTOCOL.md`](docs/carplay/01_OCBM_PROTOCOL.md)).
+In the hotspot mode the adapter joins the iPhone's Personal Hotspot as a client (the station keeper,
+`/script/wifi_sta.sh`) and so does the head unit, on the band set on the iPhone (Maximize Compatibility on: 2.4 GHz).
+The adapter has **one radio**, so its station and the access point the phone's CarPlay uses share one channel: each AP
+start takes the hotspot's channel where the station has joined or just heard it.
+
+**The hotspot on another channel while CarPlay streams** (it was off when CarPlay started on the AP's own channel, 5 GHz
+36 in the factory `hostapd.conf`, and then appears on 2.4 GHz; or it changes band mid-drive): by design no AP is moved
+under a phone's session, which would drop CarPlay for a few seconds. The Wi-Fi link stays down for that session, Carlink
+stays on USB (through the bridge), and the next AP start, at the next CarPlay session or the adapter's next start,
+follows the hotspot. With no phone handed the AP's settings yet, the AP moves by itself once two looks a minute apart
+hear the hotspot elsewhere (about 2-3 minutes into a session); a session the adapter started itself, with no host
+attached, starts again once on the hotspot's channel. To avoid it, have the hotspot on before the adapter starts. A link
+set up while CarPlay runs takes effect from the adapter's next start. Carlink shows the road a session uses on Settings ›
+About and under Adapter connection: "Connected over Wi-Fi (iPhone's hotspot)" or "Connected over USB (bridge)".
+
+Detail: [`docs/wireless/01_BT_AND_RADIO.md`](docs/wireless/01_BT_AND_RADIO.md), "The Wi-Fi link's station beside the
+AP: the hotspot mode".
+
 ---
 
 ## Reproducibility bar
