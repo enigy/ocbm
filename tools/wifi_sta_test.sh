@@ -55,7 +55,8 @@ shift; dir=""; [ "$1" = -p ] && { dir=$2; shift 2; }
 iface=$1; shift
 [ "$dir" = "$STUB_R/var/run/wpa_supplicant" ] || { echo "wpa: another control directory: $dir" >> "$STUB_R/calls"; exit 1; }
 case "$1" in
-  status) cat "$STUB_R/wpa_status" 2>/dev/null ;;
+  # STATUS, then (wpa_status_then, once) the state after a step the supplicant made meanwhile (30 Nov 2026).
+  status) cat "$STUB_R/wpa_status" 2>/dev/null; [ -e "$STUB_R/wpa_status_then" ] && mv -f "$STUB_R/wpa_status_then" "$STUB_R/wpa_status" ;;
   # A look (ADDENDUM 9, 11): what the scratch wpa_find file says it heard, else nothing. It and list_networks note the
   # request only once their file is read, so a case that changes the file after seeing the note never races the read
   # (ADDENDUM 12: a check that flaked once in 8 runs). A join the supplicant makes while a look runs (round 3b, the 28
@@ -331,6 +332,60 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check 'grep -q "wpa sta0 disconnect" "$R/calls" && ! grep -q "^wpa sta0 find" "$R/calls"' \
     "a USB host's start: no look, no scan until it runs, as before"
   kill "$BG"; wait "$BG" 2>/dev/null; BG=""
+  # The truck's 29 Nov boot (30 Nov 2026): a USB host's start, the station joined between the pass's read of the
+  # supplicant (scanning) and its pause; the pause's DISCONNECT would cut that join (8.31 joined, 8.45 cut there).
+  R="$T/usbj"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=SCANNING\n' > "$R/wpa_status"
+  printf 'wpa_state=COMPLETED\nfreq=2437\n' > "$R/wpa_status_then"; echo 1 > "$R/tmp/host_present"
+  env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+    "$sh" "$KEEPER" >/dev/null 2>&1 &
+  BG=$!
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "sta0 joined the hotspot on channel 6" "$R/tmp/box.log" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  check 'grep -q "sta0 joined the hotspot on channel 6" "$R/tmp/box.log" && ! grep -q "wpa sta0 disconnect" "$R/calls"' \
+    "a USB host's start, joined between the pass's read and its pause: no DISCONNECT over it, the join kept (f8cb584: cut)"
+  kill "$BG"; wait "$BG" 2>/dev/null; BG=""
+  R="$T/usba"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=AUTHENTICATING\n' > "$R/wpa_status"; echo 1 > "$R/tmp/host_present"
+  env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+    "$sh" "$KEEPER" >/dev/null 2>&1 &
+  BG=$!
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "CarPlay is starting" "$R/tmp/box.log" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  sleep 0.6
+  check '! grep -q "wpa sta0 disconnect" "$R/calls"' "  a join under way at the pass's read: no DISCONNECT over it either (before, the adapter's own session's only)"
+  printf 'wpa_state=SCANNING\n' > "$R/wpa_status"
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "wpa sta0 disconnect" "$R/calls"; do n=$((n + 1)); sleep 0.1; done
+  check 'grep -q "wpa sta0 disconnect" "$R/calls"' "  the join over (not joined): the pause, as before"
+  kill "$BG"; wait "$BG" 2>/dev/null; BG=""
+
+  # 30 Nov 2026: the AP up on its own 36 for a host's session, no phone handed its configuration (no btd claim), the
+  # hotspot heard on 6 at two looks in a row: the AP moves to 6 (the seam's wifi_ap_restart, once an AP start), said.
+  # A phone handed it: never moved under its session, no join while they differ. The adapter's own session: ocbmd's.
+  for mv in none phone parked; do
+    R="$T/mv$mv"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=SCANNING\n' > "$R/wpa_status"; printf 'seen 6 -40\n' > "$R/wpa_find"
+    : > "$R/hostapd.running"; echo 1 > "$R/tmp/host_present"; echo 1 > "$R/tmp/session_healthy"
+    case $mv in phone) echo wireless > "$R/tmp/carplay_transport" ;; parked) : > "$R/tmp/wifi_self_parked" ;; esac
+    env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+      "$sh" "$KEEPER" >/dev/null 2>&1 &
+    BG=$!
+    n=0; while [ "$n" -lt 100 ] && ! grep -q "the hotspot heard on channel 6" "$R/tmp/box.log" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+    uptime_at "$R" 161
+    n=0; while [ "$n" -lt 100 ] && ! grep -q "heard on channel 6 twice" "$R/tmp/box.log"; do n=$((n + 1)); sleep 0.1; done
+    sleep 0.6
+    case $mv in
+      none)
+        check 'grep -q "the hotspot heard on channel 6 twice and the AP runs on 36, no phone handed its configuration: the AP moves to 6 (one radio)" "$R/tmp/box.log" && [ "$(grep -c "^radio_hal wifi_ap_restart" "$R/calls")" = 1 ]' \
+          "the AP on its own 36, no phone handed its configuration, the hotspot heard on 6 twice: the AP moves to 6 (f8cb584: never)"
+        uptime_at "$R" 222
+        n=0; while [ "$n" -lt 100 ] && [ "$(grep -c "^wpa sta0 find" "$R/calls")" -lt 3 ]; do n=$((n + 1)); sleep 0.1; done
+        sleep 0.6
+        check '[ "$(grep -c "^radio_hal wifi_ap_restart" "$R/calls")" = 1 ]' "  once an AP start (a third look asks nothing more)" ;;
+      phone)
+        check 'grep -q "the hotspot heard on channel 6 twice and the AP runs on 36: no join while they differ (one radio)" "$R/tmp/box.log" && ! grep -q "wifi_ap_restart" "$R/calls"' \
+          "  a phone handed its configuration (a CarPlay session on it): never moved under it, no join while they differ" ;;
+      parked)
+        check 'grep -q "no join while they differ" "$R/tmp/box.log" && grep -qx "elsewhere=6 161" "$R/tmp/wifi_link_state" && ! grep -q "wifi_ap_restart" "$R/calls"' \
+          "  the adapter's own session: elsewhere= for ocbmd, which restarts that session; the keeper moves nothing" ;;
+    esac
+    kill "$BG"; wait "$BG" 2>/dev/null; BG=""
+  done
 
   # ADDENDUM 11: heard while the supplicant holds the hotspot back after failed joins (TEMP-DISABLED): SELECT_NETWORK,
   # so it tries again at once; said once in 5 minutes. Not heard, or not held back: nothing.

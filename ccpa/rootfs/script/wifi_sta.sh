@@ -22,7 +22,8 @@
 # its joins into the box log and counts unanswered authentications (MISSES, for the guard below). ADDENDUM 13: hostapd
 # starting (radio_ap_up.sh's AP_START), no scan and no join; after MISS_GUARD unanswered authentications in a row, none
 # while the AP runs (ADDENDUM 15: they reset no radio on this firmware, so the guard only spares the AP's phone the
-# station's tries). The AP follows the station's channel at its start; nothing moves an AP under a host.
+# station's tries). The AP takes the station's channel at its start (or the one a look heard); one no phone has been
+# handed moves to the hotspot heard elsewhere twice (30 Nov 2026); nothing moves an AP under a phone's session.
 # THE 2.4 GHZ FIX (ADDENDUM 29, 28 Nov 2026): the IW416's firmware kept its energy detect on at 2.4 GHz and read every
 # 2.4 GHz channel busy, so no 2.4 GHz join worked; before each supplicant start `ocbmd edmac` turns it off through the
 # station's interface, once per driver load (edmac_off; radio_ap_up.sh does the same before a 2.4 GHz AP starts).
@@ -198,6 +199,12 @@ cli() { ocbmd wpa -p "$CTRL" "$IF" "$@" 2>/dev/null; }
 in_join() {
   case $wstate in AUTHENTICATING|ASSOCIATING|ASSOCIATED|4WAY_HANDSHAKE|GROUP_HANDSHAKE) return 0 ;; esac; return 1
 }
+# Asked again just before a pause's DISCONNECT (one fork): joined, or a join under way, since the pass read the state.
+# The truck's 29 Nov boot: joined at 8.31, cut at 8.45 by a CarPlay start's pause read before the join.
+joined_since() {
+  case $(cli status) in *wpa_state=COMPLETED*|*wpa_state=AUTH*|*wpa_state=ASSOC*|*wpa_state=*HANDSHAKE*) return 0 ;; esac
+  return 1
+}
 # The supplicant scans and joins on $1 MHz alone, "" every channel: its network's scan_freq and freq_list set in place
 # (SET_NETWORK leaves a join under way alone, wpa_supplicant 2.11), the file kept the same for its next start.
 plan_freq() {
@@ -273,7 +280,7 @@ mkdir -p "$CTRL" "$R/var/run" 2>/dev/null
 WPA=""; said_tools=0; said_ap_on_sta=0; none=0; wpa_down=0; wpa_next=0; lk_n=0
 last_ch=""; last_mismatch=""; joined_at=""; down_since=$(up_s)
 paused=0; ap_since=""; last_find=0; conf_freq="x"; wstate=""; last_ws=""; ws_said=0; ev_next=0; held_said=-300
-looked=0; seen_ch=""; seen_at=0; else_ch=""; else_n=0; last_plan=""; find_down=0; sta_said=0
+looked=0; seen_ch=""; seen_at=0; else_ch=""; else_n=0; last_plan=""; find_down=0; sta_said=0; moved=0; mv_ap=0
 while :; do
   # No station on this unit (below): nothing changes before the next boot.
   [ "$none" = 1 ] && { [ -n "${WIFI_STA_ONCE:-}" ] && exit 0; sleep "$TICK"; continue; }
@@ -423,14 +430,15 @@ while :; do
     elif [ "$up" = 1 ] && [ "$guard" != 0 ] && [ "$misses" -ge "$guard" ]; then
       # ADDENDUM 13's guard: none tried while the AP runs, once the monitor counted $guard in a row. Its premise, a
       # radio reset at the fifth, does not hold here (ADDENDUM 15: moal counts them on its data path only).
-      [ "$paused" = 1 ] || in_join || { cli disconnect >/dev/null; paused=1; }
+      [ "$paused" = 1 ] || in_join || joined_since || { cli disconnect >/dev/null; paused=1; }
       plan "$misses authentications in a row unanswered: no joins while the AP runs"
     elif [ "$starting" = 1 ] && [ "$up" = 0 ] && [ "$parked" = 1 ] && [ "${seen_ch:-0}" != 0 ]; then
       on_channel "$seen_ch"
       plan "the adapter's own session starting, no AP yet: scans and joins on the hotspot's channel $seen_ch only"
     elif [ "$starting" = 1 ]; then
-      # A join of the adapter's own session under way finishes first (its next pass pauses, if it failed).
-      [ "$paused" = 1 ] || { [ "$parked" = 1 ] && in_join; } || { cli disconnect >/dev/null; paused=1; }
+      # A join under way, or made since the state was read, finishes first, whoever's session (30 Nov 2026; before, the
+      # adapter's own only): its next pass takes it, or pauses if it failed. No scan is a join; the AP follows a join.
+      [ "$paused" = 1 ] || in_join || joined_since || { cli disconnect >/dev/null; paused=1; }
       plan "CarPlay is starting: no scans until it runs (${START_QUIET} s at most)"
     elif [ "$up" = 1 ]; then
       apc=$(ap_channel); every=$FIND_EVERY; [ "$parked" = 1 ] && every=$PARKED_FIND
@@ -442,19 +450,30 @@ while :; do
       on_channel "$apc"
       plan "scans and joins on the AP's channel $apc only; a look over the channels an AP may use every $every s"
       if [ $((now - last_find)) -ge "$every" ]; then
-        last_find=$now; find_now "$AP_FREQS"
+        last_find=$now; find_now "$AP_FREQS"; mv_ap=0
         # Heard on another channel an AP may use: no join while the AP runs (one radio); twice in a row, elsewhere=.
+        # Then (30 Nov 2026) no phone handed the AP's configuration (btd's claim) and no session of the adapter's own
+        # (ocbmd restarts that one): the AP moves to it (the seam's wifi_ap_restart, once an AP start), as no one is on
+        # it; the station joins there. A phone's session on it is never moved: no join while they differ.
         if [ "${seen_ch:-0}" != 0 ] && [ "$seen_ch" != "$apc" ] && ap_may_use "$seen_ch"; then
           if [ "$seen_ch" = "$else_ch" ]; then else_n=$((else_n + 1)); else else_ch=$seen_ch; else_n=1; fi
-          [ "$else_n" = 2 ] && log "the hotspot heard on channel $seen_ch twice and the AP runs on $apc:" \
-            "no join while they differ (one radio)"
+          if [ "$else_n" = 2 ]; then
+            _tr=""; read -r _tr 2>/dev/null <"$R/tmp/carplay_transport"
+            if [ "$_tr" != wireless ] && [ "$parked" = 0 ] && [ "$moved" = 0 ]; then
+              mv_ap=1; log "the hotspot heard on channel $seen_ch twice and the AP runs on $apc, no phone handed its" \
+                "configuration: the AP moves to $seen_ch (one radio)"
+            else
+              log "the hotspot heard on channel $seen_ch twice and the AP runs on $apc: no join while they differ (one radio)"
+            fi
+          fi
         else
           else_ch=""; else_n=0
         fi
         publish joining 0
+        [ "$mv_ap" = 1 ] && { moved=1; ( sh "$HAL" wifi_ap_restart >>"$BOXLOG" 2>&1 </dev/null & ); }
       fi
     else
-      else_ch=""; else_n=0
+      else_ch=""; else_n=0; moved=0
       plan_freq ""
       [ "$paused" = 1 ] && { cli reconnect >/dev/null; paused=0; }
       plan "scans every channel (no AP up); a look over the channels an AP may use every ${IDLE_FIND} s"
