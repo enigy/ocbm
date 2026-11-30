@@ -417,10 +417,22 @@ ap_session() {
   fi
   rm -f "$1$AP_SESSION.new"; return 1
 }
+# RADIO_AP_WHY (30 Nov 2026), how the seam chose the channel when the station is not joined: "heard", the hotspot's as
+# the station's last look heard it (one radio: the AP starts there, not on its own, where a join a moment later would
+# stop it, the 29 Nov bench; the adapter's own session leaves it to its head start, ap_head), or "told", a rescue's,
+# the one btd's 0x5703 named.
 ap_follow() {
-  _hrun="$1/etc/hostapd.conf"; _own=$ch; _fc=${RADIO_AP_CHANNEL:-}
+  _hrun="$1/etc/hostapd.conf"; _own=$ch; _fc=${RADIO_AP_CHANNEL:-}; _fw="the station is"
   [ -e "$1$AP_SESSION" ] && rm -f "$1$AP_SESSION"
+  case ${RADIO_AP_WHY:-} in
+    heard) if [ -e "$1$AP_PARKED" ]; then _fc=0; else _fw="the hotspot was heard"; fi ;;
+    told) _fw="the phone was told" ;;
+  esac
   [ "$_fc" = 0 ] && [ -e "$1$AP_PARKED" ] && ap_head "$1"
+  # Not joined when the seam looked, any other session: the supplicant asked once, unless the keeper's last look heard
+  # nothing within a minute (no fork then). Joined since (the truck's 29 Nov boot: joined 0.2 s after the seam looked),
+  # or joining (then waited for, JOIN_NOW tenths of a second at most): its channel.
+  if [ "$_fc" = 0 ] && [ ! -e "$1$AP_PARKED" ]; then sta_now "$1" fresh; [ "$_sn" = 0 ] || { _fc=$_sn; _fw="the station joined"; }; fi
   case "$_fc" in
     ''|"$ch") return 0 ;;
     0) say "STA mode: the station is not on the hotspot - the AP keeps its own channel $ch"; return 0 ;;
@@ -428,10 +440,42 @@ ap_follow() {
   if ! ap_may_use "$_fc"; then
     _w="not one an AP may use"
     case "$_fc" in 5[2-9]|6[0-4]|1[0-3][0-9]|14[0-4]) _w="a radar (DFS) channel" ;; esac
-    say "STA mode: the station is on channel $_fc, $_w - the AP keeps its own channel $ch"; return 0
+    say "STA mode: $_fw on channel $_fc, $_w - the AP keeps its own channel $ch"; return 0
   fi
-  if ap_session "$1" "$_fc"; then say "STA mode: the AP follows the station to channel $_fc (hw_mode=$_hm, $_bw)"
-  else say "STA mode: channel $_fc not written - the AP keeps its own channel $ch"; fi
+  if ! ap_session "$1" "$_fc"; then say "STA mode: channel $_fc not written - the AP keeps its own channel $ch"; return 0; fi
+  case $_fw in
+    *heard) say "STA mode: the AP takes the hotspot's channel $_fc, heard by the station's last look, not joined yet (hw_mode=$_hm, $_bw)" ;;
+    *told) say "STA mode: the AP takes channel $_fc, the one the phone was told (hw_mode=$_hm, $_bw)" ;;
+    *joined) say "STA mode: the AP follows the station to channel $_fc, joined since the seam looked (waited $_snw ms for its join; hw_mode=$_hm, $_bw)" ;;
+    *) say "STA mode: the AP follows the station to channel $_fc (hw_mode=$_hm, $_bw)" ;;
+  esac
+}
+# The station's channel now (30 Nov 2026), the seam's word being older: the keeper's state (joined), else the
+# supplicant's STATUS, a join under way waited for, JOIN_NOW tenths of a second at most (a join takes about 150 ms from
+# authenticating to connected: the truck's +149 ms, the 28 Nov bench's +120). _sn, 0 not on the hotspot; _snw, ms
+# waited. $2 "fresh": none asked when the keeper's last look heard nothing within 60 s (a bring-up's normal path forks
+# nothing then); else one fork, one more a tenth of a second while a join is under way.
+JOIN_NOW=${JOIN_NOW:-10}
+sta_now() {
+  _sn=0; _snw=0; _sna=""; _snb=""; _snc=""; _snd=""; _snu=""
+  { read -r _sna; read -r _snb; read -r _snc; read -r _snd; } 2>/dev/null <"$1$STA_ST"
+  [ "$_snb" = state=joined ] && { _sn=${_snc#channel=}; return 0; }
+  _sna=${_sna#iface=}; [ -n "$_sna" ] || return 0
+  if [ "${2:-}" = fresh ]; then
+    read -r _snu _sni 2>/dev/null <"$AP_PROC/uptime"; _snu=${_snu%.*}; _snd=${_snd#seen=0 }
+    case "$_snu$_snd" in *[!0-9]*|"$_snu") ;; *) [ $((_snu - _snd)) -le 60 ] && return 0 ;; esac
+  fi
+  while :; do
+    _sns=$(timeout 1 ocbmd wpa -p "$1$STA_CTRL" "$_sna" status 2>/dev/null)
+    case $_sns in
+      *wpa_state=COMPLETED*) _snq=${_sns#*freq=}; _snq=${_snq%%[!0-9]*}
+        case $_snq in 24[0-9][0-9]) _sn=$(( (_snq - 2407) / 5 )) ;; 5[0-9][0-9][0-9]) _sn=$(( (_snq - 5000) / 5 )) ;; esac
+        return 0 ;;
+      *wpa_state=AUTH*|*wpa_state=ASSOC*|*wpa_state=*HANDSHAKE*) [ "$_snw" -lt $((JOIN_NOW * 100)) ] || return 0 ;;
+      *) return 0 ;;
+    esac
+    _snw=$((_snw + 100)); sleep 0.1
+  done
 }
 # Mode ap (ADDENDUM 24, docs/wireless/01_BT_AND_RADIO.md): RADIO_AP_BAND 2.4 = channel 6, 20 MHz; 5 = the AP's own
 # non-DFS 5 GHz channel, else 36. AP_LINK, once the AP is up: the band the running AP was started for (STA mode's:
@@ -464,6 +508,11 @@ edmac_off() {
 # The root the start works under, "" on the adapter, beside AP_PROC (above): a test hook. tools/radio_ap_up_test.sh runs
 # the whole start against a scratch adapter with its commands stood in for (the second review of resident-bt, item 5).
 AP_ROOT=${AP_ROOT:-}
+# The start's result for the seam, whose pipe loses this script's exit status (30 Nov 2026): one line, "up <channel>
+# <hostapd pid> launched|running" or "fail <channel> <why>"; emptied first (no fork), so an early exit leaves none.
+AP_RESULT=$AP_ROOT/tmp/.radio_ap_result
+{ true >"$AP_RESULT"; } 2>/dev/null
+ap_result() { echo "$*" 2>/dev/null >"$AP_RESULT"; }
 
 # The connect timeline's ap_start and ap_up (crates/box-common/src/timeline.rs): `t <key> <uptime ms>` appended to btd's
 # record. One append, no fork; a failed one is ignored.
@@ -533,7 +582,7 @@ fi
 
 echo 1 2>/dev/null > "$AP_PROC/sys/net/ipv6/conf/$IF/disable_ipv6"   # quiet where there is none (2> first)
 ifconfig "$IF" "$WLANIP" netmask 255.255.255.0 mtu 1500 up || {
-  echo "$L could not configure $IF"; exit 1; }
+  echo "$L could not configure $IF"; ap_result fail "$ch" no-address; exit 1; }
 
 # ---- bring up ---------------------------------------------------------------------------------
 test -e "$AP_ROOT/tmp/bin/hostapd" || cp "$AP_ROOT/usr/sbin/hostapd" "$AP_ROOT/tmp/bin/hostapd" 2>/dev/null
@@ -543,12 +592,14 @@ test -e "$AP_ROOT/tmp/bin/hostapd" || cp "$AP_ROOT/usr/sbin/hostapd" "$AP_ROOT/t
 # fresh session's link was lost. It runs in the foreground under setsid instead, as udhcpd does below,
 # appending (O_APPEND, for bound_logs' in-place truncate); the converge step waits for it.
 # Running already is asked of pidof (one fork, where `ps | grep | grep` took three ahead of the launch); it names a
-# process by its own name, so an editor holding /etc/hostapd.conf open no longer counts as the AP.
-# This start's own line, before the launch: the converge step waits for an AP-ENABLED after it (ap_enabled_seen).
-_ae_mark="[radio] hostapd starting on $IF"
-echo "$_ae_mark" 2>/dev/null >> "$AP_BOXLOG" || _ae_mark=""
-_launched=0; _hapd=""; _dhcpd=""; _hrun="$AP_ROOT/etc/hostapd.conf"; _own=""; _mw="STA mode"
-if ! pidof hostapd >/dev/null 2>&1; then
+# process by its own name, so an editor holding /etc/hostapd.conf open no longer counts as the AP. Its pids kept (_hrp).
+_launched=0; _hapd=""; _dhcpd=""; _hrun="$AP_ROOT/etc/hostapd.conf"; _own=""; _mw="STA mode"; _ae_mark=""
+_hrp=$(pidof hostapd 2>/dev/null)
+if [ -z "$_hrp" ]; then
+  # This start's own line, before the launch: the converge step waits for an AP-ENABLED after it (ap_enabled_seen).
+  # None when nothing is launched (30 Nov 2026: a second wifi_ap_on said hostapd was starting).
+  _ae_mark="[radio] hostapd starting on $IF"
+  echo "$_ae_mark" 2>/dev/null >> "$AP_BOXLOG" || _ae_mark=""
   # Mode ap's band (ap_band_conf), STA mode's station channel (ap_follow), or hostapd.conf as in 2.7.1; a mark or a
   # session configuration an earlier AP left goes (the shell's own tests first: no fork with no link).
   [ -e "$AP_ROOT$AP_LINK" ] && rm -f "$AP_ROOT$AP_LINK"
@@ -621,9 +672,10 @@ hapd_exited() {
   read -r _hx_pid _hx_name _hx_state _hx_rest 2>/dev/null <"$AP_PROC/$_hapd/stat"
   [ "$_hx_name" = "(hostapd)" ] && [ "$_hx_state" = Z ]
 }
-# The AP from its session configuration (ap_follow's or mode ap's) refused: its hostapd gone in its start-up (a zombie,
-# or reaped). Never so for another AP.
-hapd_refused() { [ "$_hrun" = "$AP_ROOT$AP_SESSION" ] && { hapd_exited || ! kill -0 "$_hapd" 2>/dev/null; }; }
+# The hostapd launched here gone in its start-up (a zombie, or reaped).
+hapd_gone() { [ "$_launched" = 1 ] && { hapd_exited || ! kill -0 "$_hapd" 2>/dev/null; }; }
+# Gone where a second launch may serve: from a session configuration (ap_follow's or mode ap's), or in STA mode (R3).
+hapd_refused() { hapd_gone && { [ "$_hrun" = "$AP_ROOT$AP_SESSION" ] || [ -n "${RADIO_AP_CHANNEL:-}" ]; }; }
 ap_converge() {
   n=0
   # The first pass is the timeline's ap_up: the AP serving, before the confirmation below.
@@ -649,21 +701,35 @@ ap_converge() {
   fi
 }
 ap_converge
-# Refused there (a domain with no AP on it, say): the AP's own channel, as before.
+# Gone in its start-up. STA mode, the station joined elsewhere meanwhile (R3, 30 Nov 2026; the 29 Nov bench: a join on
+# 6 during hostapd's start on 36 ended it, "Interface initialization failed"; one radio, one channel): once more at
+# once, on the station's channel, which btd's 0x5703 then names (it waits for the wlan lock this start's caller holds).
+# Else, from a session configuration (a domain with no AP there, say): the AP's own channel, as before. Never a third.
 if hapd_refused; then
-  say "$_mw: hostapd did not start on channel $ch - the AP takes its own channel $_own"
-  rm -f "$_hrun"; ch=$_own; _hrun="$AP_ROOT/etc/hostapd.conf"
-  [ -n "$_ae_mark" ] && echo "$_ae_mark" 2>/dev/null >> "$AP_BOXLOG"
-  edmac_off "$IF" "$ch"
-  setsid hostapd "$_hrun" </dev/null >>"$AP_BOXLOG" 2>&1 &
-  _hapd=$!
-  ap_converge
+  _tried=$ch; _sn=0; _again=0
+  [ -n "${RADIO_AP_CHANNEL:-}" ] && sta_now "$AP_ROOT"
+  if [ "$_sn" != 0 ] && [ "$_sn" != "$_tried" ] && ap_may_use "$_sn"; then
+    _hrun="$AP_ROOT/etc/hostapd.conf"
+    ap_session "$AP_ROOT" "$_sn" && { _again=1; say "STA mode: hostapd did not start on channel $_tried - the station" \
+      "joined the hotspot on channel $_sn meanwhile (one radio): the AP follows it there at once (hw_mode=$_hm, $_bw)"; }
+  elif [ "$_hrun" = "$AP_ROOT$AP_SESSION" ]; then
+    say "$_mw: hostapd did not start on channel $ch - the AP takes its own channel $_own"
+    rm -f "$_hrun"; ch=$_own; _hrun="$AP_ROOT/etc/hostapd.conf"; _again=1
+  fi
+  if [ "$_again" = 1 ]; then
+    [ -n "$_ae_mark" ] && echo "$_ae_mark" 2>/dev/null >> "$AP_BOXLOG"
+    edmac_off "$IF" "$ch"
+    setsid hostapd "$_hrun" </dev/null >>"$AP_BOXLOG" 2>&1 &
+    _hapd=$!
+    ap_converge
+  fi
 fi
 # Re-test the FULL predicate after the loop: falling out of it on the bound is not success, and
 # re-checking only hostapd here would let a missing address or a dead DHCP server report as up.
-if ! ap_serving || { [ "$_launched" = 1 ] && hapd_exited; }; then
+if ! ap_serving || hapd_gone; then
+  _why=not-serving
   echo "$L AP did not converge (ssid=$NAME ch=$ch if=$IF):"
-  { [ "$_launched" = 1 ] && hapd_exited; } && echo "$L   hostapd exited during its start-up"
+  hapd_gone && { echo "$L   hostapd exited during its start-up"; _why=hostapd-exited; }
   pidof hostapd >/dev/null 2>&1 \
     || echo "$L   hostapd is not running"
   ifconfig "$IF" 2>/dev/null | grep -q "inet addr:$WLANIP" \
@@ -671,6 +737,11 @@ if ! ap_serving || { [ "$_launched" = 1 ] && hapd_exited; }; then
   ap_dhcp_serving \
     || { echo "$L   the AP DHCP server is not running${_dhcpd:+ (the one started here, pid $_dhcpd, exited)} - a phone would associate and get no address"
          tail -3 "$AP_ROOT/tmp/radio_ap_dhcp.log" 2>/dev/null | sed "s|^|$L     |" | tee -a "$AP_BOXLOG"; }
+  # Nothing of this start is left in the next one's way (30 Nov 2026): a hostapd it launched that still runs (the next
+  # start would take it for the AP, "already converged") and the DHCP server it launched go.
+  [ "$_launched" = 1 ] && ! hapd_exited && kill "$_hapd" 2>/dev/null
+  [ -n "$_dhcpd" ] && kill "$_dhcpd" 2>/dev/null
+  ap_result fail "$ch" "$_why"
   exit 1
 fi
 # The mark: mode ap's band, or STA mode's "sta" (no band: ocbmd's trial never counts it); none with no link.
@@ -683,6 +754,7 @@ if [ -n "$_ae_ms" ]; then
 elif [ "$_launched" = 1 ]; then
   echo "$L AP up: ssid=$NAME ip=$WLANIP ch=$ch if=$IF dhcp=yes (hostapd running; no AP-ENABLED from it in 2 s)"
 else
-  echo "$L AP up: ssid=$NAME ip=$WLANIP ch=$ch if=$IF dhcp=yes"
+  echo "$L AP up: ssid=$NAME ip=$WLANIP ch=$ch if=$IF dhcp=yes (hostapd running already, pid ${_hrp%% *}: none launched)"
 fi
+if [ "$_launched" = 1 ]; then ap_result up "$ch" "$_hapd" launched; else ap_result up "$ch" "${_hrp%% *}" running; fi
 exit 0

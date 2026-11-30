@@ -147,7 +147,19 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
     "  wifi_ap_restart: the AP down, then up on the band"
   rm -f "$R/etc/ocbm/wifi_link"; : > "$R/calls"
   hal "$R" "$sh" "${apoff}; do_wifi_ap_restart; echo \"rc=\$?\" >> '$R/calls'"
-  check 'grep -qx "rc=3" "$R/calls" && ! grep -q killall "$R/calls"' "  not in mode ap: nothing restarted (3)"
+  check 'grep -qx "rc=3" "$R/calls" && ! grep -q killall "$R/calls"' "  no link: nothing restarted (3)"
+  # 30 Nov 2026, the hotspot mode: the station keeper's move of an AP no phone has been handed (the hotspot heard on
+  # another channel): down and up again; with a phone handed its configuration (btd's claim): nothing (2).
+  printf 'key=%s\nssid_hex=6e6574\npsk=\n' "$(printf '11%.0s' $(seq 32))" > "$R/etc/ocbm/wifi_link"; mkdir -p "$R/tmp"
+  rs="${apoff}; ap_running() { [ -e '$R/up' ]; }; killall() { echo killall >> '$R/calls'; rm -f '$R/up'; }
+    do_wifi_ap_on() { echo on >> '$R/calls'; }; do_wifi_ap_restart; echo \"rc=\$?\" >> '$R/calls'"
+  : > "$R/up"; : > "$R/calls"; hal "$R" "$sh" "$rs"
+  check '[ "$(grep -e killall -e "^on" "$R/calls" | tr "\n" " ")" = "killall on " ] && grep -qx "rc=0" "$R/calls"' \
+    "the hotspot mode, no phone handed the AP's configuration: wifi_ap_restart takes it down and up (the keeper's move)"
+  echo wireless > "$R/tmp/carplay_transport"; : > "$R/up"; : > "$R/calls"; hal "$R" "$sh" "$rs"
+  check 'grep -qx "rc=2" "$R/calls" && ! grep -q -e killall -e "^on" "$R/calls" && grep -q "not moved under it" "$R/calls"' \
+    "  a phone handed it (btd's claim): nothing (2), the AP never moved under its session"
+  rm -f "$R/tmp/carplay_transport" "$R/up" "$R/etc/ocbm/wifi_link"
   aplink 2.4; : > "$R/up"; : > "$R/calls"
   hal "$R" "$sh" "${apoff}; ap_running() { [ -e '$R/up' ]; }; do_wifi_ap_on; echo \"rc=\$?\" >> '$R/calls'"
   check 'grep -qx "rc=2" "$R/calls" && grep -q "mode ap: the AP is up already" "$R/calls"' \

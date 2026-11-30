@@ -281,14 +281,20 @@ EOF
   cat > "$R/script/radio_ap_up.sh" <<'EOF'
 #!/bin/sh
 # The AP layer: notes Bluetooth's state as it starts, runs a stand-in hostapd, and says whether the wlan lock its caller
-# holds is still there as it ends (a preload that ended meanwhile must not have taken it).
+# holds is still there as it ends (a preload that ended meanwhile must not have taken it). Its result line as the real
+# one writes it (30 Nov 2026): a hostapd running already is left as it is ("running"); AP_FAIL: its hostapd exits in
+# its start-up ("fail").
 R=$STUB_R
 h=down; [ -e "$R/state/hci0.up" ] && [ -e "$R/state/hci0.answers" ] && h=up
-echo "ap start iface=${RADIO_WLAN_IF:-} hci=$h mode=${1:-} follow=${RADIO_AP_CHANNEL-unset}" >> "$R/calls"
+echo "ap start iface=${RADIO_WLAN_IF:-} hci=$h mode=${1:-} why=${RADIO_AP_WHY-} follow=${RADIO_AP_CHANNEL-unset}" >> "$R/calls"
 [ "${1:-}" = PREP ] && exit 0
+c=${RADIO_AP_CHANNEL:-0}; [ "$c" = 0 ] && c=36
+p=$(cat "$R/state/hostapd.pid" 2>/dev/null) && kill -0 "$p" 2>/dev/null && { echo "up $c $p running" > "$R/tmp/.radio_ap_result"; exit 0; }
+if [ -n "${AP_FAIL:-}" ]; then echo "fail $c hostapd-exited" > "$R/tmp/.radio_ap_result"; echo "ap fail" >> "$R/calls"; exit 1; fi
 sh -c 'echo $$ > "$1/state/hostapd.pid"; trap "exit 0" TERM; while :; do sleep 0.1; done' sh "$R" </dev/null >/dev/null 2>&1 &
 sleep "${AP_SECS:-0.3}"
 if [ -d "$R/tmp/.radio_lock_wlan" ]; then echo "ap lock held" >> "$R/calls"; else echo "ap lock LOST" >> "$R/calls"; fi
+echo "up $c $(cat "$R/state/hostapd.pid" 2>/dev/null) launched" > "$R/tmp/.radio_ap_result"
 echo "ap end" >> "$R/calls"
 EOF
   chmod 755 "$R/script/radio_ap_up.sh"
@@ -1167,6 +1173,21 @@ case_follow() {
   check 'said wifi_ap_on "AP configured ahead on wlan0" && last_ap | grep -q "iface=wlan0 .* follow=44$"' \
     "the fast path (the configuration written ahead): told the station's 44 too"
   hal wifi_ap_off
+  # 30 Nov 2026: the station not joined, the hotspot heard by its last look (seen=<channel> <uptime s>): the AP starts
+  # there (one radio: a join moments later on another channel stopped hostapd's start, the 29 Nov bench), within 120 s.
+  now_s() { cut -d. -f1 "$R/proc/uptime"; }
+  printf 'iface=sta0\nstate=joining\nchannel=0\nseen=6 %s\n' "$(( $(now_s) - 10 ))" > "$R/tmp/wifi_link_state"; hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 0 ] && last_ap | grep -q "iface=wlan0 .* why=heard follow=6$"' \
+    "not joined, the hotspot heard on 6 ten seconds ago: the AP told 6, as heard (f8cb584: 0, its own channel)"
+  hal wifi_ap_off
+  rm -f "$R/clock.on"; sleep 0.2; echo "1000.00 1.00" > "$R/proc/uptime"   # the clock stopped at 1000 s
+  printf 'iface=sta0\nstate=joining\nchannel=0\nseen=6 700\nelsewhere=6 700\n' > "$R/tmp/wifi_link_state"
+  hal wifi_ap_on
+  check 'last_ap | grep -q "iface=wlan0 .* why= follow=0$"' "  heard 300 s ago (over 120): not taken, 0"
+  hal wifi_ap_off
+  printf 'iface=sta0\nstate=joining\nchannel=0\nseen=0 %s\n' "$(now_s)" > "$R/tmp/wifi_link_state"; hal wifi_ap_on
+  check 'last_ap | grep -q "iface=wlan0 .* why= follow=0$"' "  the last look heard nothing: 0 (the AP layer keeps its own channel)"
+  hal wifi_ap_off
 }
 
 case_apword() {
@@ -1182,19 +1203,30 @@ case_apword() {
   hal wifi_ap_on
   check '[ "$(rc wifi_ap_on)" = 0 ] && called "ap start iface=sta0" && ! said wifi_ap_on "already converged"' \
     "no hostapd, the keeper's pidof hostapd beside it: the AP brought up (0840dda: \"already converged\", none raised)"
-  check '[ "$(grep -c . "$R/tmp/box.log")" = 1 ] && grep -q "^\[radio_hal\] \[up [0-9.]*\] wifi_ap_on asked at up [0-9.]*: started, the AP serving on sta0$" "$R/tmp/box.log"' \
-    "  its outcome in the box log, one line: when it was asked, and the AP serving on its interface"
+  check '[ "$(grep -c . "$R/tmp/box.log")" = 1 ] && grep -q "^\[radio_hal\] \[up [0-9.]*\] wifi_ap_on asked at up [0-9.]*: started, the AP serving on sta0, channel 36$" "$R/tmp/box.log"' \
+    "  its outcome in the box log, one line: when it was asked, and the AP serving on its interface and channel"
   hal wifi_ap_on
-  check '[ "$(rc wifi_ap_on)" = 2 ] && [ "$(count "ap start")" = 1 ] && grep -q "wifi_ap_on asked at up [0-9.]*: already converged, hostapd running (pid [0-9][0-9]*)$" "$R/tmp/box.log"' \
+  check '[ "$(rc wifi_ap_on)" = 2 ] && [ "$(count "ap start")" = 1 ] && grep -q "wifi_ap_on asked at up [0-9.]*: already converged, hostapd running (pid [0-9][0-9]*): none launched$" "$R/tmp/box.log"' \
     "  asked again with hostapd up: nothing started, said with hostapd's pid"
   hal wifi_ap_off; rm -f "$R/state/ps.extra"; : > "$R/tmp/box.log"
   # A bring-up that waits for the wlan lock (the boot preload's, on the truck about 4 s): when it had it, said too.
   mkdir "$R/tmp/.radio_lock_wlan"; ( sleep 0.6; rm -rf "$R/tmp/.radio_lock_wlan" ) & lw=$!
   hal wifi_ap_on; wait "$lw"
-  check '[ "$(rc wifi_ap_on)" = 0 ] && grep -q "wifi_ap_on asked at up [0-9.]*, the wlan lock taken at up [0-9.]*: started, the AP serving on sta0$" "$R/tmp/box.log"' \
+  check '[ "$(rc wifi_ap_on)" = 0 ] && grep -q "wifi_ap_on asked at up [0-9.]*, the wlan lock taken at up [0-9.]*: started, the AP serving on sta0, channel 36$" "$R/tmp/box.log"' \
     "  one that waited for the wlan lock: when it was taken, in the same line"
   check '! grep -q -e "CarLink-" -e "ssid" -e "passphrase" -e "psk" "$R/tmp/box.log"' "  never the network's name or key"
+  # 30 Nov 2026 (bench_wifi15's B): the configuration written ahead and hostapd up already: the fast path launches
+  # nothing, and its line says so (f8cb584: "started").
+  echo "sta0 CarLink-a1b2 192.168.43.1 36 0" > "$R/tmp/.radio_ap_prepared"; : > "$R/tmp/box.log"; hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 2 ] && said wifi_ap_on "AP up already on sta0 (hostapd pid" && grep -q "wifi_ap_on asked at up [0-9.]*: already converged, hostapd running (pid [0-9][0-9]*): none launched$" "$R/tmp/box.log" && ! grep -q started "$R/tmp/box.log"' \
+    "the fast path with hostapd up: nothing launched (2), and said so, never \"started\""
   hal wifi_ap_off; : > "$R/tmp/box.log"
+  # An AP layer whose hostapd exits in its start-up: failed at once (f8cb584 looked for a hostapd 10 s), the channel
+  # tried in the line.
+  t0=$(date +%s); AP_FAIL=1 hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 1 ] && grep -q "wifi_ap_on asked at up [0-9.]*: FAILED (exit 1, ap-did-not-start on channel 36)$" "$R/tmp/box.log" && [ $(( $(date +%s) - t0 )) -le 4 ]' \
+    "a failed AP start: FAILED at once, the channel tried named"
+  rm -f "$R/tmp/.radio_ap_prepared"; hal wifi_ap_off; : > "$R/tmp/box.log"
   if [ -e /proc/self/fd/1 ]; then
     # ocbmd runs mode ap's verbs with their output in the box log: the line there once.
     env OCBM_TEST_PATH="$TESTPATH" STUB_R="$R" RADIO_ATTACH_POLLS=3 "$SH" "$R/script/radio_hal.sh" wifi_ap_on </dev/null >>"$R/tmp/box.log" 2>&1
@@ -1214,7 +1246,7 @@ case_rescue() {
   hal wifi_ap_rescue
   check '[ "$(rc wifi_ap_rescue)" = 0 ] && called "ap start iface=sta0" && grep -q "^\[radio_hal\] \[up [0-9.]*\] wifi_ap_rescue: the phone has the AP.s configuration, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up$" "$R/tmp/box.log"' \
     "no hostapd and no bring-up: the AP brought up, said in the box log as a rescue"
-  check '[ "$(grep -c . "$R/tmp/box.log")" = 2 ] && grep -q "wifi_ap_rescue asked at up [0-9.]*: started, the AP serving on sta0$" "$R/tmp/box.log"' \
+  check '[ "$(grep -c . "$R/tmp/box.log")" = 2 ] && grep -q "wifi_ap_rescue asked at up [0-9.]*: started, the AP serving on sta0, channel 36$" "$R/tmp/box.log"' \
     "  then its outcome: two lines in all"
   : > "$R/tmp/box.log"; hal wifi_ap_rescue
   check '[ "$(rc wifi_ap_rescue)" = 2 ] && [ "$(count "ap start")" = 1 ] && ! grep -q "bringing the AP up" "$R/tmp/box.log"' \
@@ -1230,21 +1262,30 @@ case_rescue() {
   hal wifi_ap_rescue
   check '[ "$(rc wifi_ap_rescue)" = 3 ] && [ "$(count "ap start")" = 1 ] && [ ! -s "$R/tmp/box.log" ] && [ ! -d "$R/tmp/.radio_lock_wlan" ]' \
     "mode ap: nothing (3), before any lock: ocbmd's keeper raises that AP"
-  # The hotspot mode: the AP comes up on the channel btd's 0x5703 named (wifi_handoff.rs ap_conf_path), not the one the
-  # station is on now: hostapd.conf's, or the session's configuration while one is there.
+  # The hotspot mode (30 Nov 2026): the AP by wifi_ap_on's rule. The station joined: its channel, whatever the phone was
+  # told (one radio: the 29 Nov bench's rescue on hostapd.conf's 36 beside the station on 6 failed twice), said with the
+  # told channel; not joined: the channel btd's 0x5703 named (wifi_handoff.rs ap_conf_path: the session's configuration
+  # while one is there, else hostapd.conf's).
   mkdir -p "$R/sys/class/net/wlan0/wireless"; printf 'interface=wlan0\nhw_mode=a\nchannel=36\n' > "$R/etc/hostapd.conf"
   printf 'key=%s\nssid_hex=6e6574\npsk=\n' "$(printf '11%.0s' $(seq 32))" > "$R/etc/ocbm/wifi_link"
   printf 'iface=sta0\nstate=joined\nchannel=6\n' > "$R/tmp/wifi_link_state"
   last_ap() { grep "^ap start" "$R/calls" | tail -1; }
-  hal wifi_ap_rescue
-  check '[ "$(rc wifi_ap_rescue)" = 0 ] && last_ap | grep -q "iface=wlan0 .* follow=36$"' \
-    "the hotspot mode, the station on 6: the AP on hostapd.conf's 36, the channel the phone was told"
+  : > "$R/tmp/box.log"; hal wifi_ap_rescue
+  check '[ "$(rc wifi_ap_rescue)" = 0 ] && last_ap | grep -q "iface=wlan0 .* why= follow=6$"' \
+    "the hotspot mode, no session configuration, the station joined on 6: the AP on 6 (f8cb584: hostapd.conf's 36)"
+  check 'grep -q "wifi_ap_rescue: .* bringing the AP up on channel 6, where the station is (it was told 36; one radio)$" "$R/tmp/box.log" && grep -q "wifi_ap_rescue asked at up [0-9.]*: started, the AP serving on wlan0, channel 6$" "$R/tmp/box.log"' \
+    "  said: the channel the phone was told, and the one the AP takes; then its outcome on 6"
   hal wifi_ap_off; printf 'interface=wlan0\nchannel=149\n' > "$R/tmp/hostapd_session.conf"
   hal wifi_ap_rescue
-  check '[ "$(rc wifi_ap_rescue)" = 0 ] && last_ap | grep -q "iface=wlan0 .* follow=149$"' \
-    "  a session configuration there (an AP that died): its 149, as btd read it"
-  hal wifi_ap_off; hal wifi_ap_on
-  check '[ "$(rc wifi_ap_on)" = 0 ] && last_ap | grep -q "iface=wlan0 .* follow=6$"' "  wifi_ap_on itself: the station's 6, as before"
+  check '[ "$(rc wifi_ap_rescue)" = 0 ] && last_ap | grep -q "iface=wlan0 .* follow=6$"' \
+    "  a session configuration there (149, an AP that died), the station on 6: 6 all the same"
+  hal wifi_ap_off; printf 'interface=wlan0\nchannel=149\n' > "$R/tmp/hostapd_session.conf"
+  printf 'iface=sta0\nstate=joining\nchannel=0\n' > "$R/tmp/wifi_link_state"; : > "$R/tmp/box.log"
+  hal wifi_ap_rescue
+  check '[ "$(rc wifi_ap_rescue)" = 0 ] && last_ap | grep -q "iface=wlan0 .* why=told follow=149$" && ! grep -q "it was told" "$R/tmp/box.log"' \
+    "  the station not on the hotspot: the session configuration's 149, as btd read it (the radio free there)"
+  hal wifi_ap_off; printf 'iface=sta0\nstate=joined\nchannel=6\n' > "$R/tmp/wifi_link_state"; hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 0 ] && last_ap | grep -q "iface=wlan0 .* why= follow=6$"' "  wifi_ap_on itself: the station's 6, as before"
   hal wifi_ap_off; rm -f "$R/etc/ocbm/wifi_link" "$R/tmp/wifi_link_state" "$R/etc/hostapd.conf"
 }
 

@@ -102,6 +102,7 @@ trap 'for p in $STANDINS; do kill -9 "$p" 2>/dev/null; done; rm -rf "$T"' EXIT
 # the AP's udhcpd are processes, as on the adapter; setsid execs (so $! is the server's own pid, as there).
 S="$T/stubs"; mkdir -p "$S"
 printf '#!/bin/sh\nexec "$@"\n' > "$S/setsid"
+printf '#!/bin/sh\nshift\nexec "$@"\n' > "$S/timeout"
 cat > "$S/ifconfig" <<EOF
 #!/bin/sh
 # ifconfig IF ADDR ...: kept for IF; ifconfig IF: shown, as BusyBox's shows an address.
@@ -122,6 +123,8 @@ cat > "$S/hostapd" <<EOF
 # notes the configuration it was given (in $S/order too, beside ocbmd edmac's), and refuses at once one on the channel
 # $S/refuse names (ADDENDUM 6).
 echo "\$1" >> "$S/hostapd.confs"; echo "hostapd \$1" >> "$S/order"
+# $S/onstart (30 Nov 2026): what happens beside its start (the station joining elsewhere, say), run once.
+[ -e "$S/onstart" ] && { sh "$S/onstart"; rm -f "$S/onstart"; }
 grep -qx "channel=\$(cat "$S/refuse" 2>/dev/null)" "\$1" 2>/dev/null && { echo "Could not set channel for kernel driver"; exit 1; }
 echo \$\$ > "$S/hostapd.pid"
 sleep 0.5; echo "sta0: AP-ENABLED "
@@ -139,6 +142,18 @@ while :; do sleep 0.1; done
 EOF
 cat > "$S/ocbmd" <<EOF
 #!/bin/sh
+# ocbmd wpa -p DIR IFACE status (30 Nov 2026), each noted in $S/wpa_asked: the first line of $S/wpa_states ("STATE
+# [FREQ]", taken off while more follow), else $S/wpa_status's lines, else none.
+if [ "\$1" = wpa ]; then
+  [ "\$5" = status ] || exit 0
+  echo status >> "$S/wpa_asked"
+  if [ -s "$S/wpa_states" ]; then
+    l=\$(sed -n 1p "$S/wpa_states")
+    [ -n "\$(sed -n 2p "$S/wpa_states")" ] && { sed 1d "$S/wpa_states" > "$S/wpa_states.x"; mv -f "$S/wpa_states.x" "$S/wpa_states"; }
+    set -- \$l; echo "wpa_state=\$1"; [ -n "\${2:-}" ] && echo "freq=\$2"
+  else cat "$S/wpa_status" 2>/dev/null; fi
+  exit 0
+fi
 # ocbmd edmac IFACE (ocbmd src/edmac.rs, ADDENDUM 29): noted in $S/order; its one line as the real one says it, or with
 # $S/edmac.fail there the firmware's refusal, exit 1.
 [ "\$1" = edmac ] || exit 2
@@ -446,6 +461,11 @@ EOF
     "not the adapter's own session (a USB host's start, say): no wait, its own channel, as before"
   park; st joined 149; last_ch 6; r=$(pfol 149 40)
   check '[ "$r" = "149 $SC" ] && ! logged "own session"' "the station on the hotspot when the seam asked: followed, no look waited for"
+  park; st joining 0 "seen=6 12"; last_ch 11
+  r=$(env RADIO_AP_CHANNEL=6 RADIO_AP_WHY=heard HEAD_START=40 RADIO_AP_UP_FUNCS=1 AP_BOXLOG="$F/tmp/box.log" OCBM_TEST_PATH="${OCBM_TEST_PATH:-}" \
+    "$sh" -c '. "$1"; ch=36; ap_follow "$2" > "$2.out" 2>&1; echo "$ch $_hrun"' sh "$AP" "$F")
+  check '[ "$r" = "6 $SC" ] && logged "own session: channel 6, heard there by the station.s look" && ! logged "last look, not joined yet"' \
+    "the adapter's own session, the seam's why=heard: its head start decides, as before (the look, a join under way, the hold)"
 
   # ADDENDUM 13: the look heard the hotspot. A join under way is waited for, from the supplicant's STATUS (a stand-in
   # ocbmd's, its states one a request), up to JOIN_WAIT (6 s); not joined, the station is held still while hostapd
@@ -520,6 +540,21 @@ EOF
   mkf; printf 'ieee80211ac=1\nvht_oper_chwidth=1\nvht_oper_centr_freq_seg0_idx=42\n' >> "$F/etc/hostapd.conf"; r=$(fol 157)
   check 'grep -qx "ieee80211ac=1" "$SC" && ! grep -q "^vht_oper_c" "$SC" && grep -q "^vht_oper_c" "$F/etc/hostapd.conf"' \
     "a VHT centre for 36's block is not carried to 157 (the flash file keeps it)"
+  # 30 Nov 2026: why the seam chose the channel when the station is not joined (RADIO_AP_WHY): the hotspot heard by the
+  # station's last look ("heard"), or a rescue's told channel ("told"). The AP starts there, and says which.
+  fwhy() {  # $1 RADIO_AP_CHANNEL, $2 RADIO_AP_WHY: "ch _hrun"
+    env RADIO_AP_CHANNEL="$1" RADIO_AP_WHY="$2" RADIO_AP_UP_FUNCS=1 AP_BOXLOG="$F/tmp/box.log" OCBM_TEST_PATH="${OCBM_TEST_PATH:-}" \
+      "$sh" -c '. "$1"; ch=36; ap_follow "$2" > "$2.out" 2>&1; echo "$ch $_hrun"' sh "$AP" "$F"
+  }
+  mkf; r=$(fwhy 6 heard)
+  check '[ "$r" = "6 $SC" ] && grep -qx "channel=6" "$SC" && grep -q "STA mode: the AP takes the hotspot.s channel 6, heard by the station.s last look, not joined yet (hw_mode=g, 20 MHz)" "$F/tmp/box.log"' \
+    "the station not joined, the hotspot heard on 6 (why=heard): the AP on 6, and said so"
+  mkf; r=$(fwhy 100 heard)
+  check '[ "$r" = "36 $F/etc/hostapd.conf" ] && grep -q "the hotspot was heard on channel 100, a radar (DFS) channel - the AP keeps its own channel 36" "$F/tmp/box.log"' \
+    "  heard on a radar channel (100): the AP's own, and why"
+  mkf; r=$(fwhy 149 told)
+  check '[ "$r" = "149 $SC" ] && grep -q "STA mode: the AP takes channel 149, the one the phone was told (hw_mode=a, HT40+)" "$F/tmp/box.log"' \
+    "a rescue's told channel (why=told): taken, and said so"
 
   # The whole start, its commands stood in for: hostapd from the session's configuration, or, refused there, its own.
   R="$T/ap/$TAG"; adapter "$R"; mkdir -p "$R/sys/class/net/sta0/wireless" "$R/proc"
@@ -548,7 +583,53 @@ EOF
   : > "$S/hostapd.confs"; FOLLOW=6; start_ap "$sh"; unset FOLLOW
   check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: ssid=[^ ]* ip=192.168.43.1 ch=6 if=sta0 dhcp=yes" "$R.out" && grep -qx "hw_mode=g" "$R/tmp/hostapd_session.conf" && grep -qx "ht_capab=" "$R/tmp/hostapd_session.conf"' \
     "the station on 6 (2.4 GHz, the truck's hotspot): the AP up on 6, hw_mode=g, 20 MHz"
+  # A start while that hostapd runs (bench_wifi15's B): none launched, said so, no "hostapd starting" line, and its
+  # result for the seam "running".
+  hp=$(cat "$S/hostapd.pid"); : > "$R/tmp/box.log"; FOLLOW=6; start_ap "$sh"; unset FOLLOW
+  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: .* ch=6 if=sta0 dhcp=yes (hostapd running already, pid $hp: none launched)" "$R.out" && [ "$(cat "$R/tmp/.radio_ap_result")" = "up 6 $hp running" ] && ! grep -q "hostapd starting" "$R/tmp/box.log"' \
+    "a start while hostapd runs: none launched, said so, no \"hostapd starting\" line, its result \"up 6 <pid> running\""
   ended; rm -f "$S/hostapd.confs"
+  # R3 (the 29 Nov bench): the station joined the hotspot on 6 while hostapd started on the AP's own 36 (the seam found it
+  # not joined, its last look heard nothing), and hostapd gave up: once more at once, on 6. The keeper's state says so,
+  # or the supplicant's STATUS.
+  echo "100.00 1.00" > "$R/proc/uptime"; st0() { printf 'iface=sta0\nstate=joining\nchannel=0\nseen=0 95\n' > "$R/tmp/wifi_link_state"; }
+  : > "$S/hostapd.confs"; echo 36 > "$S/refuse"; st0; rm -f "$S/wpa_asked"
+  printf "printf 'iface=sta0\\nstate=joined\\nchannel=6\\n' > '%s'\n" "$R/tmp/wifi_link_state" > "$S/onstart"
+  t0=$(date +%s); FOLLOW=0; start_ap "$sh"; unset FOLLOW; t1=$(date +%s)
+  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: ssid=[^ ]* ip=192.168.43.1 ch=6 if=sta0 dhcp=yes" "$R.out" && [ "$(sed -n 1p "$S/hostapd.confs")" = "$R/etc/hostapd.conf" ] && [ "$(sed -n 2p "$S/hostapd.confs")" = "$R/tmp/hostapd_session.conf" ] && grep -qx "channel=6" "$R/tmp/hostapd_session.conf"' \
+    "hostapd on its own 36 gone in its start-up, the station joined on 6 meanwhile: once more, on 6 (f8cb584: failed)"
+  check 'grep -q "STA mode: hostapd did not start on channel 36 - the station joined the hotspot on channel 6 meanwhile (one radio): the AP follows it there at once (hw_mode=g, 20 MHz)" "$R/tmp/box.log" && [ "$(cat "$R/tmp/.radio_ap_result")" = "up 6 $(cat "$S/hostapd.pid") launched" ] && [ $((t1 - t0)) -le 5 ]' \
+    "  said in the box log; its result for the seam up on 6, launched; within a few seconds"
+  check '[ ! -e "$S/wpa_asked" ]' "  the decision asked the supplicant nothing (the keeper's last look, 5 s old, heard nothing)"
+  ended; : > "$S/hostapd.confs"; st0
+  printf "printf 'wpa_state=COMPLETED\\nfreq=2437\\n' > '%s'\n" "$S/wpa_status" > "$S/onstart"
+  FOLLOW=0; start_ap "$sh"; unset FOLLOW
+  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: .* ch=6 if=sta0 " "$R.out" && grep -qx "channel=6" "$R/tmp/hostapd_session.conf"' \
+    "  the keeper's state not joined yet, the supplicant's STATUS joined on 2437: the same, on 6"
+  # The truck's 29 Nov boot: no look yet (a USB host's start), the station joined after the seam looked and before the
+  # launch: the AP follows it at once, no failed start. A join under way: waited for (a tenth of a second here).
+  ended; : > "$S/hostapd.confs"; rm -f "$S/refuse" "$S/wpa_asked"
+  printf 'iface=sta0\nstate=joining\nchannel=0\n' > "$R/tmp/wifi_link_state"; printf 'wpa_state=COMPLETED\nfreq=2437\n' > "$S/wpa_status"
+  FOLLOW=0; start_ap "$sh"; unset FOLLOW
+  check '[ "$(cat "$R.rc")" = 0 ] && [ "$(cat "$S/hostapd.confs")" = "$R/tmp/hostapd_session.conf" ] && grep -q "STA mode: the AP follows the station to channel 6, joined since the seam looked (waited 0 ms for its join; hw_mode=g, 20 MHz)" "$R/tmp/box.log" && [ "$(grep -c . "$S/wpa_asked")" = 1 ]' \
+    "no look yet, joined since the seam looked: one STATUS, the AP on 6 at its first launch (f8cb584: 36, then gone)"
+  ended; : > "$S/hostapd.confs"; rm -f "$S/wpa_asked" "$S/wpa_status"; printf 'AUTHENTICATING\nCOMPLETED 2462\n' > "$S/wpa_states"
+  FOLLOW=0; start_ap "$sh"; unset FOLLOW
+  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: .* ch=11 if=sta0 " "$R.out" && grep -q "joined since the seam looked (waited 100 ms for its join" "$R/tmp/box.log"' \
+    "  a join under way at the launch: waited for (100 ms), then its channel, 11"
+  ended; : > "$S/hostapd.confs"; rm -f "$S/wpa_asked"; printf 'AUTHENTICATING\n' > "$S/wpa_states"; t0=$(date +%s)
+  FOLLOW=0; start_ap "$sh"; unset FOLLOW; t1=$(date +%s)
+  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: .* ch=36 if=sta0 " "$R.out" && [ "$(grep -c . "$S/wpa_asked")" = 11 ] && [ $((t1 - t0)) -le 5 ]' \
+    "  one still under way after JOIN_NOW (1 s): no longer waited for, the AP's own 36 (a join after it: R3's)"
+  rm -f "$S/wpa_states" "$S/wpa_asked"; echo 36 > "$S/refuse"
+  # Gone with the station nowhere else: no second launch from hostapd.conf; failed at once, the start's DHCP server
+  # stopped (nothing left in the next start's way), its result naming the channel tried.
+  ended; : > "$S/hostapd.confs"; rm -f "$S/wpa_status"; st0
+  t0=$(date +%s); FOLLOW=0; start_ap "$sh"; unset FOLLOW; t1=$(date +%s); dp=$(cat "$S/udhcpd.pid" 2>/dev/null); sleep 0.5
+  check '[ "$(cat "$R.rc")" = 1 ] && [ "$(cat "$R/tmp/.radio_ap_result")" = "fail 36 hostapd-exited" ] && [ "$(grep -c . "$S/hostapd.confs")" = 1 ] && [ $((t1 - t0)) -le 5 ]' \
+    "STA mode, hostapd gone, the station nowhere else: no second launch, failed within seconds, the result naming 36"
+  check '[ -n "$dp" ] && gone "$dp"' "  the DHCP server it launched stopped"
+  ended; rm -f "$S/hostapd.confs" "$S/refuse" "$R/tmp/wifi_link_state" "$R/tmp/.radio_ap_link" "$R/proc/uptime" "$S/wpa_asked"
 
   # ---- mode ap: the head unit joins this AP, on the link's band (ADDENDUM 24, 27 Nov 2026) -------------------------
   echo "== $sh: mode ap: the AP on the link's band (2.4 GHz: 6, 20 MHz), never DFS, hostapd.conf untouched"

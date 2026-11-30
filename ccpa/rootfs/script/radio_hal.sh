@@ -435,25 +435,33 @@ ap_iface() {
   done
   wlan_iface
 }
-# The station's channel for the AP (ADDENDUM 6; radio_ap_up.sh's RADIO_AP_CHANNEL), from the keeper's state (iface=,
-# state=, channel=, in that order): joined, its channel; not yet, or no state yet, 0; no station, or no link, "". No
-# fork. Sets _fch.
+# The AP's channel in STA mode (ADDENDUM 6; radio_ap_up.sh's RADIO_AP_CHANNEL), from the keeper's state (iface=, state=,
+# channel=, then the last look's seen=<channel> <uptime s>): joined, its channel; else the channel that look heard the
+# hotspot on, within SEEN_FRESH s (_fwhy=heard; 30 Nov 2026: one radio, so the AP starts where the station will join,
+# not on its own channel, where a join moments later stops it: the 29 Nov bench); else a rescue's told channel
+# (_ap_told, _fwhy=told: the radio is free there); else, or no state yet, 0; no station, or no link, "". No fork.
 WIFI_LINK_STATE=/tmp/wifi_link_state
+SEEN_FRESH=120
 sta_channel() {
-  _fch=""; _sts=""; _stc=""
+  _fch=""; _fwhy=""; _sts=""; _stc=""; _stl=""
   [ -f "$WIFI_LINK_FILE" ] || return 0
   link_ap && return 0   # mode ap: no station to follow
-  [ "${_ap_told:-0}" = 1 ] && { ap_told; return 0; }
-  { read -r _sti; read -r _sts; read -r _stc; } 2>/dev/null <"$WIFI_LINK_STATE"
-  case $_sts in state=joined) _fch=${_stc#channel=} ;; state=unsupported) ;; *) _fch=0 ;; esac
+  { read -r _sti; read -r _sts; read -r _stc; read -r _stl; } 2>/dev/null <"$WIFI_LINK_STATE"
+  case $_sts in state=joined) _fch=${_stc#channel=}; return 0 ;; state=unsupported) return 0 ;; esac
+  _fch=0; [ -n "${_ap_told:-}" ] && { _fch=$_ap_told; _fwhy=told; }
+  case $_stl in seen=[1-9]*) ;; *) return 0 ;; esac
+  _stl=${_stl#seen=}; _stw=${_stl#* }; _stl=${_stl%% *}
+  case "$_stl$_stw" in *[!0-9]*) return 0 ;; esac
+  up_ms
+  [ -n "$_us" ] && [ "$_stw" -le "$_us" ] && [ $((_us - _stw)) -le "$SEEN_FRESH" ] && { _fch=$_stl; _fwhy=heard; }
+  return 0
 }
-# A rescue's channel (do_wifi_ap_rescue): the one btd's 0x5703 has named already, read as btd reads it (wifi_handoff.rs
-# ap_conf_path: the session's configuration while there is one, else hostapd.conf, its last channel= line), so the AP
-# comes up where the phone looks for it, not where the station went since. None, 0 or not a number: "". No fork.
+# The channel the phone was told (do_wifi_ap_rescue's line): read as btd reads it (wifi_handoff.rs ap_conf_path: the
+# session's configuration while there is one, else hostapd.conf, its last channel= line). None or not a number: "".
 ap_told() {
-  _atf=$AP_SESSION; [ -f "$_atf" ] || _atf=/etc/hostapd.conf
-  while read -r _atl; do case $_atl in channel=*) _fch=${_atl#channel=} ;; esac; done 2>/dev/null <"$_atf"
-  case $_fch in ''|0|*[!0-9]*) _fch="" ;; esac
+  _att=""; _atf=$AP_SESSION; [ -f "$_atf" ] || _atf=/etc/hostapd.conf
+  while read -r _atl; do case $_atl in channel=*) _att=${_atl#channel=} ;; esac; done 2>/dev/null <"$_atf"
+  case $_att in ''|0|*[!0-9]*) _att="" ;; esac
 }
 
 hci_dev() {
@@ -719,21 +727,22 @@ do_wifi_ap_on() {
      && { ! sta_mode && [ -z "$_lband" ] || [ "$_api" = "$(ap_iface 2>/dev/null)" ]; }; then
     log "AP configured ahead on $_api - launching it"
     sta_channel
-    ONDEMAND_WIFI=1 RADIO_WLAN_IF="$_api" RADIO_AP_CHANNEL="$_fch" RADIO_AP_BAND="$_lband" \
+    ONDEMAND_WIFI=1 RADIO_WLAN_IF="$_api" RADIO_AP_CHANNEL="$_fch" RADIO_AP_WHY="$_fwhy" RADIO_AP_BAND="$_lband" \
       sh /script/radio_ap_up.sh AP 2>&1 | sed "s/^/$LOGP   /"
-    _n=0; while [ "$_n" -lt 50 ]; do ap_running && break; _n=$((_n+1)); sleep 0.2; done
-    if ap_running; then
+    ap_layer_end; _ale=$?
+    if [ "$_ale" != 1 ]; then
       # The address the AP layer configured, from its stamp (rewritten if it configured afresh), and the MAC, both
       # with `read`: this lock is what btd's 0x5703 reply waits on.
       _api_ip=""; _api_mac=""
       read -r _api _api_name _api_ip _api_rest 2>/dev/null <"$AP_PREPARED"
       read -r _api_mac 2>/dev/null <"/sys/class/net/$_api/address"
-      publish "$WLAN_STATE" "result=ok" "backend=mapped" "ap_iface=$_api" "ap_ip=$_api_ip" "wlan_mac=$_api_mac"
+      publish "$WLAN_STATE" "result=ok" "backend=mapped" "ap_iface=$_api" "ap_ip=$_api_ip" "wlan_mac=$_api_mac" "channel=$_arc"
+      [ "$_ale" = 2 ] && { log "AP up already on $_api (hostapd pid $_ap_pids): none launched"; return 2; }
       log "AP converged on $_api"
       return 0
     fi
-    publish "$WLAN_STATE" "result=fail" "backend=mapped" "ap_iface=$_api" "detail=ap-did-not-start"
-    log "AP did not start on $_api"
+    publish "$WLAN_STATE" "result=fail" "backend=mapped" "ap_iface=$_api" "detail=ap-did-not-start" "channel=$_arc"
+    log "AP did not start on $_api${_arc:+ (channel $_arc)}"
     return 1
   fi
   caps || { publish "$WLAN_STATE" "result=unsupported" "detail=no-descriptor"; return 3; }
@@ -802,17 +811,18 @@ do_wifi_ap_on() {
       # RADIO_BOX_NAME is resolved HERE, not inside the AP layer, so the SSID and the Bluetooth
       # name provably come from one decision rather than two derivations that can disagree.
       sta_channel
-      ONDEMAND_WIFI=1 RADIO_WLAN_IF="$_i" RADIO_BOX_NAME="$(box_name)" RADIO_AP_CHANNEL="$_fch" \
+      ONDEMAND_WIFI=1 RADIO_WLAN_IF="$_i" RADIO_BOX_NAME="$(box_name)" RADIO_AP_CHANNEL="$_fch" RADIO_AP_WHY="$_fwhy" \
         RADIO_AP_BAND="$_lband" sh /script/radio_ap_up.sh AP 2>&1 | sed "s/^/$LOGP   /"
-      _n=0; while [ "$_n" -lt 50 ]; do ap_running && break; _n=$((_n+1)); sleep 0.2; done
-      if ap_running; then
-        publish "$WLAN_STATE" "result=ok" "backend=mapped" "chipset=$RADIO_SDIO_DEVICE" \
-                "ap_iface=$_i" "ap_ip=$(ap_ip_of "$_i")" "wlan_mac=$(cat /sys/class/net/$_i/address 2>/dev/null)"
+      ap_layer_end; _ale=$?
+      if [ "$_ale" != 1 ]; then
+        publish "$WLAN_STATE" "result=ok" "backend=mapped" "chipset=$RADIO_SDIO_DEVICE" "ap_iface=$_i" \
+                "ap_ip=$(ap_ip_of "$_i")" "wlan_mac=$(cat /sys/class/net/$_i/address 2>/dev/null)" "channel=$_arc"
+        [ "$_ale" = 2 ] && { log "AP up already on $_i (hostapd pid $_ap_pids): none launched"; return 2; }
         log "AP converged on $_i"
         return 0
       fi
-      publish "$WLAN_STATE" "result=fail" "backend=mapped" "ap_iface=$_i" "detail=ap-did-not-start"
-      log "AP did not start on $_i"
+      publish "$WLAN_STATE" "result=fail" "backend=mapped" "ap_iface=$_i" "detail=ap-did-not-start" "channel=$_arc"
+      log "AP did not start on $_i${_arc:+ (channel $_arc)}"
       return 1
       ;;
     *)
@@ -836,18 +846,33 @@ box_say() {
   return 0
 }
 ap_said() {  # $1 the verb, $2 its exit code, or "lock" (the wlan lock not taken)
-  _asd=""; _asi=""
+  _asd=""; _asi=""; _asc=""
   while read -r _asl; do
-    case $_asl in detail=*) _asd=${_asl#detail=} ;; ap_iface=*) _asi=${_asl#ap_iface=} ;; esac
+    case $_asl in detail=*) _asd=${_asl#detail=} ;; ap_iface=*) _asi=${_asl#ap_iface=} ;; channel=*) _asc=${_asl#channel=} ;; esac
   done 2>/dev/null <"$WLAN_STATE"
   case $2 in
-    0) _asw="started, the AP serving on ${_asi:-its interface}" ;;
-    2) _asw="already converged, hostapd running (pid ${_ap_pids:-?})" ;;
+    0) _asw="started, the AP serving on ${_asi:-its interface}${_asc:+, channel $_asc}" ;;
+    2) _asw="already converged, hostapd running (pid ${_ap_pids:-?}): none launched" ;;
     3) _asw="nothing started, no AP on this unit${_asd:+ ($_asd)}" ;;
     lock) _asw="NOT started, the wlan lock busy over 30 s (held by pid ${_holder:-unknown})" ;;
-    *) _asw="FAILED (exit $2${_asd:+, $_asd})" ;;
+    *) _asw="FAILED (exit $2${_asd:+, $_asd}${_asc:+ on channel $_asc})" ;;
   esac
   box_say "$1 asked at up $_aot${_aol:+, the wlan lock taken at up $_aol}: $_asw"
+}
+# The owned AP layer's result (radio_ap_up.sh's AP_RESULT line: its exit status is lost in the seam's pipe), read without
+# a fork: _arw up|fail, _arc its channel, _arp hostapd's pid, _arh launched|running|why. Running already: 2, nothing
+# launched (30 Nov 2026: a second wifi_ap_on said "started"); failed: 1 at once (the seam looked 10 s for a hostapd
+# that had gone); up, or no line (an early exit): hostapd looked for, 10 s at most, as before; 0 once it runs.
+AP_RESULT=/tmp/.radio_ap_result
+ap_layer_end() {
+  _arw=""; _arc=""; _arp=""; _arh=""
+  read -r _arw _arc _arp _arh 2>/dev/null <"$AP_RESULT"
+  case $_arw in
+    fail) return 1 ;;
+    up) [ "$_arh" = running ] && { _ap_pids=$_arp; return 2; } ;;
+  esac
+  _n=0; while [ "$_n" -lt 50 ]; do ap_running && return 0; _n=$((_n+1)); sleep 0.2; done
+  return 1
 }
 # A wlan verb ($1, its function $2) under the wlan lock, its outcome said (ap_said).
 ap_verb() {
@@ -864,9 +889,12 @@ ap_verb() {
 # The phone has been handed the AP's configuration (btd's 0x5703, whose 0x5702 waited out any bring-up holding the wlan
 # lock: wifi_handoff::wait_for_ap), and the supervisor saw no hostapd and no such bring-up: whatever missed it (on the
 # truck, a wifi_ap_on that took the keeper's pidof for the AP), the phone is looking for an AP nothing will raise. This
-# looks again under the wlan lock and brings the AP up as wifi_ap_on does, on the channel the phone was told (ap_told),
-# said in the box log as a rescue. Never in mode ap, whose AP ocbmd's keeper raises (wifi::ApKeep): 3, before any lock.
-# Never stacked on a bring-up whose holder lives, nor over a hostapd that runs: 2, with nothing done.
+# looks again under the wlan lock and brings the AP up as wifi_ap_on does, by the same rule (sta_channel): on the
+# station's channel when it is joined or the hotspot was heard, else on the channel the phone was told (ap_told). One
+# radio: an AP elsewhere than a joined station cannot start (the 29 Nov bench: hostapd.conf's 36 with the station on 6,
+# twice "Interface initialization failed"). Said in the box log as a rescue, with the told channel when they differ.
+# Never in mode ap, whose AP ocbmd's keeper raises (wifi::ApKeep): 3, before any lock. Never stacked on a bring-up whose
+# holder lives, nor over a hostapd that runs: 2, with nothing done.
 WLAN_LOCK=/tmp/.radio_lock_wlan
 ap_rescue_due() {
   link_ap && return 3
@@ -876,8 +904,12 @@ ap_rescue_due() {
 }
 do_wifi_ap_rescue() {
   ap_running && return 2
-  box_say "wifi_ap_rescue: the phone has the AP's configuration, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up"
-  _ap_told=1; do_wifi_ap_on; _arr=$?; _ap_told=0
+  ap_told; _ap_told=$_att; sta_channel
+  _arm=""; [ -n "$_att" ] && [ -n "$_fch" ] && [ "$_fch" != 0 ] && [ "$_fch" != "$_att" ] \
+    && _arm=" on channel $_fch, where the station is (it was told $_att; one radio)"
+  [ "$_fwhy" = heard ] && [ -n "$_arm" ] && _arm=" on channel $_fch, where the station heard the hotspot (it was told $_att)"
+  box_say "wifi_ap_rescue: the phone has the AP's configuration, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up$_arm"
+  do_wifi_ap_on; _arr=$?; _ap_told=""
   return "$_arr"
 }
 
@@ -1031,10 +1063,18 @@ do_wifi_ap_off() {
 }
 
 # Mode ap (ADDENDUM 24): the AP down and up again on the link's band, for ocbmd when the mode or the band changed (the
-# phone's CarPlay on it drops and comes back), or when it runs a configuration started for another band.
+# phone's CarPlay on it drops and comes back), or when it runs a configuration started for another band. STA mode (30
+# Nov 2026), for the station keeper, the hotspot heard twice on another channel: the AP down and up on it (sta_channel),
+# only while no phone has been handed the AP's configuration (btd's claim; under this lock, which btd's 0x5702 reply
+# waits on, so none can be handed meanwhile): 2, nothing done, with one.
 AP_LINK_MARK=/tmp/.radio_ap_link
+CP_TRANSPORT=/tmp/carplay_transport
 do_wifi_ap_restart() {
-  link_ap || { log "wifi_ap_restart: the Wi-Fi link is not in mode ap - nothing restarted"; return 3; }
+  if ! link_ap; then
+    sta_mode || { log "wifi_ap_restart: no Wi-Fi link here - nothing restarted"; return 3; }
+    _art=""; read -r _art 2>/dev/null <"$CP_TRANSPORT"
+    [ "$_art" = wireless ] && { log "wifi_ap_restart: a phone has the AP's configuration - the AP is not moved under it"; return 2; }
+  fi
   if ap_running; then _ap_force=1; do_wifi_ap_off; _apr=$?; _ap_force=0; [ "$_apr" = 0 ] || return 1; fi
   do_wifi_ap_on
 }
