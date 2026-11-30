@@ -814,6 +814,43 @@ do_wifi_ap_on() {
   esac
 }
 
+# ---- a bring-up's word in the box log (29 Nov 2026) -------------------------------------------------------------------
+# The supervisor sends wifi_ap_on's lines to /tmp/wlan.log alone, which its next bring-up empties: the truck's boot of
+# 29 Nov, whose AP never came up, left nothing that said why. Each bring-up's outcome now goes to the box log the head
+# unit collects too, in one line: when it was asked, when it had the wlan lock (if it waited), what came of it; never
+# the network's name or key. Where the verb's output is the box log already (ocbmd runs mode ap's verbs so), the line
+# goes there once. No fork.
+box_say() {
+  up_ms; _bsw="$LOGP [up ${_um_r:-?}] $*"
+  echo "$_bsw"
+  [ /proc/self/fd/1 -ef "$BOXLOG" ] || echo "$_bsw" 2>/dev/null >>"$BOXLOG"
+  return 0
+}
+ap_said() {  # $1 the verb, $2 its exit code, or "lock" (the wlan lock not taken)
+  _asd=""; _asi=""
+  while read -r _asl; do
+    case $_asl in detail=*) _asd=${_asl#detail=} ;; ap_iface=*) _asi=${_asl#ap_iface=} ;; esac
+  done 2>/dev/null <"$WLAN_STATE"
+  case $2 in
+    0) _asw="started, the AP serving on ${_asi:-its interface}" ;;
+    2) _asw="already converged, hostapd running (pid ${_ap_pids:-?})" ;;
+    3) _asw="nothing started, no AP on this unit${_asd:+ ($_asd)}" ;;
+    lock) _asw="NOT started, the wlan lock busy over 30 s (held by pid ${_holder:-unknown})" ;;
+    *) _asw="FAILED (exit $2${_asd:+, $_asd})" ;;
+  esac
+  box_say "$1 asked at up $_aot${_aol:+, the wlan lock taken at up $_aol}: $_asw"
+}
+# A wlan verb ($1, its function $2) under the wlan lock, its outcome said (ap_said).
+ap_verb() {
+  up_ms; _aot=${_um_r:-?}; _aol=""
+  lock_take wlan || { ap_said "$1" lock; return 1; }
+  [ "${_n:-0}" -gt 0 ] && { up_ms; _aol=${_um_r:-?}; }   # lock_take's looks: it waited
+  "$2"; _avr=$?
+  lock_drop wlan
+  ap_said "$1" "$_avr"
+  return "$_avr"
+}
+
 ap_ip_of() { ifconfig "$1" 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | head -1; }
 
 # The AP's DHCP server(s), by config path (never the NCM server, `busybox udhcpd -f /tmp/udhcpd_ncm.conf`), and their
@@ -2001,7 +2038,7 @@ case "$VERB" in
     [ -f "$WLAN_STATE" ] && sed 's/^/wlan_state: /' "$WLAN_STATE"
     [ -f "$BT_STATE" ]   && sed 's/^/bt_state:   /' "$BT_STATE"
     exit 0 ;;
-  wifi_ap_on)  lock_take wlan || exit 1; do_wifi_ap_on;  _r=$?; lock_drop wlan; exit $_r ;;
+  wifi_ap_on)  ap_verb wifi_ap_on do_wifi_ap_on; exit $? ;;
   wifi_ap_off) lock_take wlan || exit 1; do_wifi_ap_off; _r=$?; lock_drop wlan; exit $_r ;;
   wifi_ap_prep) lock_take wlan || exit 1; do_wifi_ap_prep; _r=$?; lock_drop wlan; exit $_r ;;
   # Mode ap (ADDENDUM 24): the AP down and up again on the link's band (ocbmd's), under the one wlan lock.

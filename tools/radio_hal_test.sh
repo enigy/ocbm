@@ -5,7 +5,7 @@
 # guard, a host's bring-up before, during and after the boot preload, the handover to a waiting host (R3-5: off by
 # default, nothing of it running then; asked for by the owner's or the bench's file), the preload's wait for the stock
 # GPIO set-up, the driver tarball unpacked once, and the boot line. Since 29 Nov 2026: a hostapd known by its own name
-# beside the station keeper's `pidof hostapd`.
+# beside the station keeper's `pidof hostapd`, and each AP bring-up's outcome in the box log.
 #
 # radio_hal.sh and radio_detect.sh run as the adapter runs them, each verb a process of its own, from copies whose
 # absolute paths are moved into a scratch root (as tools/radio_detect_test.sh does). The hardware is stood in for:
@@ -1170,21 +1170,39 @@ case_follow() {
 }
 
 case_apword() {
-  # ---- 29 Nov 2026: a hostapd by its own name ---------------------------------------------------------------------
+  # ---- 29 Nov 2026: a hostapd by its own name, and each bring-up's outcome in the box log ----------------------------
   # The truck's cold boot: the station keeper's pass ran `pidof hostapd` beside the supervisor's wifi_ap_on, a process of
   # its own on the adapter's BusyBox sh, whose ps line names hostapd. ap_running's `ps | grep -w hostapd` took it for the
   # AP, wifi_ap_on said "already converged" with no hostapd anywhere, and no AP came up that session.
-  echo "== $SH: wifi_ap_on beside the keeper's pidof hostapd"
+  echo "== $SH: wifi_ap_on beside the keeper's pidof hostapd, and its outcome in the box log"
   unit
   WLAN_SECS=0.3 FW_SECS=0.3 hal preload   # the Wi-Fi driver loaded and no AP: a cold boot's state as its host comes
   echo "4321 root      1280 S    pidof hostapd" > "$R/state/ps.extra"   # the keeper's pass, as BusyBox's ps lists it
+  : > "$R/tmp/box.log"
   hal wifi_ap_on
   check '[ "$(rc wifi_ap_on)" = 0 ] && called "ap start iface=sta0" && ! said wifi_ap_on "already converged"' \
     "no hostapd, the keeper's pidof hostapd beside it: the AP brought up (0840dda: \"already converged\", none raised)"
+  check '[ "$(grep -c . "$R/tmp/box.log")" = 1 ] && grep -q "^\[radio_hal\] \[up [0-9.]*\] wifi_ap_on asked at up [0-9.]*: started, the AP serving on sta0$" "$R/tmp/box.log"' \
+    "  its outcome in the box log, one line: when it was asked, and the AP serving on its interface"
   hal wifi_ap_on
-  check '[ "$(rc wifi_ap_on)" = 2 ] && [ "$(count "ap start")" = 1 ] && said wifi_ap_on "already converged"' \
-    "  asked again with hostapd up: already converged, nothing started"
-  hal wifi_ap_off
+  check '[ "$(rc wifi_ap_on)" = 2 ] && [ "$(count "ap start")" = 1 ] && grep -q "wifi_ap_on asked at up [0-9.]*: already converged, hostapd running (pid [0-9][0-9]*)$" "$R/tmp/box.log"' \
+    "  asked again with hostapd up: nothing started, said with hostapd's pid"
+  hal wifi_ap_off; rm -f "$R/state/ps.extra"; : > "$R/tmp/box.log"
+  # A bring-up that waits for the wlan lock (the boot preload's, on the truck about 4 s): when it had it, said too.
+  mkdir "$R/tmp/.radio_lock_wlan"; ( sleep 0.6; rm -rf "$R/tmp/.radio_lock_wlan" ) & lw=$!
+  hal wifi_ap_on; wait "$lw"
+  check '[ "$(rc wifi_ap_on)" = 0 ] && grep -q "wifi_ap_on asked at up [0-9.]*, the wlan lock taken at up [0-9.]*: started, the AP serving on sta0$" "$R/tmp/box.log"' \
+    "  one that waited for the wlan lock: when it was taken, in the same line"
+  check '! grep -q -e "CarLink-" -e "ssid" -e "passphrase" -e "psk" "$R/tmp/box.log"' "  never the network's name or key"
+  hal wifi_ap_off; : > "$R/tmp/box.log"
+  if [ -e /proc/self/fd/1 ]; then
+    # ocbmd runs mode ap's verbs with their output in the box log: the line there once.
+    env OCBM_TEST_PATH="$TESTPATH" STUB_R="$R" RADIO_ATTACH_POLLS=3 "$SH" "$R/script/radio_hal.sh" wifi_ap_on </dev/null >>"$R/tmp/box.log" 2>&1
+    check '[ "$(grep -c "wifi_ap_on asked at up" "$R/tmp/box.log")" = 1 ]' "  its output the box log already (ocbmd's verbs): the line once"
+    hal wifi_ap_off
+  else
+    echo "  (the output-is-the-box-log case needs /proc/self/fd: skipped on this host)"
+  fi
 }
 
 . "$HERE/test_shells.sh"
