@@ -4,7 +4,8 @@
 # whose own attach branch waits for nothing, today's order on every other), its two switches, its fallback and its
 # guard, a host's bring-up before, during and after the boot preload, the handover to a waiting host (R3-5: off by
 # default, nothing of it running then; asked for by the owner's or the bench's file), the preload's wait for the stock
-# GPIO set-up, the driver tarball unpacked once, and the boot line.
+# GPIO set-up, the driver tarball unpacked once, and the boot line. Since 29 Nov 2026: a hostapd known by its own name
+# beside the station keeper's `pidof hostapd`.
 #
 # radio_hal.sh and radio_detect.sh run as the adapter runs them, each verb a process of its own, from copies whose
 # absolute paths are moved into a scratch root (as tools/radio_detect_test.sh does). The hardware is stood in for:
@@ -160,6 +161,16 @@ R=$STUB_R
 p=$(cat "$R/state/$1.pid" 2>/dev/null) && kill -0 "$p" 2>/dev/null && { echo "$p"; exit 0; }
 exit 1
 EOF
+# pidof NAME, as BusyBox's names a process: by its own name, never by its command line (the stubs' daemons, by their
+# pid files).
+cat > "$S/pidof" <<'EOF'
+#!/bin/sh
+R=$STUB_R
+p=$(cat "$R/state/$1.pid" 2>/dev/null) && kill -0 "$p" 2>/dev/null && { echo "$p"; exit 0; }
+exit 1
+EOF
+# ps: the stubs' daemons, and the lines of state/ps.extra: processes BusyBox's ps lists that are none of them (the
+# station keeper's `pidof hostapd`, a process of its own on the adapter's sh).
 cat > "$S/ps" <<'EOF'
 #!/bin/sh
 R=$STUB_R
@@ -167,6 +178,7 @@ for f in "$R"/state/*.pid; do
   [ -e "$f" ] || continue; p=$(cat "$f"); n=${f##*/}
   kill -0 "$p" 2>/dev/null && echo "$p root 0 S ${n%.pid}"
 done
+cat "$R/state/ps.extra" 2>/dev/null
 exit 0
 EOF
 cat > "$S/tar" <<EOF
@@ -1157,11 +1169,29 @@ case_follow() {
   hal wifi_ap_off
 }
 
+case_apword() {
+  # ---- 29 Nov 2026: a hostapd by its own name ---------------------------------------------------------------------
+  # The truck's cold boot: the station keeper's pass ran `pidof hostapd` beside the supervisor's wifi_ap_on, a process of
+  # its own on the adapter's BusyBox sh, whose ps line names hostapd. ap_running's `ps | grep -w hostapd` took it for the
+  # AP, wifi_ap_on said "already converged" with no hostapd anywhere, and no AP came up that session.
+  echo "== $SH: wifi_ap_on beside the keeper's pidof hostapd"
+  unit
+  WLAN_SECS=0.3 FW_SECS=0.3 hal preload   # the Wi-Fi driver loaded and no AP: a cold boot's state as its host comes
+  echo "4321 root      1280 S    pidof hostapd" > "$R/state/ps.extra"   # the keeper's pass, as BusyBox's ps lists it
+  hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 0 ] && called "ap start iface=sta0" && ! said wifi_ap_on "already converged"' \
+    "no hostapd, the keeper's pidof hostapd beside it: the AP brought up (0840dda: \"already converged\", none raised)"
+  hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 2 ] && [ "$(count "ap start")" = 1 ] && said wifi_ap_on "already converged"' \
+    "  asked again with hostapd up: already converged, nothing started"
+  hal wifi_ap_off
+}
+
 . "$HERE/test_shells.sh"
 for SH in ${SHELLS:-$(distinct_shells sh dash)}; do
   command -v "$SH" >/dev/null 2>&1 || { echo "== $SH: not installed, skipped"; continue; }
   R="$T/$(basename "$SH").root"
-  for c in ${RH_ONLY:-kept order switches fallback host handover review gpio line unpack locks boot round4 fwpush follow}; do "case_$c"; done
+  for c in ${RH_ONLY:-kept order switches fallback host handover review gpio line unpack locks boot round4 fwpush follow apword}; do "case_$c"; done
   reap
 done
 [ "$fails" -eq 0 ] && echo "radio_hal_test: all passed ($passes checks)" || { echo "radio_hal_test: $fails failed"; exit 1; }

@@ -487,7 +487,14 @@ bt_responsive_confirmed() {  # $1 = hci dev
   return 1
 }
 
-ap_running() { pgrep -x hostapd >/dev/null 2>&1 || ps | grep -v grep | grep -qw hostapd; }
+# A hostapd that runs, asked of pidof, which names a process by its own name (its comm, or its argv[0]'s base), as
+# radio_ap_up.sh's launch check and the station keeper ask it. Never by a command line (29 Nov 2026): this adapter's
+# BusyBox sh (1.32.1, no standalone shell) runs each applet as a process of its own, so the keeper's `pidof hostapd`
+# on every pass is a process whose ps line reads "pidof hostapd", and the `ps | grep -w hostapd` this fell back to took
+# it for the AP. On the truck's cold boot that made wifi_ap_on's first look "already converged" with no hostapd at all,
+# and no AP came up until the owner reset the adapter. _ap_pids: the pids found. One fork; the old test took four
+# whenever no hostapd ran, the cold bring-up's case.
+ap_running() { _ap_pids=$(pidof hostapd 2>/dev/null); [ -n "$_ap_pids" ]; }
 
 # THE BOX IDENTITY. Wi-Fi and Bluetooth MUST advertise the same name, and the only way to
 # guarantee that is to decide it ONCE and persist it.

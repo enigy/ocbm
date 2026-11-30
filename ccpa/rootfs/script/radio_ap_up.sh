@@ -605,8 +605,11 @@ fi
 # its advertiser. The phone then associates and never gets an address, which is verbatim the
 # stock-script failure the udhcpd block above exists to fix. Anything the AP needs in order to
 # actually serve a client belongs in the predicate.
+# hostapd asked of pidof, by its own name, as the launch above asks it (29 Nov 2026): a ps line that names hostapd is
+# no hostapd, and the station keeper's `pidof hostapd`, a process of its own under this BusyBox sh, was taken for one
+# (radio_hal.sh ap_running has the truck's boot).
 ap_serving() {
-  ps | grep -v grep | grep -qw hostapd || return 1
+  pidof hostapd >/dev/null 2>&1 || return 1
   ifconfig "$IF" 2>/dev/null | grep -q "inet addr:$WLANIP" || return 1
   ap_dhcp_serving || return 1
   return 0
@@ -661,7 +664,7 @@ fi
 if ! ap_serving || { [ "$_launched" = 1 ] && hapd_exited; }; then
   echo "$L AP did not converge (ssid=$NAME ch=$ch if=$IF):"
   { [ "$_launched" = 1 ] && hapd_exited; } && echo "$L   hostapd exited during its start-up"
-  ps | grep -v grep | grep -qw hostapd \
+  pidof hostapd >/dev/null 2>&1 \
     || echo "$L   hostapd is not running"
   ifconfig "$IF" 2>/dev/null | grep -q "inet addr:$WLANIP" \
     || echo "$L   $IF does not hold $WLANIP"

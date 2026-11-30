@@ -690,9 +690,11 @@ teardown_mark() { _td=$(cut -d" " -f1 /proc/uptime); echo "$_td" > "$WL_TEARDOWN
 # Is ANY part of the wireless stack still drawing power? The advertiser can be dead while hostapd is
 # still beaconing and hci0 is still UP — which is exactly the state that made a wired session crawl
 # (owner report 2026-08-11), so all three are checked, not just the daemon.
+# hostapd by its name (-x), as wireless_down and the startup check ask it, never by a command line (29 Nov 2026): the
+# station keeper's `pidof hostapd`, a process of its own on this BusyBox sh, matched -f "[h]ostapd".
 wireless_stack_up() {
   wireless_running && return 0
-  pgrep -f "[h]ostapd" >/dev/null 2>&1 && return 0
+  pgrep -x hostapd >/dev/null 2>&1 && return 0
   hciconfig hci0 2>/dev/null | grep -q "UP RUNNING" && return 0
   return 1
 }
