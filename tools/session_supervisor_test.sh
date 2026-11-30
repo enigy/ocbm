@@ -11,7 +11,8 @@
 # AP launch); the go's answer and the fallback to today's path; an arm still under way at the host's arrival; the
 # armed btd's end; the fork-free predicates against the grep and cat forms they replaced; the one-awk config read
 # against the four functions it stands in for; the cold boot's early btd (R3-5, when the handover is asked for; round 4's
-# btd_early, on by default since 2.7.1, without it; today's wrapper with both off) and the wrapper itself.
+# btd_early, on by default since 2.7.1, without it; today's wrapper with both off) and the wrapper itself; the AP's
+# safety net at a handoff (29 Nov 2026).
 set -u
 export LC_ALL=C
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -297,6 +298,43 @@ check "! called \"WL_TEARDOWN=\"" "a second, with nothing raised since: the earl
 mkdir "$RADIO_LOCKS/.radio_lock_wlan"; : > "$CALLS"
 wireless_down; settle
 check "called \"WL_TEARDOWN=\"" "an AP bring-up under way (its wlan lock held): the teardown runs"
+'
+
+  run_case "$sh" '
+# The AP'"'"'s safety net (29 Nov 2026): at each handoff (the transport flag'"'"'s rising edge) the AP is looked for once,
+# and the seam'"'"'s rescue asked only with no hostapd, no bring-up whose holder lives holding the wlan lock, and btd there.
+asked() { grep -cF "setsid sh /script/radio_hal.sh wifi_ap_rescue" "$CALLS" 2>/dev/null; }
+rescued() { i=0; while [ $i -lt 20 ] && [ "$(asked)" -lt "$1" ]; do i=$((i + 1)); command sleep 0.05; done; [ "$(asked)" = "$1" ]; }
+FAKE_BTD_RUNNING=1
+ap_rescue_tick; settle
+check "[ \"\$(asked)\" = 0 ] && [ \"\$ap_looked\" = 0 ]" "no handoff yet (no transport flag): nothing looked at"
+printf wireless > "$CARPLAY_TRANSPORT_FLAG"
+pgrep() { [ "$*" = "-x hostapd" ]; }
+ap_rescue_tick; settle; command sleep 0.3
+check "[ \"\$(asked)\" = 0 ] && [ \"\$ap_looked\" = 1 ]" "a handoff with hostapd up (every normal start): looked at, nothing asked"
+pgrep() { return 1; }
+ap_rescue_tick; settle; command sleep 0.3
+check "[ \"\$(asked)\" = 0 ]" "  once a handoff: hostapd gone at the next tick is not looked at again"
+rm -f "$CARPLAY_TRANSPORT_FLAG"; ap_rescue_tick
+check "[ \"\$ap_looked\" = 0 ]" "the session over (no flag): the next handoff looked at afresh"
+mkdir "$RADIO_LOCKS/.radio_lock_wlan"; echo 4242 > "$RADIO_LOCKS/.radio_lock_wlan/pid"; proc 4242 sh S
+printf wireless > "$CARPLAY_TRANSPORT_FLAG"; ap_rescue_tick; settle; command sleep 0.3
+check "[ \"\$(asked)\" = 0 ]" "a handoff while a bring-up whose holder lives holds the wlan lock: nothing asked"
+rm -f "$CARPLAY_TRANSPORT_FLAG"; ap_rescue_tick; rm -f "$RADIO_LOCKS/.radio_lock_wlan/pid"
+printf wireless > "$CARPLAY_TRANSPORT_FLAG"; ap_rescue_tick; settle; command sleep 0.3
+check "[ \"\$(asked)\" = 0 ]" "  nor while it has taken the lock and not yet written its pid"
+rm -f "$CARPLAY_TRANSPORT_FLAG"; ap_rescue_tick; echo 4343 > "$RADIO_LOCKS/.radio_lock_wlan/pid"
+printf wireless > "$CARPLAY_TRANSPORT_FLAG"; ap_rescue_tick; settle
+check "rescued 1" "a lock whose holder is gone, and no hostapd: the rescue asked (its lock_take reclaims that lock)"
+rm -f "$CARPLAY_TRANSPORT_FLAG"; ap_rescue_tick; rm -rf "$RADIO_LOCKS/.radio_lock_wlan"
+printf wireless > "$CARPLAY_TRANSPORT_FLAG"; ap_rescue_tick; settle
+check "rescued 2" "no hostapd and no lock at the handoff (the truck'"'"'s 29 Nov boot): the rescue asked"
+ap_rescue_tick; ap_rescue_tick; settle; command sleep 0.3
+check "rescued 2" "  once: not again while the session lasts"
+check "! called wireless_down && ! called \"kill \"" "  and nothing else: no teardown, no signal"
+rm -f "$CARPLAY_TRANSPORT_FLAG"; ap_rescue_tick; FAKE_BTD_RUNNING=0
+printf wireless > "$CARPLAY_TRANSPORT_FLAG"; ap_rescue_tick; settle; command sleep 0.3
+check "rescued 2" "a flag with no btd (one a crashed session left, a supervisor started since): nothing asked"
 '
 
   run_case "$sh" '

@@ -768,6 +768,29 @@ wl_raised=0
 # An AP bring-up (or teardown) under way: radio_hal.sh holds its wlan lock from before it starts anything to after.
 ap_bringup_in_flight() { [ -d "$RADIO_LOCKS/.radio_lock_wlan" ]; }
 
+# THE AP'S SAFETY NET (29 Nov 2026). At each handoff, the transport flag's rising edge (btd claims "wireless" once its
+# 0x5703 has handed the phone the AP's configuration; that 0x5702 waited out any bring-up holding the wlan lock), the AP
+# is looked for once. No hostapd and no bring-up whose holder lives holding the lock, btd there, means none is coming:
+# on the truck's cold boot of 29 Nov the bring-up took the station keeper's `pidof hostapd` for the AP, said "already
+# converged", and no AP came up until the owner reset the adapter. The seam's wifi_ap_rescue then looks again under the
+# lock, leaves mode ap's AP to ocbmd and says what it does in the box log. A normal start has its AP up by then (the
+# reply waited for it): one pgrep a handoff. ap_looked: this handoff's look done; cleared once wireless owns no session.
+ap_looked=0
+ap_rescue_tick() {
+  if wireless_owns_session; then
+    [ "$ap_looked" = 1 ] || { ap_looked=1; ap_rescue_look; }
+  else
+    ap_looked=0
+  fi
+}
+ap_rescue_look() {
+  _arl=""; read -r _arl 2>/dev/null <"$RADIO_LOCKS/.radio_lock_wlan/pid"
+  ap_bringup_in_flight && { [ -z "$_arl" ] || [ -d "$SUP_PROC/$_arl" ]; } && return 0
+  pgrep -x hostapd >/dev/null 2>&1 && return 0
+  wireless_running || return 0   # a flag a crashed session left: no phone is waiting
+  ( setsid sh /script/radio_hal.sh wifi_ap_rescue >>/tmp/wlan.log 2>&1 & )
+}
+
 # Is $1 a live btd? Its /proc stat's name and state, read with `read`: not a zombie waiting to be reaped.
 proc_live_btd() {
   _plb_name=""; _plb_state=""
@@ -1422,6 +1445,7 @@ while :; do
     echo "[sup] wireless session ended (transport flag cleared) -- resetting health state"
     saw_paired=0; saw_record=0; healthy=0; established_since=0; write_healthy 0
   fi
+  ap_rescue_tick   # the AP looked for once at each handoff (the AP's safety net, ap_rescue_look)
 
   # (C) Stale-flag watchdog (dual-transport self-heal): /tmp/carplay_transport is only ever cleared by
   # btd's teardown_av_layer() (av.rs) on a CLEAN SIGTERM. A wireless session that dies

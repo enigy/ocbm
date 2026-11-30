@@ -4,8 +4,8 @@
 # the Rust daemons) asks for "wifi up" / "bt up" and never names a chip, a module, a firmware
 # path or an attach helper.
 #
-# VERBS   probe | status | wifi_ap_on | wifi_ap_off | wifi_ap_prep | wifi_ap_restart | wifi_sta_up | setup_ap_on |
-#         setup_ap_off | bt_on | bt_off | preload
+# VERBS   probe | status | wifi_ap_on | wifi_ap_rescue | wifi_ap_off | wifi_ap_prep | wifi_ap_restart | wifi_sta_up |
+#         setup_ap_on | setup_ap_off | bt_on | bt_off | preload
 # EXIT    0 converged now   1 ran and failed   2 already converged   3 unsupported on this unit
 #
 # wifi_ap_prep (16 Nov 2026) writes the AP's configuration ahead, with no host here and nothing raised: the files
@@ -443,8 +443,17 @@ sta_channel() {
   _fch=""; _sts=""; _stc=""
   [ -f "$WIFI_LINK_FILE" ] || return 0
   link_ap && return 0   # mode ap: no station to follow
+  [ "${_ap_told:-0}" = 1 ] && { ap_told; return 0; }
   { read -r _sti; read -r _sts; read -r _stc; } 2>/dev/null <"$WIFI_LINK_STATE"
   case $_sts in state=joined) _fch=${_stc#channel=} ;; state=unsupported) ;; *) _fch=0 ;; esac
+}
+# A rescue's channel (do_wifi_ap_rescue): the one btd's 0x5703 has named already, read as btd reads it (wifi_handoff.rs
+# ap_conf_path: the session's configuration while there is one, else hostapd.conf, its last channel= line), so the AP
+# comes up where the phone looks for it, not where the station went since. None, 0 or not a number: "". No fork.
+ap_told() {
+  _atf=$AP_SESSION; [ -f "$_atf" ] || _atf=/etc/hostapd.conf
+  while read -r _atl; do case $_atl in channel=*) _fch=${_atl#channel=} ;; esac; done 2>/dev/null <"$_atf"
+  case $_fch in ''|0|*[!0-9]*) _fch="" ;; esac
 }
 
 hci_dev() {
@@ -849,6 +858,27 @@ ap_verb() {
   lock_drop wlan
   ap_said "$1" "$_avr"
   return "$_avr"
+}
+
+# ---- the AP's safety net (29 Nov 2026; session_supervisor.sh ap_rescue_look asks it) -------------------------------
+# The phone has been handed the AP's configuration (btd's 0x5703, whose 0x5702 waited out any bring-up holding the wlan
+# lock: wifi_handoff::wait_for_ap), and the supervisor saw no hostapd and no such bring-up: whatever missed it (on the
+# truck, a wifi_ap_on that took the keeper's pidof for the AP), the phone is looking for an AP nothing will raise. This
+# looks again under the wlan lock and brings the AP up as wifi_ap_on does, on the channel the phone was told (ap_told),
+# said in the box log as a rescue. Never in mode ap, whose AP ocbmd's keeper raises (wifi::ApKeep): 3, before any lock.
+# Never stacked on a bring-up whose holder lives, nor over a hostapd that runs: 2, with nothing done.
+WLAN_LOCK=/tmp/.radio_lock_wlan
+ap_rescue_due() {
+  link_ap && return 3
+  _ard=""; read -r _ard 2>/dev/null <"$WLAN_LOCK/pid"
+  [ -n "$_ard" ] && pid_live "$_ard" && return 2
+  return 0
+}
+do_wifi_ap_rescue() {
+  ap_running && return 2
+  box_say "wifi_ap_rescue: the phone has the AP's configuration, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up"
+  _ap_told=1; do_wifi_ap_on; _arr=$?; _ap_told=0
+  return "$_arr"
 }
 
 ap_ip_of() { ifconfig "$1" 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | head -1; }
@@ -2039,6 +2069,8 @@ case "$VERB" in
     [ -f "$BT_STATE" ]   && sed 's/^/bt_state:   /' "$BT_STATE"
     exit 0 ;;
   wifi_ap_on)  ap_verb wifi_ap_on do_wifi_ap_on; exit $? ;;
+  # The AP's safety net (ap_rescue_due): the supervisor's, at a handoff with no AP up and none coming up.
+  wifi_ap_rescue) ap_rescue_due || exit $?; ap_verb wifi_ap_rescue do_wifi_ap_rescue; exit $? ;;
   wifi_ap_off) lock_take wlan || exit 1; do_wifi_ap_off; _r=$?; lock_drop wlan; exit $_r ;;
   wifi_ap_prep) lock_take wlan || exit 1; do_wifi_ap_prep; _r=$?; lock_drop wlan; exit $_r ;;
   # Mode ap (ADDENDUM 24): the AP down and up again on the link's band (ocbmd's), under the one wlan lock.
@@ -2058,5 +2090,5 @@ case "$VERB" in
   # earlier (do_preload, and the Wi-Fi side of a together attach), so each goes here only while it is still this one's.
   preload)     lock_take wlan || exit 1; lock_take bt || { lock_drop wlan; exit 1; }
                do_preload; _r=$?; trap - EXIT INT TERM HUP; lock_drop_own bt; lock_drop_own wlan; exit $_r ;;
-  *) echo "$LOGP usage: radio_hal.sh probe|status|wifi_ap_on|wifi_ap_off|wifi_ap_prep|wifi_ap_restart|wifi_sta_up|setup_ap_on|setup_ap_off|bt_on|bt_off|preload" >&2; exit 64 ;;
+  *) echo "$LOGP usage: radio_hal.sh probe|status|wifi_ap_on|wifi_ap_rescue|wifi_ap_off|wifi_ap_prep|wifi_ap_restart|wifi_sta_up|setup_ap_on|setup_ap_off|bt_on|bt_off|preload" >&2; exit 64 ;;
 esac

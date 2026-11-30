@@ -5,7 +5,7 @@
 # guard, a host's bring-up before, during and after the boot preload, the handover to a waiting host (R3-5: off by
 # default, nothing of it running then; asked for by the owner's or the bench's file), the preload's wait for the stock
 # GPIO set-up, the driver tarball unpacked once, and the boot line. Since 29 Nov 2026: a hostapd known by its own name
-# beside the station keeper's `pidof hostapd`, and each AP bring-up's outcome in the box log.
+# beside the station keeper's `pidof hostapd`, each AP bring-up's outcome in the box log, and the AP's rescue.
 #
 # radio_hal.sh and radio_detect.sh run as the adapter runs them, each verb a process of its own, from copies whose
 # absolute paths are moved into a scratch root (as tools/radio_detect_test.sh does). The hardware is stood in for:
@@ -1205,11 +1205,54 @@ case_apword() {
   fi
 }
 
+case_rescue() {
+  # ---- 29 Nov 2026: the AP's safety net (session_supervisor.sh ap_rescue_look asks wifi_ap_rescue) -------------------
+  echo "== $SH: wifi_ap_rescue: an AP brought up once nothing else will, and only then"
+  unit
+  WLAN_SECS=0.3 FW_SECS=0.3 hal preload
+  : > "$R/tmp/box.log"
+  hal wifi_ap_rescue
+  check '[ "$(rc wifi_ap_rescue)" = 0 ] && called "ap start iface=sta0" && grep -q "^\[radio_hal\] \[up [0-9.]*\] wifi_ap_rescue: the phone has the AP.s configuration, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up$" "$R/tmp/box.log"' \
+    "no hostapd and no bring-up: the AP brought up, said in the box log as a rescue"
+  check '[ "$(grep -c . "$R/tmp/box.log")" = 2 ] && grep -q "wifi_ap_rescue asked at up [0-9.]*: started, the AP serving on sta0$" "$R/tmp/box.log"' \
+    "  then its outcome: two lines in all"
+  : > "$R/tmp/box.log"; hal wifi_ap_rescue
+  check '[ "$(rc wifi_ap_rescue)" = 2 ] && [ "$(count "ap start")" = 1 ] && ! grep -q "bringing the AP up" "$R/tmp/box.log"' \
+    "hostapd up (every normal start): nothing done (2), no rescue said"
+  hal wifi_ap_off; : > "$R/tmp/box.log"
+  ( sleep 5 </dev/null >/dev/null 2>&1 & echo $! > "$R/state/holder.pid" )
+  mkdir "$R/tmp/.radio_lock_wlan"; cp "$R/state/holder.pid" "$R/tmp/.radio_lock_wlan/pid"
+  t0=$(date +%s); hal wifi_ap_rescue
+  check '[ "$(rc wifi_ap_rescue)" = 2 ] && [ "$(count "ap start")" = 1 ] && [ ! -s "$R/tmp/box.log" ] && [ $(( $(date +%s) - t0 )) -le 2 ]' \
+    "a bring-up whose holder lives holds the wlan lock: nothing done (2) at once, no wait, nothing said"
+  kill "$(cat "$R/state/holder.pid")" 2>/dev/null; rm -rf "$R/tmp/.radio_lock_wlan" "$R/state/holder.pid"
+  printf 'key=%s\nmode=ap\n' "$(printf '11%.0s' $(seq 32))" > "$R/etc/ocbm/wifi_link"
+  hal wifi_ap_rescue
+  check '[ "$(rc wifi_ap_rescue)" = 3 ] && [ "$(count "ap start")" = 1 ] && [ ! -s "$R/tmp/box.log" ] && [ ! -d "$R/tmp/.radio_lock_wlan" ]' \
+    "mode ap: nothing (3), before any lock: ocbmd's keeper raises that AP"
+  # The hotspot mode: the AP comes up on the channel btd's 0x5703 named (wifi_handoff.rs ap_conf_path), not the one the
+  # station is on now: hostapd.conf's, or the session's configuration while one is there.
+  mkdir -p "$R/sys/class/net/wlan0/wireless"; printf 'interface=wlan0\nhw_mode=a\nchannel=36\n' > "$R/etc/hostapd.conf"
+  printf 'key=%s\nssid_hex=6e6574\npsk=\n' "$(printf '11%.0s' $(seq 32))" > "$R/etc/ocbm/wifi_link"
+  printf 'iface=sta0\nstate=joined\nchannel=6\n' > "$R/tmp/wifi_link_state"
+  last_ap() { grep "^ap start" "$R/calls" | tail -1; }
+  hal wifi_ap_rescue
+  check '[ "$(rc wifi_ap_rescue)" = 0 ] && last_ap | grep -q "iface=wlan0 .* follow=36$"' \
+    "the hotspot mode, the station on 6: the AP on hostapd.conf's 36, the channel the phone was told"
+  hal wifi_ap_off; printf 'interface=wlan0\nchannel=149\n' > "$R/tmp/hostapd_session.conf"
+  hal wifi_ap_rescue
+  check '[ "$(rc wifi_ap_rescue)" = 0 ] && last_ap | grep -q "iface=wlan0 .* follow=149$"' \
+    "  a session configuration there (an AP that died): its 149, as btd read it"
+  hal wifi_ap_off; hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 0 ] && last_ap | grep -q "iface=wlan0 .* follow=6$"' "  wifi_ap_on itself: the station's 6, as before"
+  hal wifi_ap_off; rm -f "$R/etc/ocbm/wifi_link" "$R/tmp/wifi_link_state" "$R/etc/hostapd.conf"
+}
+
 . "$HERE/test_shells.sh"
 for SH in ${SHELLS:-$(distinct_shells sh dash)}; do
   command -v "$SH" >/dev/null 2>&1 || { echo "== $SH: not installed, skipped"; continue; }
   R="$T/$(basename "$SH").root"
-  for c in ${RH_ONLY:-kept order switches fallback host handover review gpio line unpack locks boot round4 fwpush follow apword}; do "case_$c"; done
+  for c in ${RH_ONLY:-kept order switches fallback host handover review gpio line unpack locks boot round4 fwpush follow apword rescue}; do "case_$c"; done
   reap
 done
 [ "$fails" -eq 0 ] && echo "radio_hal_test: all passed ($passes checks)" || { echo "radio_hal_test: $fails failed"; exit 1; }
