@@ -187,10 +187,16 @@ unit. Single-flight `mkdir` locks per subsystem; state published atomically to
 `/tmp/.radio_wlan_state` and `/tmp/.radio_bt_state`. `wifi_ap_prep` (16 Nov 2026) writes the AP's
 configuration ahead and raises nothing; the armed state below runs it. Since 29 Nov 2026 `wifi_ap_on` and
 `wifi_ap_rescue` say their outcome in the box log too, one line each (`[radio_hal] [up N] wifi_ap_on asked at up N[,
-the wlan lock taken at up N]: ` then `started, the AP serving on wlan0`, `already converged, hostapd running (pid N)`,
-`NOT started, the wlan lock busy over 30 s (held by pid N)`, `FAILED (exit 1, <detail>)` or `nothing started, no AP
-on this unit (<detail>)`), never the network's name or key; their other lines stay in `/tmp/wlan.log`. A hostapd is
-one `pidof` names by its own name, never a `ps` line (the hotspot mode's "AP a bring-up missed", below).
+the wlan lock taken at up N]: ` then `started, the AP serving on wlan0, channel 6`, `already converged, hostapd
+running (pid N): none launched`, `NOT started, the wlan lock busy over 30 s (held by pid N)`, `FAILED (exit 1,
+ap-did-not-start on channel 36)` or `nothing started, no AP on this unit (<detail>)`), never the network's name or key;
+their other lines stay in `/tmp/wlan.log`. A hostapd is one `pidof` names by its own name, never a `ps` line (the
+hotspot mode's "AP a bring-up missed", below). Since 30 Nov 2026 the AP layer leaves its result in
+`/tmp/.radio_ap_result` (`up <channel> <pid> launched|running` or `fail <channel> <why>`; its exit status is lost in
+the seam's pipe): a start that finds hostapd running launches nothing and the verb says so, exit 2 (bench_wifi15's
+second `wifi_ap_on` said `started`), and a failed start is said at once with its channel, not after 10 s of looking
+for a hostapd that had gone. A failed start stops the hostapd and the DHCP server it launched, so nothing of it stands
+in the next start's way (a hostapd left running made the next one say "already converged").
 
 Three contract clauses, each bought with a real failure:
 
@@ -848,11 +854,53 @@ their description is in git (this document at d100800).
     box log says why; the station stays joined, so MGMT_INFO shows `joined` with the two channels and Carlink its line.
     A followed channel hostapd refuses (it exits in its start-up: a domain with no AP there, say) costs one try: the AP
     then starts on its own channel, also said.
-  - **During a session a host holds nothing moves.** The station joining after the AP is up finds the hotspot on the
-    AP's channel (the phone's hotspot follows the phone's link, as benched). A station on another channel while the AP
-    runs (it came up before the station joined) is said once by the keeper and reported in MGMT_INFO; the next AP start
-    follows. What the radio does meanwhile (refuse the association, move the uAP, time-share the two channels) is for
-    the bench.
+  - **One radio, one channel: the race at a bring-up** (30 Nov 2026, from bench_wifi15 of 29 Nov; not benched since).
+    FOUND there: with the station joined on one channel hostapd cannot start on another (the rescue's 36 beside the
+    station's 6: `Failed to set beacon parameters`, `Interface initialization failed`, twice), and a join on another
+    channel during hostapd's start ends that start (the boot after the flash: the AP on its own 36, the station not yet
+    joined at the decision, the station joined on 6 at 12.05 s during `HT_SCAN`; the AP up on 6 only with the
+    supervisor's next bring-up at 30.4 s). The rule since:
+    - *The bring-up's channel* (`sta_channel`; no fork, no wait): the station joined, its channel; else the channel the
+      keeper's last look heard the hotspot on (its state's `seen=<channel> <uptime>`, within 120 s), said `STA mode: the
+      AP takes the hotspot's channel 6, heard by the station's last look, not joined yet (hw_mode=g, 20 MHz)`; else the
+      AP's own. The adapter's own session keeps its head start (the look waited for, a join under way, the hold).
+    - *Joined since the seam looked* (radio_ap_up.sh `sta_now`, just before the launch): not joined and not heard, the
+      AP layer asks the supplicant once, unless the keeper's last look heard nothing within 60 s (the normal path with
+      no hotspot forks nothing); joined since, its channel; a join under way (authenticating to the key handshake),
+      waited for, `JOIN_NOW` 1 s at most: a join takes about 150 ms from `authenticating` to `connected` (the truck's
+      `connected (+149 ms)`, the 28 Nov bench's +120 ms), and the truck's 29 Nov boot joined 0.2 s after the seam
+      looked. Said `STA mode: the AP follows the station to channel 6, joined since the seam looked (waited 100 ms for
+      its join; hw_mode=g, 20 MHz)`. Still under way at the bound: the AP's own channel, and R3 below.
+    - *A join during hostapd's start* (R3): hostapd gone in its start-up in STA mode and the station joined meanwhile on
+      another channel an AP may use (the keeper's state, else one STATUS of the supplicant): the AP layer starts it once
+      more at once on the station's channel, under the same wlan lock, so btd's 0x5703 (which waits for that lock) names
+      that channel: `STA mode: hostapd did not start on channel 36 - the station joined the hotspot on channel 6
+      meanwhile (one radio): the AP follows it there at once (hw_mode=g, 20 MHz)`. Never a third start. Its cost is the
+      failed start, a second or two, where the supervisor's next bring-up took about 18 s.
+    - *No pause over a join:* the keeper's CarPlay-start pause (and the miss guard's) asks the supplicant once more
+      before its DISCONNECT and leaves a join under way, or one made since the pass read the state, for every host's
+      session (before, the adapter's own only). The truck's boot of 29 Nov: joined at 8.31 s, cut at 8.45 s by a pause
+      whose pass had read the supplicant before the join.
+    - *Why the station is followed, not held off:* holding it off while hostapd starts (DISCONNECT, or the AP's channel
+      alone in its scans) leaves it off the hotspot for the whole session once the AP runs elsewhere; following it costs
+      one start, and only when the race happens.
+    - *The window left:* a join that completes after the launch, during hostapd's start (R3's), and one after
+      hostapd's 2 s confirmation (no AP-ENABLED by then counts as up): that AP, if it then dies, is the rescue's.
+  - **During a session a phone holds nothing moves.** A station on another channel while the AP runs is said once by
+    the keeper and reported in MGMT_INFO; the next AP start follows. The hotspot heard on another channel an AP may use
+    at two looks in a row (`elsewhere=`) while the AP runs, with no phone handed the AP's configuration (no btd claim in
+    `/tmp/carplay_transport`) and not in the adapter's own session (ocbmd restarts that one): the keeper asks the seam's
+    `wifi_ap_restart` (STA mode since 30 Nov 2026; under the wlan lock it looks at the claim again and with one does
+    nothing, exit 2), once an AP start: `the hotspot heard on channel 6 twice and the AP runs on 36, no phone handed its
+    configuration: the AP moves to 6 (one radio)`. No one is on that AP, and a 0x5702 meanwhile waits for the lock and
+    is told the new channel. With a phone's session on the AP: `... no join while they differ (one radio)`, as before.
+    The looks are a minute apart once a start's quiet (40 s) is over, so a host's session with no phone moves its AP
+    about two to three minutes in.
+  - **The owner's decision: the hotspot appearing on another channel while CarPlay streams.** An iPhone's hotspot with
+    Maximize Compatibility is 2.4 GHz only, so with the phone's CarPlay on the AP's 5 GHz 36 it keeps its own 2.4 GHz
+    channel and never comes to the AP's: the Wi-Fi link stays down until that session ends (a drive). Moving the AP to
+    the hotspot's channel then would drop CarPlay for a few seconds (the phone loses the AP and comes back through
+    Bluetooth, about a reconnect) and bring the link up. Not built: this build drops no running session.
 - **The AP a bring-up missed (29 Nov 2026, the truck, build 0840dda; the fix not benched).** A cold boot with the head
   unit attached and a hotspot stored: Bluetooth up at about 12.5 s, the phone handed the AP's configuration (hostapd.conf's
   channel), and no AP that session: no `[radio] hostapd starting` line, `[ap-watch] ended ... AP-ENABLED not seen`
@@ -869,11 +917,25 @@ their description is in git (this document at d100800).
   any bring-up holding the wlan lock) the supervisor looks once (`ap_rescue_look`: one `pgrep`). With no hostapd, no
   bring-up whose holder lives holding the lock, and btd running (a flag a crashed session left asks nothing), it asks
   `radio_hal.sh wifi_ap_rescue`, which looks again under the lock (mode `ap`: nothing, 3, ocbmd's keeper raises that
-  AP; an AP up: nothing, 2), brings the AP up as `wifi_ap_on` does, on the channel the phone was told (btd's: the
-  session's configuration while one is there, else hostapd.conf's), and says so: `[radio_hal] [up N] wifi_ap_rescue:
+  AP; an AP up: nothing, 2), brings the AP up as `wifi_ap_on` does, and says so: `[radio_hal] [up N] wifi_ap_rescue:
   the phone has the AP's configuration, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up`,
   then its outcome line. A normal start never gets that far: its hostapd runs at the look. Not covered: an AP that dies
   within a session whose transport flag stays (no new handoff, no new look).
+  - *The rescue's channel* (30 Nov 2026; bench_wifi15's C: after `wifi_ap_off` it took hostapd.conf's 36 beside the
+    station joined on 6 and failed twice): `wifi_ap_on`'s rule, the station joined (or the hotspot heard) its channel,
+    else the channel the phone was told (btd's `ap_conf_path`: the session's configuration while one is there, else
+    hostapd.conf's), where the radio is free. When the two differ the line says so: `... - bringing the AP up on channel
+    6, where the station is (it was told 36; one radio)`.
+  - *How the phone learns the channel, and when the two can differ.* btd answers the phone's 0x5702 with the 0x5703
+    (AccessoryWiFiConfigurationInformation, channel included) once no bring-up holds the wlan lock, 5 s at most
+    (`wifi_handoff::wait_for_ap`), from the session's configuration while it is there, else hostapd.conf. A bring-up
+    writes the session's configuration before it launches hostapd and R3 rewrites it under the lock, so the phone is
+    told the channel the AP runs on whenever that bring-up raised it. They can differ only when the bring-up failed
+    outright (the phone told the channel it failed on) or held the lock past btd's 5 s, or when the station moved after
+    the 0x5703; the rescue then raises the AP where it can start, and the phone looks on the told channel first. Whether
+    iOS finds an AP of that name on another channel is not known. A guarantee needs btd: hold the 0x5703 until an AP
+    serves, asking the rescue first when none does, and read the channel after it (Rust, the 0x5702 path: a reply held
+    up to a bring-up's length; not built).
 
 ## The IW416's 2.4 GHz energy detect: the Wi-Fi link's 2.4 GHz fix (ADDENDUM 29, 28 Nov 2026; benched by hand only)
 
@@ -904,7 +966,8 @@ their description is in git (this document at d100800).
   firmware has it`), which the script puts in the box log; a failure stops nothing. `/tmp/.radio_edmac` holds `<iface>
   <ifindex>` for each interface it went through (an interface's ifindex is new at each driver load, so a reload sends it
   again; an flock keeps the AP layer and the keeper from sending it twice for one load); a refusal is not marked, so the
-  next start tries again. Why this carrier: no new file on flash (a few KB of ocbmd), the reply verified in code and
+  next start tries again. Within one driver load it cannot be forced: a second `ocbmd edmac sta0` by hand finds its mark
+  (the same ifindex) and sends nothing, says nothing, exit 0 (bench_wifi15's D); only a driver load sends it again. Why this carrier: no new file on flash (a few KB of ocbmd), the reply verified in code and
   tested on the host, and the moment chosen by the scripts that know it. A helper binary would cost a file and a C or
   Rust target of its own for the same few lines. The driver's own `init_hostcmd_cfg` file route (raw host commands sent
   as the first interface is added, ADDENDUM 18) is unbenched, its result unused by the driver (the reply visible only in
