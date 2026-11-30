@@ -228,8 +228,26 @@ EOF
     "no link, no AP up (no phone's wireless CarPlay): the scan runs, energy detect as the firmware has it (regulatory)"
   : > "$R/up"; : > "$R/calls"
   hal "$R" "$sh" "$ws"
-  check 'grep -qx "rc=4" "$R/calls" && ! grep -q "^supplicant" "$R/calls" && grep -q "busy, an AP holds the station" "$R/calls"' \
-    "no link, an AP up (it holds sta0): busy, nothing started"
+  check 'grep -qx "rc=5" "$R/calls" && ! grep -q -e "^supplicant" -e "^killall" "$R/calls" && grep -q "busy, the CarPlay AP holds the station.s interface (no link)" "$R/calls"' \
+    "no link, the CarPlay AP up (it holds sta0): busy_ap (5), nothing started, nothing restarted (a FRESH never forces)"
+  check '[ ! -e "$R/tmp/wireless_restart" ]' "  and no restart asked for"
+  printf 'key=%s\n' "$KEY" > "$R/etc/ocbm/wifi_link"; : > "$R/calls"
+  hal "$R" "$sh" "$ws"
+  check 'grep -qx "rc=4" "$R/calls" && grep -q "busy, an AP holds the station" "$R/calls"' \
+    "  the key alone stored, its AP on sta0: busy (1), a link being stored"
+  rm -f "$R/etc/ocbm/wifi_link"; : > "$R/tmp/.radio_setup_ap"; : > "$R/calls"
+  hal "$R" "$sh" "$ws"
+  check 'grep -qx "rc=4" "$R/calls"' "  M3's set-up network up: busy (1), not the CarPlay AP"
+  rm -f "$R/tmp/.radio_setup_ap"; echo "2.4 6" > "$R/tmp/.radio_ap_link"; : > "$R/calls"
+  hal "$R" "$sh" "$ws"
+  check 'grep -qx "rc=4" "$R/calls"' "  an AP a link raised, still up as the link went (its mark): busy (1), it is not on sta0"
+  rm -f "$R/tmp/.radio_ap_link"; mv "$R/usr/sbin/ocbm-wpa_supplicant" "$R/wpa.x"; : > "$R/calls"
+  hal "$R" "$sh" "$ws"
+  check 'grep -qx "rc=3" "$R/calls"' "  no supplicant of OCBM's: none (3), as with no AP up, never a 5 a FORCE could not keep"
+  mv "$R/wpa.x" "$R/usr/sbin/ocbm-wpa_supplicant"; rm -rf "$R/sys/class/net/wlan0"; : > "$R/calls"
+  hal "$R" "$sh" "$ws"
+  check 'grep -qx "rc=3" "$R/calls"' "  one wireless interface (no station beside the AP): none (3)"
+  mkdir -p "$R/sys/class/net/wlan0/wireless"
   rm -f "$R/up"; : > "$R/scanfail"; : > "$R/calls"
   hal "$R" "$sh" "$ws"
   check 'grep -qx "rc=1" "$R/calls" && ! grep -q "sta0 list" "$R/calls" && [ ! -e "$R/tmp/wpa_scan.pid" ] && grep -q ": failed in" "$R/calls"' \
@@ -244,6 +262,70 @@ EOF
   check 'grep -qx "rc=4" "$R/calls" && ! grep -q "^lock" "$R/calls" && grep -q "busy, the wlan lock held" "$R/calls"' \
     "  the wlan lock held by a live bring-up: busy at once (no 30 s wait)"
   rm -rf "$R/tmp/.radio_lock_wlan" "$R/proc/mwlan"
+
+  # FORCE (the owner's "Option B", 30 Nov 2026): in busy_ap's state the session's own restart around the scan, the wlan
+  # lock held all through. The supervisor is stood in for by sleep, each of the verb's looks one of its ticks while
+  # $R/sup is there: it takes the restart flag; a tick later the session's daemons are gone (its teardown's SIGTERM, then
+  # SIGKILL). The AP goes down with the teardown's own function (do_wifi_ap_off: hostapd, its DHCP, sta0 down).
+  echo "== radio_hal.sh wifi_scan force (MGMT_WIFI_SCAN FORCE) under $sh"
+  fs='lock_take() { echo "lock $1" >> "'"$R"'/calls"; }; caps() { RADIO_BACKEND=mapped; return 0; }; wlan_driver_up() { return 0; }
+      ifconfig() { echo "ifconfig $*" >> "'"$R"'/calls"; }; log() { echo "log $*" >> "'"$R"'/calls"; }
+      ap_running() { [ -e "'"$R"'/up" ]; }; ap_dhcp_stop() { echo "dhcp stop" >> "'"$R"'/calls"; }
+      killall() { echo "killall $*" >> "'"$R"'/calls"; rm -f "'"$R"'/up"; }
+      wl_session_live() { [ -e "'"$R"'/session" ]; }
+      lock_drop() { echo "lock_drop $1" >> "'"$R"'/calls"; }; do_wifi_ap_on() { echo "ap on" >> "'"$R"'/calls"; }
+      sleep() { if [ -e "'"$R"'/ending" ]; then rm -f "'"$R"'/ending" "'"$R"'/session"; echo "sup: the session gone" >> "'"$R"'/calls"
+        elif [ -e "'"$R"'/sup" ] && [ -e "'"$R"'/tmp/wireless_restart" ]; then
+          echo "sup: $(cat "'"$R"'/tmp/wireless_restart")" >> "'"$R"'/calls"; rm -f "'"$R"'/tmp/wireless_restart"; : > "'"$R"'/ending"; fi; }
+      ocbmd() { echo "ocbmd $*" >> "'"$R"'/calls"; case "$*" in *fullscan) [ ! -e "'"$R"'/scanfail" ] ;; *list) printf "L\003\000\000" ;; esac; }
+      exec 3>"'"$R"'/out3"; do_wifi_scan force ${CALL:-}; r=$?; [ -n "$_wfd" ] && scan_forced_said; echo "rc=$r" >> "'"$R"'/calls"'
+  at() { grep -n -x -m1 "$1" "$R/calls" | cut -d: -f1; }   # the line a call is on
+  rm -f "$R/etc/ocbm/wifi_link" "$R/scanfail" "$R/ending"; : > "$R/up"; : > "$R/sup"; : > "$R/session"
+  echo 0x1002 > "$R/sys/class/net/sta0/flags"; : > "$R/out3"; : > "$R/calls"
+  hal "$R" "$sh" "$fs"
+  check 'grep -qx "rc=0" "$R/calls" && [ "$(od -An -tx1 "$R/out3" | tr -d " \n")" = 4c030000 ]' \
+    "no link, the CarPlay AP up: the scan runs and its list goes to fd 3 (0)"
+  check '[ "$(sed -n 1p "$R/calls")" = "lock wlan" ] && [ "$(at "sup: scan")" -lt "$(at "sup: the session gone")" ]' \
+    "  the wlan lock first; then the supervisor's restart (the flag's \"scan\") and the session's end"
+  check '[ "$(at "sup: the session gone")" -lt "$(at "killall hostapd")" ] && [ "$(at "killall hostapd")" -lt "$(at "dhcp stop")" ] && grep -qx "ifconfig sta0 down" "$R/calls"' \
+    "  the AP down only once the session's daemons are gone, as the teardown's own step takes it (hostapd, its DHCP, sta0)"
+  check 'grep -q "log wifi AP down" "$R/calls" && [ "$(at "killall hostapd")" -lt "$(grep -n -m1 "^supplicant" "$R/calls" | cut -d: -f1)" ]' \
+    "  the scan's supplicant on sta0 after it"
+  check 'grep -q "^log wifi_scan: forced: the session ended in [0-9]* ms, the AP down for [0-9]* ms, CarPlay restarting$" "$R/calls"' \
+    "  one line, counts and times only: the session's end, the AP down for N ms, CarPlay restarting"
+  check '[ ! -e "$R/tmp/wireless_restart" ] && ! grep -q -e "^lock_drop" -e "^ap on" "$R/calls"' \
+    "  the flag taken, the lock not let go meanwhile, the AP not raised here (the session's start brings it)"
+  : > "$R/up"; : > "$R/session"; : > "$R/scanfail"; : > "$R/calls"
+  hal "$R" "$sh" "$fs"
+  check 'grep -qx "rc=1" "$R/calls" && grep -qx "killall hostapd" "$R/calls" && [ ! -e "$R/tmp/wpa_scan.pid" ] && grep -q "forced: the session ended in" "$R/calls"' \
+    "  the scan failing after the AP went down: failed (1), the supplicant stopped (the AP comes back with the session's start)"
+  rm -f "$R/scanfail"; : > "$R/up"; : > "$R/session"; : > "$R/calls"
+  hal "$R" "$sh" "CALL=call; $fs"
+  check 'grep -qx "rc=4" "$R/calls" && ! grep -q -e "^sup:" -e "^killall" -e "^supplicant" "$R/calls" && [ ! -e "$R/tmp/wireless_restart" ]' \
+    "  in a call (the microphone stream open): busy (1), no restart asked, nothing taken down"
+  check 'grep -q "busy, a call" "$R/calls" && ! grep -q forced "$R/calls"' "  said so"
+  rm -f "$R/sup"; : > "$R/calls"
+  hal "$R" "$sh" "$fs"
+  check 'grep -qx "rc=4" "$R/calls" && ! grep -q -e "^killall" -e "^supplicant" "$R/calls" && [ ! -e "$R/tmp/wireless_restart" ]' \
+    "  no supervisor takes the restart (5 s): busy (1), the flag taken back, nothing taken down"
+  check 'grep -q "forced: no restart taken in 5 s" "$R/calls"' "  said so"
+  : > "$R/sup"; aplink 5; : > "$R/calls"
+  hal "$R" "$sh" "$fs"
+  check 'grep -qx "rc=0" "$R/calls" && ! grep -q -e "^sup:" -e "^killall" -e "forced" "$R/calls" && [ ! -e "$R/tmp/wireless_restart" ]' \
+    "mode ap, its AP on wlan0: FORCE is FRESH, the scan beside it, nothing restarted"
+  rm -f "$R/etc/ocbm/wifi_link" "$R/up"; : > "$R/calls"
+  hal "$R" "$sh" "$fs"
+  check 'grep -qx "rc=0" "$R/calls" && ! grep -q -e "^sup:" -e "^killall" -e "forced" "$R/calls"' \
+    "no link, no AP up: FORCE is FRESH, nothing restarted"
+  printf 'key=%s\n' "$KEY" > "$R/etc/ocbm/wifi_link"; : > "$R/up"; : > "$R/calls"
+  hal "$R" "$sh" "$fs"
+  check 'grep -qx "rc=4" "$R/calls" && ! grep -q -e "^sup:" -e "^killall" "$R/calls"' \
+    "the key alone stored, its AP on sta0: busy (1), never forced (a link is stored)"
+  rm -f "$R/etc/ocbm/wifi_link"; mkdir -p "$R/tmp/.radio_lock_wlan"; echo $$ > "$R/tmp/.radio_lock_wlan/pid"; : > "$R/calls"
+  hal "$R" "$sh" "$fs"
+  check 'grep -qx "rc=4" "$R/calls" && ! grep -q -e "^lock" -e "^sup:" -e "^killall" "$R/calls"' \
+    "  the wlan lock held by a bring-up: busy at once, as FRESH"
+  rm -rf "$R/tmp/.radio_lock_wlan" "$R/up" "$R/sup" "$R/session" "$R/ending"
 done
 # Round 3 (28 Nov 2026): the hotspot mode's station back in the seam, the AP layer and the payload; none of round 1's
 # bench levers for it (the module's words and patch, the join's switches, the keeper's debug mask and miss count).

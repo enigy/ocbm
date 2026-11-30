@@ -2,14 +2,19 @@
 //! mode's set-up, so Carlink lists them with no Android permission. The wire format is docs/carplay/01_OCBM_PROTOCOL.md,
 //! "MGMT_WIFI_SCAN" (`ocbm_proto::MGMT_WIFI_SCAN` and the `WIFI_SCAN_*`, `WIFI_SEC_*`, `WIFI_NET_*` constants).
 //!
-//! WHO SCANS: never ocbmd. It runs the station keeper's script's entry, `wifi_sta.sh scan fresh|last`, one at a time,
-//! and reads its stdout through a pipe it never waits on, on the loop's ticks ([`Scan::tick`]): the list (`ocbmd wpa
-//! ... list`: `L`, the age, the list) or a word, `busy`, `none` (no station) or `failed`. The script decides everything
-//! about the radio: busy in a CarPlay start (the keeper's own START_QUIET rule), with the seam's wlan lock held, or with
-//! no link while an AP runs on the station's interface. With a hotspot set up the running keeper scans between its own
-//! steps (`host_scan`), the entry holding the wlan lock, and `last` reads the keeper's supplicant without a scan; with
-//! none, `radio_hal.sh wifi_scan` scans with a supplicant of its own under the wlan lock, and `last` says `none` (LAST
-//! then answers the last FRESH's list).
+//! WHO SCANS: never ocbmd. It runs the station keeper's script's entry, `wifi_sta.sh scan fresh|force|last`, one at a
+//! time, and reads its stdout through a pipe it never waits on, on the loop's ticks ([`Scan::tick`]): the list (`ocbmd
+//! wpa ... list`: `L`, the age, the list) or a word, `busy`, `busy_ap`, `none` (no station) or `failed`. The script
+//! decides everything about the radio: busy in a CarPlay start (the keeper's own START_QUIET rule) or with the seam's
+//! wlan lock held, busy_ap with no link while the CarPlay AP runs on the station's interface. With a hotspot set up the
+//! running keeper scans between its own steps (`host_scan`), the entry holding the wlan lock, and `last` reads the
+//! keeper's supplicant without a scan; with none, `radio_hal.sh wifi_scan` scans with a supplicant of its own under the
+//! wlan lock, and `last` says `none` (LAST then answers the last FRESH's list).
+//!
+//! FORCE (the owner's "Option B", 30 Nov 2026) runs `scan force`, which is `scan fresh` except in busy_ap's state:
+//! there the script has the session restart around the scan (radio_hal.sh `scan_force`). `force call` while the head
+//! unit's microphone stream to the phone is open (a call, or Siri: [`Scan::request`]'s `call`), which the script
+//! refuses there (busy): CarPlay is never restarted under a call the adapter can see.
 //!
 //! One run at a time; a FRESH while one scans, or within [`REUSE`] of the last one's end, starts nothing: one radio, so
 //! every scan takes it from an AP. PRIVACY: the names cross the pipe into the reply and go nowhere else; the box log
@@ -122,15 +127,17 @@ pub fn reply(status: u8, list: Option<(u64, &[u8])>) -> Vec<u8> {
 }
 
 /// What a verb printed, once it ended: `L`, the age (u16 LE) and a list (OK, with its age and its bytes: `ocbmd wpa
-/// ... list`, in one write of at most 1.3 KB, so a pipe takes it whole); `busy`; `none` (no station on this adapter);
-/// anything else, failed.
+/// ... list`, in one write of at most 1.3 KB, so a pipe takes it whole); `busy_ap` (no link, the CarPlay AP on the
+/// station's interface: a FORCE would scan); `busy`; `none` (no station on this adapter); anything else, failed.
 pub fn outcome(got: &[u8]) -> (u8, Option<(u64, Vec<u8>)>) {
     if let [b'L', a0, a1, body @ ..] = got {
         if !body.is_empty() {
             return (p::WIFI_SCAN_OK, Some((u64::from(u16::from_le_bytes([*a0, *a1])), body.to_vec())));
         }
     }
-    let st = if got.starts_with(b"busy") {
+    let st = if got.starts_with(b"busy_ap") {
+        p::WIFI_SCAN_BUSY_AP
+    } else if got.starts_with(b"busy") {
         p::WIFI_SCAN_BUSY
     } else if got.starts_with(b"none") {
         p::WIFI_SCAN_NO_RADIO
@@ -174,25 +181,33 @@ impl Scan {
     }
 
     /// MGMT_WIFI_SCAN's body (after the verb): the reply to send now, or None while a LAST reads the station (the
-    /// reply comes from [`Scan::tick`]). LAST reads unless a FRESH scans or its list is under [`KEEP`] old; FRESH
-    /// starts the verb unless one scans or the last scan ended under [`REUSE`] ago (a LAST's read gives way to it).
-    pub fn request(&mut self, body: &[u8], now: Instant) -> Option<Vec<u8>> {
+    /// reply comes from [`Scan::tick`]). LAST reads unless a FRESH scans or its list is under [`KEEP`] old; FRESH and
+    /// FORCE start the verb unless one scans or the last scan ended under [`REUSE`] ago (a LAST's read gives way to
+    /// them). `call`: the head unit's microphone stream to the phone is open (a call or Siri), for a FORCE's verb.
+    pub fn request(&mut self, body: &[u8], now: Instant, call: bool) -> Option<Vec<u8>> {
         let fresh = self.scanning();
         match *body {
             [p::WIFI_SCAN_LAST] if !fresh && self.list.as_ref().is_none_or(|l| now.duration_since(l.1) >= KEEP) => {
-                if self.run.is_some() || self.start(false, now) {
+                if self.run.is_some() || self.start(&["last"], now) {
                     self.owed = true;
                     return None;
                 }
             }
             // A LAST's read under way is dropped (its pipe closed: it ends at its write), and its reply with it.
-            [p::WIFI_SCAN_FRESH] if !fresh && self.ended.is_none_or(|t| now.duration_since(t) >= REUSE) => {
+            [k @ (p::WIFI_SCAN_FRESH | p::WIFI_SCAN_FORCE)]
+                if !fresh && self.ended.is_none_or(|t| now.duration_since(t) >= REUSE) =>
+            {
                 self.owed = false;
-                if !self.start(true, now) {
+                let args: &[&str] = match (k, call) {
+                    (p::WIFI_SCAN_FRESH, _) => &["fresh"],
+                    (_, false) => &["force"],
+                    (_, true) => &["force", "call"],
+                };
+                if !self.start(args, now) {
                     self.outcome = p::WIFI_SCAN_FAILED;
                 }
             }
-            [p::WIFI_SCAN_LAST | p::WIFI_SCAN_FRESH] => {}
+            [p::WIFI_SCAN_LAST | p::WIFI_SCAN_FRESH | p::WIFI_SCAN_FORCE] => {}
             _ => return Some(reply(p::WIFI_SCAN_FAILED, None)),
         }
         Some(self.answer(now))
@@ -204,11 +219,12 @@ impl Scan {
         reply(st, self.list.as_ref().map(|(b, t)| (now.duration_since(*t).as_secs(), &b[..])))
     }
 
-    /// `sh wifi_sta.sh scan fresh|last`, its stdout a pipe read without waiting (ocbmd ignores SIGCHLD: nothing
-    /// waits on the child), stdin and stderr the daemon's (the verb writes its lines to the box log). False when it
-    /// could not start.
-    fn start(&mut self, fresh: bool, now: Instant) -> bool {
-        let ch = Command::new("sh").args([KEEPER, "scan"]).arg(if fresh { "fresh" } else { "last" }).stdout(Stdio::piped()).spawn();
+    /// `sh wifi_sta.sh scan fresh|force [call]|last`, its stdout a pipe read without waiting (ocbmd ignores SIGCHLD:
+    /// nothing waits on the child), stdin and stderr the daemon's (the verb writes its lines to the box log). False when
+    /// it could not start.
+    fn start(&mut self, args: &[&str], now: Instant) -> bool {
+        let fresh = args != ["last"];
+        let ch = Command::new("sh").args([KEEPER, "scan"]).args(args).stdout(Stdio::piped()).spawn();
         let Ok(mut ch) = ch else { return false };
         let (pid, Some(out)) = (ch.id() as i32, ch.stdout.take()) else { return false };
         let fd = out.as_raw_fd();
@@ -271,7 +287,8 @@ mod tests {
     }
 
     /// The protocol document's example (docs/carplay/01_OCBM_PROTOCOL.md, "MGMT_WIFI_SCAN"), byte for byte: a LAST
-    /// answered with two networks, 3 s old; and a FRESH just started with nothing known.
+    /// answered with two networks, 3 s old; a FRESH just started with nothing known; with no link and the CarPlay AP
+    /// up, LAST after that FRESH (BUSY_AP, no list), and the FORCE asked for then.
     #[test]
     fn the_reply_is_the_documents_vector() {
         let (age, body) = encode(
@@ -283,6 +300,8 @@ mod tests {
         assert_eq!(ocbm_link::hex(&reply(p::WIFI_SCAN_OK, Some((age, &body)))), want);
         assert_eq!(reply(p::WIFI_SCAN_SCANNING, None), [0x82, 0x0f, 0x04, 0xff, 0xff, 0x00]);
         assert_eq!(reply(0, Some((70_000, &[0]))), [0x82, 0x0f, 0, 0xfe, 0xff, 0], "an age past 0xFFFE says 0xFFFE");
+        assert_eq!(reply(p::WIFI_SCAN_BUSY_AP, None), [0x82, 0x0f, 0x05, 0xff, 0xff, 0x00]);
+        assert_eq!([p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FORCE], [0x0f, 0x02], "the FORCE request");
     }
 
     /// One entry per name, its strongest sighting's frequency, signal and security, the bands of all of them; the
@@ -376,6 +395,7 @@ mod tests {
         assert_eq!(outcome(&out), (p::WIFI_SCAN_OK, Some((257, body.clone()))));
         assert_eq!(outcome(b"L\x00\x00\x00"), (p::WIFI_SCAN_OK, Some((0, vec![0]))), "an empty list");
         assert_eq!(outcome(b"busy\n").0, p::WIFI_SCAN_BUSY);
+        assert_eq!(outcome(b"busy_ap\n"), (p::WIFI_SCAN_BUSY_AP, None), "the no-link CarPlay AP on the station's interface");
         assert_eq!(outcome(b"none\n").0, p::WIFI_SCAN_NO_RADIO);
         for bad in [&b""[..], b"failed\n", b"L\x00", b"L\x00\x00"] {
             assert_eq!(outcome(bad), (p::WIFI_SCAN_FAILED, None), "{bad:?}");

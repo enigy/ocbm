@@ -79,9 +79,9 @@ AP_FREQS=2412-2462,5180-5240,5745-5825   # the channels an AP may use (ap_may_us
 log() { _lu=""; read -r _lu _li 2>/dev/null <"$R/proc/uptime"; printf '%s [up %s] %s\n' "$L" "${_lu:-?}" "$*" >> "$BOXLOG"; }
 up_s() { _us=""; read -r _us _ui 2>/dev/null <"$R/proc/uptime"; echo "${_us%.*}"; }
 
-# MGMT_WIFI_SCAN (ocbmd scan.rs): "scan fresh|last" prints the list or busy|none|failed. Fresh: busy in a CarPlay start
-# (not established; a phone's Bluetooth phase or AP handoff, or presence raised under START_QUIET ago). With a hotspot,
-# last lists this keeper's supplicant; fresh takes the wlan lock, asks host_scan, lists what it heard.
+# MGMT_WIFI_SCAN (ocbmd scan.rs): "scan fresh|force [call]|last": the list or a word. Fresh, force: busy in a CarPlay
+# start (not established; a phone's BT phase, AP handoff, or presence raised under START_QUIET ago). Hotspot: last
+# lists this keeper's supplicant; the others take the wlan lock, ask host_scan. Else radio_hal.sh.
 SCAN_ASK=$R/tmp/wifi_scan_ask; SCAN_DONE=$R/tmp/wifi_scan_done
 if [ "${1:-}" = scan ]; then
   _sh= _sb= _st= _sp= _sa= _sd= _sw= _si= _ss= _sk= _so=0
@@ -92,7 +92,7 @@ if [ "${1:-}" = scan ]; then
     [ "$_sh" != 1 ] && [ "$_sp" = 1 ] && [ $(($(up_s) - _so / 1000)) -lt "$START_QUIET" ] && _sw=1
     [ -n "$_sw" ] && { log "host scan: busy, CarPlay starting"; echo busy; exit 4; }
   fi
-  grep -q '^ssid_hex=' "$CONF" 2>/dev/null || { [ "${2:-}" = last ] && { echo none; exit 3; }; exec sh "$HAL" wifi_scan; }
+  grep -q '^ssid_hex=' "$CONF" 2>/dev/null || { [ "${2:-}" = last ] && { echo none; exit 3; }; shift; exec sh "$HAL" wifi_scan "$@"; }
   { read -r _si; read -r _ss; } 2>/dev/null <"$STATE"; _si=${_si#iface=}
   [ "$_ss" = state=unsupported ] && { echo none; exit 3; }
   [ -n "$_si" ] && [ -e "$CTRL/$_si" ] || { echo busy; exit 4; }

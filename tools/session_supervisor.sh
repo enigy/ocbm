@@ -1384,11 +1384,32 @@ wireless_down() {
   fi
 }
 
+# The wireless restart flag (ocbmd touches it on the CCPA tab's Restart-wireless / Forget): tear btd down now, then
+# re-bring-up a few ticks later (once it's actually gone) if a host is still present. This is how the app's box controls
+# + a forget (reload with cleared keys) take effect. "scan" in it: MGMT_WIFI_SCAN FORCE (radio_hal.sh wifi_scan, 30 Nov
+# 2026), which holds the wlan lock, so this teardown's AP step waits for the scan; the bring-up then goes as soon as the
+# teardown is over, after the scan, not on the 4 s timer.
+WIRELESS_RESTART_FLAG=${WIRELESS_RESTART_FLAG:-/tmp/wireless_restart}
+wireless_restart_asked() {
+  _wrf=""; read -r _wrf 2>/dev/null <"$WIRELESS_RESTART_FLAG"
+  rm -f "$WIRELESS_RESTART_FLAG"
+  if [ "$_wrf" = scan ]; then
+    echo "[sup] wireless restart for a forced Wi-Fi scan: the session ends, and starts again once the scan is over"
+    wireless_down "a forced Wi-Fi scan (the CarPlay AP held the station's interface)"
+    wireless_rebring_at=$(now); rebring_after_teardown=1
+  else
+    echo "[sup] wireless restart requested (CCPA tab)"
+    wireless_down
+    wireless_rebring_at=$(( $(now) + 4 ))
+  fi
+  # With no host here (a forget ocbmd finished after its host left), the restart is a fresh arm once it is down.
+  [ "${p:-0}" = 1 ] || arm_next=1
+}
+
 [ "${OCBM_SUP_FUNCS:-}" = 1 ] && return 0   # sourced for its functions (tools/session_supervisor_test.sh)
 
 write_healthy 0
 echo "[sup] up; IDLE — gating the CarPlay session on $FLAG (waiting for a host app)"
-WIRELESS_RESTART_FLAG=/tmp/wireless_restart   # ocbmd touches this on the CCPA tab's Restart-wireless / Forget
 wireless_rebring_at=""                         # epoch(uptime) to re-bring-up after a requested restart
 rebring_after_teardown=0   # that re-bring-up waits on a teardown: it goes as soon as none runs (its block wakes us)
 wireless_was_owner=0    # tracks wireless_owns_session across ticks (see the reset check below)
@@ -1468,17 +1489,9 @@ while :; do
     stale_flag_ticks=0
   fi
 
-  # CCPA-tab wireless restart (ocbmd sets the flag for Restart-wireless, Forget-all, Forget-device): tear
-  # btd down now, then re-bring-up a few ticks later (once it's actually gone) if a host is
-  # still present. This is how the app's box controls + a forget (reload with cleared keys) take effect.
-  if [ -f "$WIRELESS_RESTART_FLAG" ]; then
-    rm -f "$WIRELESS_RESTART_FLAG"
-    echo "[sup] wireless restart requested (CCPA tab)"
-    wireless_down
-    wireless_rebring_at=$(( $(now) + 4 ))
-    # With no host here (a forget ocbmd finished after its host left), the restart is a fresh arm once it is down.
-    [ "${p:-0}" = 1 ] || arm_next=1
-  fi
+  # CCPA-tab wireless restart (ocbmd sets the flag for Restart-wireless, Forget-all, Forget-device), or a forced Wi-Fi
+  # scan's (wireless_restart_asked).
+  [ -f "$WIRELESS_RESTART_FLAG" ] && wireless_restart_asked
   # Deferred behind a teardown, it goes once none runs, never on its timer meanwhile: each firing blocked the tick ~4 s in
   # wireless_up and armed it again, so a long teardown left the loop asleep ~4 s of every 6, host edges and a wired
   # takeover late by as much (the Mac's 2.6.0 review, CS-5). The teardown's block wakes the loop (USR1) as it ends.

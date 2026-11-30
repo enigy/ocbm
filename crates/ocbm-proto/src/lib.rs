@@ -387,21 +387,25 @@ pub const MGMT_SWITCH_DEVICE: u8 = 0x0D;
 /// mode) is no band change: no trial. Status 1 also when the AP is not nameable yet (try again in a moment).
 /// Only on a box with CAP_WIFI_LINK.
 pub const MGMT_WIFI_LINK: u8 = 0x0E;
-/// [MGMT_WIFI_SCAN][kind u8: WIFI_SCAN_LAST | WIFI_SCAN_FRESH] -> the networks the adapter's station hears, for the
-/// hotspot mode's set-up (the owner, 30 Nov 2026). Answered at once with
+/// [MGMT_WIFI_SCAN][kind u8: WIFI_SCAN_LAST | WIFI_SCAN_FRESH | WIFI_SCAN_FORCE] -> the networks the adapter's station
+/// hears, for the hotspot mode's set-up (the owner, 30 Nov 2026). Answered at once with
 /// [MGMT_ACK][0x0F][status WIFI_SCAN_*][age u16 LE][count u8] and `count` (at most WIFI_SCAN_MAX) entries of
 /// [name_len 1..32][name][freq u16 LE MHz][signal i8 dBm][security WIFI_SEC_*][flags WIFI_NET_*]: one per name, hidden
 /// networks left out, the strongest first; `age` = seconds since the oldest entry was heard, 0xFFFF with no list.
 /// LAST never scans; FRESH starts a scan of every channel and answers WIFI_SCAN_SCANNING, its outcome then read with
-/// LAST. Only on a box with CAP_WIFI_SCAN, never on a set-up link. docs/carplay/01_OCBM_PROTOCOL.md, "MGMT_WIFI_SCAN".
+/// LAST. FORCE is FRESH, except where FRESH ends in WIFI_SCAN_BUSY_AP (no link, the CarPlay AP on the station's
+/// interface): there it restarts CarPlay around the scan (the owner's "Option B", 30 Nov 2026; never in a call).
+/// Only on a box with CAP_WIFI_SCAN, never on a set-up link. docs/carplay/01_OCBM_PROTOCOL.md, "MGMT_WIFI_SCAN".
 pub const MGMT_WIFI_SCAN: u8 = 0x0F;
 pub const WIFI_SCAN_LAST: u8 = 0x00;
 pub const WIFI_SCAN_FRESH: u8 = 0x01;
+pub const WIFI_SCAN_FORCE: u8 = 0x02;
 pub const WIFI_SCAN_OK: u8 = 0;
 pub const WIFI_SCAN_BUSY: u8 = 1;
 pub const WIFI_SCAN_FAILED: u8 = 2;
 pub const WIFI_SCAN_NO_RADIO: u8 = 3;
 pub const WIFI_SCAN_SCANNING: u8 = 4;
+pub const WIFI_SCAN_BUSY_AP: u8 = 5; // refused only for the no-link CarPlay AP on the station's interface: FORCE would scan
 pub const WIFI_SCAN_MAX: usize = 32;
 pub const WIFI_SEC_OPEN: u8 = 0;
 pub const WIFI_SEC_PSK: u8 = 1; // WPA2-PSK, and the WPA/WPA2 and WPA2/WPA3 mixed modes: what the station joins
@@ -1195,7 +1199,8 @@ mod tests {
     }
 
     /// MGMT_WIFI_SCAN (30 Nov 2026) takes the next verb and the next capability bit: no verb or bit in use, and none of
-    /// the retired bits (0x02, 0x04, 0x08, 0x20). Its numbers as the protocol document pins them.
+    /// the retired bits (0x02, 0x04, 0x08, 0x20). Its numbers as the protocol document pins them; FORCE and BUSY_AP
+    /// (the owner's "Option B", the same day) the next kind and the next status, under the same bit.
     #[test]
     fn mgmt_wifi_scan_takes_a_fresh_verb_and_capability_bit() {
         let mut verbs = vec![
@@ -1218,9 +1223,9 @@ mod tests {
         });
         assert_eq!(all & 0x2e, 0, "a retired capability bit reused");
         assert_eq!((MGMT_WIFI_SCAN, CAP_WIFI_SCAN, WIFI_SCAN_MAX), (0x0F, 0x1000, 32));
-        assert_eq!((WIFI_SCAN_LAST, WIFI_SCAN_FRESH), (0, 1));
-        let st = [WIFI_SCAN_OK, WIFI_SCAN_BUSY, WIFI_SCAN_FAILED, WIFI_SCAN_NO_RADIO, WIFI_SCAN_SCANNING];
-        assert_eq!(st, [0, 1, 2, 3, 4]);
+        assert_eq!((WIFI_SCAN_LAST, WIFI_SCAN_FRESH, WIFI_SCAN_FORCE), (0, 1, 2));
+        let st = [WIFI_SCAN_OK, WIFI_SCAN_BUSY, WIFI_SCAN_FAILED, WIFI_SCAN_NO_RADIO, WIFI_SCAN_SCANNING, WIFI_SCAN_BUSY_AP];
+        assert_eq!(st, [0, 1, 2, 3, 4, 5]);
         assert_eq!([WIFI_SEC_OPEN, WIFI_SEC_PSK, WIFI_SEC_OTHER], [0, 1, 2]);
         assert_eq!([WIFI_NET_STORED, WIFI_NET_24, WIFI_NET_5], [1, 2, 4]);
     }

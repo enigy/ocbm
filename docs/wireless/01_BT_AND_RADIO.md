@@ -1001,8 +1001,8 @@ their description is in git (this document at d100800).
 
 The owner's request of 30 Nov 2026: Carlink's hotspot set-up lists the networks the ADAPTER hears (the wire format is
 docs/carplay/01_OCBM_PROTOCOL.md, "MGMT_WIFI_SCAN"; ocbmd `src/scan.rs`). ocbmd never touches the radio for it: it runs
-`/script/wifi_sta.sh scan fresh|last` and reads the list (`ocbmd wpa <if> list`) or a word from its stdout. Nothing of
-it runs at boot or at a session's start, only when a host asks.
+`/script/wifi_sta.sh scan fresh|force|last` and reads the list (`ocbmd wpa <if> list`) or a word from its stdout.
+Nothing of it runs at boot or at a session's start, only when a host asks.
 
 - **The hotspot mode** (the keeper running): `last` reads the keeper's supplicant's table, no scan. `fresh` takes the
   seam's wlan lock (busy when it is held: no AP bring-up meets the scan, and none starts until it is over), asks the
@@ -1016,14 +1016,26 @@ it runs at boot or at a session's start, only when a host asks.
   supplicant started with no network on its own control socket (`/var/run/wpa_scan`, never the keeper's), `fullscan`,
   `list`, then that supplicant stopped (2 s, as the keeper stops its own), its files gone and the interface down again
   if it was down. Mode `ap`'s AP on `wlan0` is not touched.
-- **With no link and an AP up, busy.** The no-link AP is 2.7.1's, on `sta0`; `wlan0` is moal's uAP interface, and the
-  factory moal (437.p20, `iw416_ko.tar.gz`: its `woal_cfg80211_change_virtual_intf` and the string "Skip change virtual
-  intf type on uap", read from the module, not run) will not turn it into a station, and the adapter has no tool to add
-  an interface. So with a phone's wireless CarPlay on an adapter with no link (the first set-up's usual state) no scan
-  can run beside it without restarting the AP, which this build never does: Carlink is told busy, and LAST has only what
-  an earlier scan heard. It works with no phone on Wi-Fi, once that session ends, or with a link set up. Putting the
-  no-link AP on `wlan0` as the two modes do would lift it, and would change every no-link adapter's radio (the
-  owner's decision; not built).
+- **With no link and the CarPlay AP up: BUSY_AP (`5`), and FORCE.** The no-link AP is 2.7.1's, on `sta0`; `wlan0` is
+  moal's uAP interface, and the factory moal (437.p20, `iw416_ko.tar.gz`: its `woal_cfg80211_change_virtual_intf` and
+  the string "Skip change virtual intf type on uap", read from the module, not run) will not turn it into a station, and
+  the adapter has no tool to add an interface. That AP is up from a host's arrival (the supervisor raises it beside
+  Bluetooth, phone or no phone) to its departure, so on an adapter with no link (the first set-up's usual state) a FRESH
+  answers `busy_ap` (`5`) for the whole of a USB host's session, and only where a forced scan could run (OCBM's
+  supplicant there, a mapped backend, a station interface beside the AP; else `none`). Not for the key alone (a link is
+  stored), the set-up network, or an AP a link raised and left up as the link went: those stay `busy`. FORCE (the
+  owner's "Option B", 30 Nov 2026; `wifi_scan force`): the session's own restart around the scan, the wlan lock held all
+  through: `scan` into the supervisor's restart flag (`/tmp/wireless_restart`; nothing in this script signals a daemon),
+  whose teardown ends the phone's CarPlay (btd and carplayd SIGTERMed, then SIGKILLed a second on) and waits on this
+  lock for its AP step; once btd is gone (0.3 s at least, 4 s at most; btd's exit stops its carplayd, and no child of
+  the verb names carplayd, which the teardown's `pkill -f` would take for it) the verb takes the AP down with that
+  step's own `do_wifi_ap_off`, scans as above and lets the lock go; the teardown ends (its AP step finds nothing,
+  Bluetooth down) and the supervisor starts the session as at any start (`wireless_up`: Bluetooth up and btd paging the
+  bonded phones at once, `wifi_ap_on` from the configuration written ahead, on its own channel). In a call (`force
+  call`: ocbmd's word for the head unit's microphone stream to the phone open) it is `busy` and nothing restarts; with
+  no supervisor taking the flag in 5 s, `busy` and the flag taken back. Putting the no-link AP on `wlan0` as the two
+  modes do would make a FRESH work there, and would change every no-link adapter's radio (the owner's decision; not
+  built).
 - **The CarPlay start's quiet**, the keeper's own rule (START_QUIET): no `fresh` while no session is established
   (`/tmp/session_healthy` not 1) and a phone is in its Bluetooth phase (`/tmp/bt_phase` 1 to 6) or was handed the AP
   (`/tmp/carplay_transport`), or `/tmp/host_present` was raised under 40 s ago (ocbmd's uptime stamp,
@@ -1041,7 +1053,9 @@ it runs at boot or at a session's start, only when a host asks.
 - **Lines** (counts and times, never a name or an address): `[wifi_sta] [up N] host scan of every channel: ok in 4 s`,
   `host scan: busy, CarPlay starting`; `[radio_hal] [up N] wifi_scan: every channel on sta0, its own supplicant: done in
   4210 ms, then as it was`, `wifi_scan: busy, the wlan lock held`, `wifi_scan: busy, an AP holds the station's
-  interface`; and `ocbmd wpa: list: 23 networks heard` for each list.
+  interface`, `wifi_scan: busy, the CarPlay AP holds the station's interface (no link): a forced scan restarts CarPlay`,
+  `wifi_scan: forced: the session ended in N ms, the AP down for N ms, CarPlay restarting` (with the supervisor's `[sup]
+  wireless restart for a forced Wi-Fi scan ...` before it); and `ocbmd wpa: list: 23 networks heard` for each list.
 
 ## Between host sessions: armed (Bluetooth powered, invisible)
 

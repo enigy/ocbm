@@ -3656,8 +3656,9 @@ impl Daemon {
                 self.send(p::CH_MGMT, p::F_SOM | p::F_EOM, &ack);
             }
             // The networks the station hears (scan.rs): answered at once, or a LAST that reads the station by scan.tick.
+            // A FORCE is told whether the mic stream to the phone is open (a call, or Siri): CarPlay is not restarted then.
             p::MGMT_WIFI_SCAN => {
-                if let Some(r) = self.scan.request(&pl[1..], Instant::now()) {
+                if let Some(r) = self.scan.request(&pl[1..], Instant::now(), self.mic_uplink_on) {
                     self.send(p::CH_MGMT, p::F_SOM | p::F_EOM, &r);
                 }
             }
@@ -8243,9 +8244,14 @@ mod tests {
         entry("busy\\n");
         d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FRESH]);
         assert!(!d.scan.busy() && replies(&mut d)[0][2] == p::WIFI_SCAN_OK, "no new run under 10 s");
-        // Busy, failed (no output at all) and no station: the FRESH's status, read with LAST (a fresh state each, past
-        // the 10 s).
-        for (out, want) in [("busy\\n", p::WIFI_SCAN_BUSY), ("", p::WIFI_SCAN_FAILED), ("none\\n", p::WIFI_SCAN_NO_RADIO)] {
+        // Busy, the no-link CarPlay AP (busy_ap), failed (no output at all) and no station: the FRESH's status, read
+        // with LAST (a fresh state each, past the 10 s).
+        for (out, want) in [
+            ("busy\\n", p::WIFI_SCAN_BUSY),
+            ("busy_ap\\n", p::WIFI_SCAN_BUSY_AP),
+            ("", p::WIFI_SCAN_FAILED),
+            ("none\\n", p::WIFI_SCAN_NO_RADIO),
+        ] {
             d.scan = scan::Scan::default();
             entry(out);
             d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FRESH]);
@@ -8257,10 +8263,92 @@ mod tests {
             assert_eq!(got.len(), 2, "{out:?}: SCANNING, then LAST's");
             assert_eq!(got[1], [&[p::MGMT_ACK, p::MGMT_WIFI_SCAN, want][..], &[0xff, 0xff, 0]].concat(), "{out:?}");
         }
-        for bad in [&[p::MGMT_WIFI_SCAN][..], &[p::MGMT_WIFI_SCAN, 2], &[p::MGMT_WIFI_SCAN, 0, 0]] {
+        for bad in [&[p::MGMT_WIFI_SCAN][..], &[p::MGMT_WIFI_SCAN, 3], &[p::MGMT_WIFI_SCAN, 0, 0], &[p::MGMT_WIFI_SCAN, 2, 0]] {
             d.handle_mgmt(bad);
             assert_eq!(replies(&mut d), vec![vec![p::MGMT_ACK, p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FAILED, 0xff, 0xff, 0]]);
         }
+        let _ = std::fs::remove_file(scan::KEEPER);
+        let _ = std::fs::remove_file(format!("{}.args", scan::KEEPER));
+    }
+
+    /// MGMT_WIFI_SCAN FORCE (the owner's "Option B", 30 Nov 2026) through the daemon, its entry stood in for as above:
+    /// FRESH's replies (SCANNING at once, the outcome with LAST, a list under 10 s old answered with no new run: no second
+    /// restart); the entry asked `scan force`, or `scan force call` while the head unit's microphone stream to the phone
+    /// is open (carplayd's `uplink on`: a call, or Siri), whose busy is LAST's 1. A FRESH there still runs `scan fresh`.
+    #[test]
+    fn mgmt_wifi_scan_force_is_fresh_with_its_own_word_and_the_microphone_said() {
+        let _l = wifi_file_lock();
+        let entry = |out: &str| {
+            std::fs::write(scan::KEEPER, format!("printf '{out}'\necho \"$@\" > {}.args\n", scan::KEEPER)).unwrap();
+        };
+        let args = || std::fs::read_to_string(format!("{}.args", scan::KEEPER)).unwrap().trim().to_string();
+        let replies = |d: &mut Daemon| -> Vec<Vec<u8>> {
+            sent_lo(d).into_iter().filter(|(ch, _, pl)| *ch == p::CH_MGMT && pl[..2] == [p::MGMT_ACK, p::MGMT_WIFI_SCAN]).map(|f| f.2).collect()
+        };
+        let settle = |d: &mut Daemon| {
+            for _ in 0..250 {
+                std::thread::sleep(Duration::from_millis(20));
+                d.presence_tick(Instant::now());
+                if !d.scan.busy() {
+                    return;
+                }
+            }
+            panic!("the entry never ended");
+        };
+        let last = |d: &mut Daemon| {
+            entry("none\\n");
+            d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_LAST]);
+            settle(d);
+            replies(d).pop().unwrap()
+        };
+        let scanning = vec![p::MGMT_ACK, p::MGMT_WIFI_SCAN, p::WIFI_SCAN_SCANNING, 0xff, 0xff, 0];
+        let mut d = td();
+        // A FRESH in the BUSY_AP state: SCANNING, then 5 with LAST; FORCE is never implied.
+        entry("busy_ap\\n");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FRESH]);
+        assert_eq!(replies(&mut d), vec![scanning.clone()]);
+        settle(&mut d);
+        assert_eq!(args(), "scan fresh");
+        assert_eq!(last(&mut d), [p::MGMT_ACK, p::MGMT_WIFI_SCAN, p::WIFI_SCAN_BUSY_AP, 0xff, 0xff, 0]);
+        // FORCE: SCANNING at once, `scan force`, its list then LAST's.
+        let (_, list) = scan::encode(
+            vec![scan::Seen { name: b"Example Net".to_vec(), freq: 5180, level: -52, sec: p::WIFI_SEC_PSK, age: 2 }],
+            None,
+        );
+        let printf: String = [&b"L\x02\x00"[..], &list].concat().iter().map(|b| format!("\\{b:03o}")).collect();
+        entry(&printf);
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FORCE]);
+        assert_eq!(replies(&mut d), vec![scanning.clone()], "FORCE answers SCANNING at once, as FRESH");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FORCE]);
+        assert_eq!(replies(&mut d), vec![scanning.clone()], "a FORCE while it scans: SCANNING, never a second run");
+        settle(&mut d);
+        assert_eq!(args(), "scan force");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_LAST]);
+        let got = replies(&mut d);
+        assert_eq!((got[0][2], got[0][5..].to_vec()), (p::WIFI_SCAN_OK, list.clone()), "its list, LAST's at once");
+        // Within 10 s of that scan's end a FORCE starts nothing (no second restart) and answers its list.
+        entry("busy\\n");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FORCE]);
+        assert!(!d.scan.busy() && replies(&mut d)[0][2] == p::WIFI_SCAN_OK, "no new run under 10 s");
+        // The microphone stream to the phone open (a call or Siri): `scan force call`; the entry's busy is LAST's 1.
+        d.scan = scan::Scan::default();
+        d.on_mic_backchannel_line("uplink on 16000 1");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FORCE]);
+        settle(&mut d);
+        assert_eq!(args(), "scan force call");
+        assert_eq!(last(&mut d)[2], p::WIFI_SCAN_BUSY, "a call: BUSY, nothing restarted");
+        entry("busy_ap\\n");
+        d.scan = scan::Scan::default();
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FRESH]);
+        settle(&mut d);
+        assert_eq!(args(), "scan fresh", "a FRESH is told nothing of the call");
+        // The stream closed: `scan force` again.
+        d.on_mic_backchannel_line("uplink off");
+        d.scan = scan::Scan::default();
+        entry("busy\\n");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FORCE]);
+        settle(&mut d);
+        assert_eq!(args(), "scan force");
         let _ = std::fs::remove_file(scan::KEEPER);
         let _ = std::fs::remove_file(format!("{}.args", scan::KEEPER));
     }

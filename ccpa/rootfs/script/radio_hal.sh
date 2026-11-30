@@ -1015,22 +1015,52 @@ do_wifi_sta_up() {
 }
 
 # MGMT_WIFI_SCAN, no hotspot (from wifi_sta.sh scan), under the wlan lock: a scan of every channel by our own
-# supplicant on the station's interface, the list (or busy|none|failed) to fd 3, then as it was. No link: busy
-# while an AP runs (it holds sta0; moal makes no station of wlan0); energy detect off with a link only.
+# supplicant on the station's interface, the list (or busy|busy_ap|none|failed) to fd 3, then as it was. With no link
+# the CarPlay AP holds sta0 (moal makes no station of wlan0): 5, busy_ap, while a forced scan could run, else busy;
+# energy detect off with a link only. Exit 4: busy.
+# FORCE ($1 force; the owner's "Option B", 30 Nov 2026): there, the session's own restart (the supervisor's restart
+# flag, "scan": its teardown, then a session's start once that is over), the wlan lock held all through: the teardown
+# ends the phone's CarPlay (btd, carplayd) and waits on this lock for its AP step; this takes the AP down as that step
+# does, scans, lets the lock go; the AP then comes back with the session's start. Nothing here signals a daemon. Never
+# in a call ($2 call: ocbmd's word for the head unit's microphone stream to the phone open).
 SCAN_T=/tmp/
 WSCAN=/var/run/wpa_scan
+WL_RESTART=/tmp/wireless_restart
 scan_stop() {
+  [ -n "${_wfw:-}" ] && rm -f "$WL_RESTART"
   _wsp=""; read -r _wsp 2>/dev/null <"${SCAN_T}wpa_scan.pid"
   pid_live "$_wsp" && kill "$_wsp" && { _n=0; while [ "$_n" -lt 20 ] && pid_live "$_wsp"; do _n=$((_n+1)); sleep 0.1; done; }
   rm -rf "${SCAN_T}wpa_scan.pid" "${SCAN_T}wpa_scan.conf" "$WSCAN"
   [ -n "$_wsi" ] && [ $((_wsf & 1)) = 0 ] && ifconfig "$_wsi" down
 }
-do_wifi_scan() {
-  _wsi=""; _wsf=1; _f=""; sta_mode && return 4; read -r _f 2>/dev/null <"${SCAN_T}.radio_lock_wlan/pid"
+# The phone's wireless session still there: btd. Its own exit stops the carplayd it spawned and waits for it, and the
+# teardown SIGKILLs carplayd before btd; no child of this verb may name carplayd (the teardown's pkill -f would take it).
+wl_session_live() { pidof btd >/dev/null 2>&1; }
+scan_force() {
+  [ "${1:-}" = call ] && { log "wifi_scan: busy, a call (the microphone stream open): CarPlay not restarted"; return 4; }
+  up_ms; _wfs=${_um:-0}; _wfw=1; echo scan 2>/dev/null >"$WL_RESTART" || { _wfw=""; return 1; }
+  _n=0; while [ -e "$WL_RESTART" ] && [ "$_n" -lt 50 ]; do _n=$((_n+1)); sleep 0.1; done
+  [ -e "$WL_RESTART" ] && { rm -f "$WL_RESTART"; _wfw=""; log "wifi_scan: forced: no restart taken in 5 s, nothing done"; return 4; }
+  _wfw=""; _n=0; while [ "$_n" -lt 40 ] && { [ "$_n" -lt 3 ] || wl_session_live; }; do _n=$((_n+1)); sleep 0.1; done
+  up_ms; _wfe=$((${_um:-0} - _wfs)); _wfd=${_um:-0}
+  do_wifi_ap_off
+}
+# The forced scan's line, once the lock has gone: the AP comes back with the session's start.
+scan_forced_said() {
+  up_ms; log "wifi_scan: forced: the session ended in $_wfe ms, the AP down for $((${_um:-0} - _wfd)) ms, CarPlay restarting"
+}
+do_wifi_scan() {  # $1 force, $2 call (above)
+  _wsi=""; _wsf=1; _f=""; _wfd=""; _wfw=""; sta_mode && return 4; read -r _f 2>/dev/null <"${SCAN_T}.radio_lock_wlan/pid"
   if pid_live "$_f" || ! lock_take wlan; then log "wifi_scan: busy, the wlan lock held"; return 4; fi
   trap 'scan_stop; rm -rf "${SCAN_T}.radio_lock_wlan"; exit 143' INT TERM HUP
-  ap_running && ! link_ap && { log "wifi_scan: busy, an AP holds the station's interface"; return 4; }
   _wss=/usr/sbin/ocbm-wpa_supplicant
+  if ap_running && ! link_ap; then
+    { [ -f "$WIFI_LINK_FILE" ] || [ -e "$AP_LINK_MARK" ] || [ -e "$SETUP_MARK" ]; } \
+      && { log "wifi_scan: busy, an AP holds the station's interface"; return 4; }
+    caps && [ "$RADIO_BACKEND" = mapped ] && [ -x "$_wss" ] && sta_iface >/dev/null 2>&1 || return 3
+    [ "${1:-}" = force ] || { log "wifi_scan: busy, the CarPlay AP holds the station's interface (no link): a forced scan restarts CarPlay"; return 5; }
+    scan_force "${2:-}" || return
+  fi
   caps && [ "$RADIO_BACKEND" = mapped ] && [ -x "$_wss" ] || return 3
   _wsi=$(sta_iface 2>/dev/null) || { wlan_driver_up || return 1
     _n=0; while [ "$_n" -lt 100 ] && ! wlan_iface >/dev/null 2>&1; do _n=$((_n+1)); sleep 0.1; done
@@ -2156,8 +2186,9 @@ case "$VERB" in
   # no address). Under the wlan lock, so it never meets a session's wifi_ap_on or the boot preload.
   wifi_sta_up) lock_take wlan || exit 1; do_wifi_sta_up; _r=$?; lock_drop wlan; exit $_r ;;
   # MGMT_WIFI_SCAN (wifi_sta.sh scan): the list or a word to ocbmd's pipe (fd 3), every line to the box log.
-  wifi_scan)   exec 3>&1 >>"$BOXLOG" 2>&1; do_wifi_scan; _r=$?; lock_is_mine wlan && lock_drop wlan
-               case $_r in 0) ;; 3) echo none >&3 ;; 4) echo busy >&3 ;; *) echo failed >&3 ;; esac; exit $_r ;;
+  wifi_scan)   exec 3>&1 >>"$BOXLOG" 2>&1; do_wifi_scan "${2:-}" "${3:-}"; _r=$?; lock_is_mine wlan && lock_drop wlan
+               [ -n "${_wfd:-}" ] && scan_forced_said
+               case $_r in 0) ;; 3) echo none >&3 ;; 4) echo busy >&3 ;; 5) echo busy_ap >&3 ;; *) echo failed >&3 ;; esac; exit $_r ;;
   # M3's set-up network (ocbmd src/setup.rs), under the wlan lock like the CarPlay AP.
   setup_ap_on)  lock_take wlan || exit 1; do_setup_ap_on;  _r=$?; lock_drop wlan; exit $_r ;;
   setup_ap_off) lock_take wlan || exit 1; do_setup_ap_off; _r=$?; lock_drop wlan; exit $_r ;;

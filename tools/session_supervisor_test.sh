@@ -12,7 +12,8 @@
 # armed btd's end; the fork-free predicates against the grep and cat forms they replaced; the one-awk config read
 # against the four functions it stands in for; the cold boot's early btd (R3-5, when the handover is asked for; round 4's
 # btd_early, on by default since 2.7.1, without it; today's wrapper with both off) and the wrapper itself; the AP's
-# safety net at a handoff (29 Nov 2026).
+# safety net at a handoff (29 Nov 2026); the wireless restart flag's two words, ocbmd's and a forced Wi-Fi scan's
+# (30 Nov 2026).
 set -u
 export LC_ALL=C
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -489,6 +490,29 @@ check "before \"radio_hal bt_on end\" \"btd start wait=none\" && ! called \"btd 
 command env BT_PAIRING_MODE=just_works BT_SSP_INTERACTIVE=0 OCBM_WL_REAPED=0 OCBM_USB_EDGE= OCBM_GO_FALLBACK=0 \
   OCBM_BTD_EARLY=0 OCBM_BTD_WAIT=1 sh "$R/body.run"
 check "called \"btd start wait=none\"" "  an OCBM_BTD_WAIT=1 the supervisor inherited: unset, this btd does not wait (the 21 Nov review, I)"
+'
+
+  run_case "$sh" '
+# The wireless restart flag (30 Nov 2026): ocbmd'"'"'s (the CCPA tab'"'"'s Restart wireless, a forget) as before; "scan",
+# MGMT_WIFI_SCAN FORCE'"'"'s (radio_hal.sh wifi_scan): the same teardown, and the bring-up as soon as that is over (it waits
+# for the scan'"'"'s wlan lock), not on the 4 s timer.
+WIRELESS_RESTART_FLAG="$R/wireless_restart"
+p=1; arm_next=0; wireless_rebring_at=""; rebring_after_teardown=0
+echo scan > "$WIRELESS_RESTART_FLAG"
+wireless_restart_asked > "$R/sup.out"
+check "called \"wireless_down a forced Wi-Fi scan\" && [ ! -e \"\$WIRELESS_RESTART_FLAG\" ]" \
+  "\"scan\": the session'"'"'s teardown, said as the forced scan'"'"'s, the flag taken"
+check "[ \"\$rebring_after_teardown\" = 1 ] && [ -n \"\$wireless_rebring_at\" ] && [ \"\$arm_next\" = 0 ]" \
+  "  the bring-up once the teardown is over (after the scan), not on a timer; a host here: no arm"
+check "grep -q \"forced Wi-Fi scan: the session ends, and starts again once the scan is over\" \"$R/sup.out\"" "  one line"
+: > "$CALLS"; wireless_rebring_at=""; rebring_after_teardown=0
+echo 1 > "$WIRELESS_RESTART_FLAG"
+wireless_restart_asked > "$R/sup.out"
+check "called \"wireless_down \" && ! called forced && [ \"\$wireless_rebring_at\" = 104 ] && [ \"\$rebring_after_teardown\" = 0 ]" \
+  "ocbmd'"'"'s \"1\" (Restart wireless, a forget): the teardown, the bring-up 4 s on, as before"
+check "grep -q \"wireless restart requested (CCPA tab)\" \"$R/sup.out\" && [ ! -e \"\$WIRELESS_RESTART_FLAG\" ]" "  said as before"
+p=0; echo scan > "$WIRELESS_RESTART_FLAG"; wireless_restart_asked > /dev/null
+check "[ \"\$arm_next\" = 1 ]" "no host here: armed again once it is down, as before"
 '
 done
 [ "$fails" -eq 0 ] && echo "session_supervisor_test: all passed ($passes checks)" || { echo "session_supervisor_test: $fails failed"; exit 1; }

@@ -686,8 +686,8 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   : > "$B/calls"; hook bound 192.168.43.7
   check 'grep -qx "ifconfig sta0 0.0.0.0" "$B/calls" && ! grep -q "192.168.43.7" "$B/calls"' "an address on the AP's own subnet is not taken"
 
-  # MGMT_WIFI_SCAN (30 Nov 2026; ocbmd src/scan.rs): the entry ocbmd runs (`wifi_sta.sh scan fresh|last`, its stdout
-  # ocbmd's pipe) and the keeper's own part of it (host_scan, between its steps).
+  # MGMT_WIFI_SCAN (30 Nov 2026; ocbmd src/scan.rs): the entry ocbmd runs (`wifi_sta.sh scan fresh|force|last`, its
+  # stdout ocbmd's pipe) and the keeper's own part of it (host_scan, between its steps).
   echo "== wifi_sta.sh scan (MGMT_WIFI_SCAN) under $sh"
   entry() {  # $1 root, then the entry's words: its stdout, and rc= its status
     local R="$1"; shift
@@ -722,12 +722,25 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check '[ "$(entry "$R" fresh | tr "\n" " ")" = "busy rc=4 " ] && [ ! -e "$R/tmp/wifi_scan_ask" ]' \
     "  the wlan lock held (a bring-up): busy, nothing asked"
   rm -rf "$R/tmp/.radio_lock_wlan"
+  # FORCE in the hotspot mode (the owner's "Option B", 30 Nov 2026) is FRESH: the same question to the keeper, the call
+  # word changing nothing; no restart of anything.
+  for k in "force" "force call"; do
+    : > "$R/calls"; entry "$R" $k > "$R/out" & ep=$!
+    n=0; while [ "$n" -lt 50 ] && [ ! -e "$R/tmp/wifi_scan_ask" ]; do n=$((n + 1)); sleep 0.1; done
+    ask=$(cat "$R/tmp/wifi_scan_ask" 2>/dev/null)
+    check '[ -n "$ask" ] && [ "$(cat "$R/tmp/.radio_lock_wlan/pid" 2>/dev/null)" = "$ask" ]' \
+      "scan $k, the hotspot mode: the keeper asked as for fresh, the wlan lock held by the entry"
+    echo "$ask ok" > "$R/tmp/wifi_scan_done"; wait "$ep"
+    check '[ "$(tr "\n" " " < "$R/out")" = "OK rc=0 " ] && ! grep -q "^radio_hal" "$R/calls" && [ ! -e "$R/tmp/wireless_restart" ]' \
+      "  its list, the seam's verb never asked, no restart"
+  done
   # The keeper's CarPlay-start quiet: not established, and a phone in its Bluetooth phase or handed the AP, or presence
   # raised under 40 s ago (the keeper's own START_QUIET, by uptime).
   for st in "bt_phase:3" "carplay_transport:wireless" "host_present:1"; do
     echo "${st#*:}" > "$R/tmp/${st%%:*}"; echo 80000 > "$R/tmp/host_present_uptime"   # 20 s before the uptime's 100
     check '[ "$(entry "$R" fresh | tr "\n" " ")" = "busy rc=4 " ] && grep -q "host scan: busy, CarPlay starting" "$R/tmp/box.log"' \
       "  a CarPlay start ($st): busy"
+    check '[ "$(entry "$R" force | tr "\n" " ")" = "busy rc=4 " ] && [ ! -e "$R/tmp/wifi_scan_ask" ]' "  and a FORCE then: busy"
     # The session established: past the quiet, on to the keeper (none running here: busy at once, nothing about CarPlay).
     echo 1 > "$R/tmp/session_healthy"; rm -rf "$R/tmp/.wifi_sta_lock"; : > "$R/tmp/box.log"
     check '[ "$(entry "$R" fresh | tr "\n" " ")" = "busy rc=4 " ] && ! grep -q "CarPlay starting" "$R/tmp/box.log"' \
@@ -746,8 +759,11 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check '[ "$(entry "$R" last | tr "\n" " ")" = "busy rc=4 " ]' "the keeper's supplicant not up (no socket): busy"
   # No hotspot set up (mode ap here): last says none; fresh is the seam's own scan.
   printf 'key=%s\nmode=ap\nband=5\n' "$(printf '11%.0s' $(seq 32))" > "$R/etc/ocbm/wifi_link"; : > "$R/calls"
-  check '[ "$(entry "$R" last | tr "\n" " ")" = "none rc=3 " ] && [ "$(entry "$R" fresh)" = "rc=0" ] && grep -qx "radio_hal wifi_scan" "$R/calls"' \
-    "no hotspot: last says none (ocbmd answers its own list), fresh goes to the seam (radio_hal.sh wifi_scan)"
+  check '[ "$(entry "$R" last | tr "\n" " ")" = "none rc=3 " ] && [ "$(entry "$R" fresh)" = "rc=0" ] && grep -qx "radio_hal wifi_scan fresh" "$R/calls"' \
+    "no hotspot: last says none (ocbmd answers its own list), fresh goes to the seam (radio_hal.sh wifi_scan fresh)"
+  : > "$R/calls"
+  check '[ "$(entry "$R" force)" = "rc=0" ] && [ "$(entry "$R" force call)" = "rc=0" ] && [ "$(tr "\n" "|" < "$R/calls")" = "radio_hal wifi_scan force|radio_hal wifi_scan force call|" ]' \
+    "  force, and force call, go to the seam as asked (radio_hal.sh decides; it alone sees the AP on sta0)"
   # host_scan: the keeper's pass with a question: every channel through its own supplicant, between its own steps.
   R="$T/hs"; unit "$R" "sta0 wlan0" "$HASH"
   echo 77 > "$R/tmp/wifi_scan_ask"

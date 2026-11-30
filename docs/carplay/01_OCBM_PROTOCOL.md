@@ -832,15 +832,18 @@ first, by the session's normal teardown (as `MGMT_RESTART_WIRELESS` ends it), so
 went away; the AP comes back on its own channel and settings; the bonded phone is paged again at once by the session's
 start, its defaults unchanged. The host stays connected throughout and sees the phone's session end and start again
 through the usual messages (`CT_PROJ_MODE` to none and back, `CT_BT_PHASE`, the video's new key), as after Restart
-wireless: nothing of it is an adapter fault. CarPlay is gone for about 20 s. If the scan fails, the AP comes back all
-the same. In any other state FORCE is FRESH: it never takes down an AP a scan can run beside, and never touches the
-hotspot mode's or mode `ap`'s arrangement. FORCE is never implied: a FRESH in the BUSY_AP state still ends in `5`.
+wireless: nothing of it is an adapter fault. CarPlay is gone for about 15 to 20 s (as built: "Where it scans",
+below). If the scan fails, the AP comes back all the same. In any other state FORCE is FRESH: it never takes down an AP
+a scan can run beside, and never touches the hotspot mode's or mode `ap`'s arrangement. FORCE is never implied: a FRESH
+in the BUSY_AP state still ends in `5`.
 During a call, as far as the adapter can tell (the head unit's microphone stream to the phone open: a call from dialling
 or answering to its end, and Siri), a FORCE in the BUSY_AP state ends in `1` and nothing restarts; a call still ringing
 opens no such stream, so Carlink offers no FORCE while it shows any call.
 
-Where it scans. ocbmd runs `/script/wifi_sta.sh scan fresh|last` and reads its stdout through a pipe: the list as
-`ocbmd wpa ... list` prints it (`L`, the age as u16 LE, then the list as above) or a word, `busy`, `none` or `failed`.
+Where it scans. ocbmd runs `/script/wifi_sta.sh scan fresh|force|last` (`force call` while the head unit's
+microphone stream to the phone is open, carplayd's `uplink on`) and reads its stdout through a pipe: the list as
+`ocbmd wpa ... list` prints it (`L`, the age as u16 LE, then the list as above) or a word, `busy`, `busy_ap`, `none`
+or `failed`.
 The hotspot mode: that entry takes the seam's wlan lock (busy when it is held) and asks the running station keeper
 through `/tmp/wifi_scan_ask` (a number; its answer in `/tmp/wifi_scan_done`, the number and `ok`, `busy` or `failed`,
 30 s at most), which scans between its own steps, so no look, pause or join of its own meets it (a join under way
@@ -849,7 +852,21 @@ adds it to a manual scan itself), so a hotspot with its name hidden is listed. W
 alone, mode `ap`): `radio_hal.sh wifi_scan`, under the wlan lock: this unit's driver loaded if it is not (it stays
 loaded, as after a session), the station's interface (`sta0` on the IW416) up, a supplicant of its own with no network
 and a control socket of its own, one scan, its list, then that supplicant stopped and the interface down again if it
-was down.
+was down. FORCE in the BUSY_AP state, as built (30 Nov 2026; not benched): under that wlan lock, held to the end, the
+verb writes `scan` into the supervisor's restart flag (`/tmp/wireless_restart`, the one `MGMT_RESTART_WIRELESS` sets),
+which the supervisor takes within its 1 s tick and answers with the session's normal teardown (btd and carplayd
+SIGTERMed, 1 s, SIGKILL; then the AP step, which waits for this lock; then Bluetooth down); the verb waits for btd to
+be gone (0.3 s at least, 4 s at most: btd's own exit stops the carplayd it spawned and waits for it, and the teardown
+SIGKILLs carplayd before btd), takes the AP down with that step's own function, scans as above, lets the lock go; the
+teardown's AP step then finds nothing up, Bluetooth goes down, and the supervisor brings the session up as soon as the
+teardown is over (Bluetooth up, btd paging the bonded phones at once, the AP from its configuration beside it). No
+supervisor taking the flag within 5 s: `1`, the flag taken back, nothing done. From the timings in the code: the
+picture goes within about 1 s of the FORCE (the supervisor's tick); the session's daemons are gone about 1 s later; the
+AP is down for the scan's time plus about 2 s (the scan's own time, 4 to 10 s, not measured); the phone is paged again
+about 2 s after the scan (the teardown's end, then Bluetooth's DOWN/UP), and the picture comes back about 6 to 7 s
+after that page, as at a cold start (21 Nov bench: page to first frame 5.5 to 7.3 s on a clean connect). About 14 s in
+all with a 4 s scan, about 20 s with a 10 s one; a phone that answers its page late, or another bonded phone answering
+first, takes longer, as at any start.
 
 The radio during a FRESH. One radio: the scan takes it off the AP's channel (and a joined hotspot's) for each channel it
 scans, and nothing here sets how long it stays (wpa_supplicant's SCAN takes no dwell time; the driver's is its own, not
@@ -867,7 +884,12 @@ Privacy: the names go to the host in this reply and nowhere else: no log line na
 list stays in ocbmd's RAM. The box log says counts and times: `[wifi_sta] [up N] host scan of every channel: ok in 4 s`
 (the hotspot mode), `[radio_hal] [up N] wifi_scan: every channel on sta0, its own supplicant: done in 4210 ms, then as it
 was` (no hotspot), `ocbmd wpa: list: 23 networks heard` (each list), and the refusals (`host scan: busy, CarPlay
-starting`, `wifi_scan: busy, the wlan lock held`, `wifi_scan: busy, an AP holds the station's interface`).
+starting`, `wifi_scan: busy, the wlan lock held`, `wifi_scan: busy, an AP holds the station's interface`, `wifi_scan:
+busy, the CarPlay AP holds the station's interface (no link): a forced scan restarts CarPlay`, `wifi_scan: busy, a call
+(the microphone stream open): CarPlay not restarted`); a FORCE's restart: `[sup] wireless restart for a forced Wi-Fi
+scan: the session ends, and starts again once the scan is over`, then `[radio_hal] [up N] wifi_scan: forced: the
+session ended in 1420 ms, the AP down for 5230 ms, CarPlay restarting` (from the restart asked to the session's
+daemons gone; from the AP's teardown to the scan's end, the lock let go: the session's start raises it again).
 
 Example (the test vector in ocbmd's `scan.rs`): LAST answered with two networks, the list 3 s old: `Example Net` on
 channel 6 at -40 dBm, WPA2-PSK, the hotspot the link holds; and the 4 bytes `43 61 66 e9` (not UTF-8) on 36 at -71 dBm,
