@@ -695,8 +695,18 @@ their description is in git (this document at d100800).
   which its own `connected` ends (round 3b: the 28 Nov bench said `no answer to the key handshake (+421 ms, now
   COMPLETED)` before `connected`). Within a minute each line comes once, then one line with the repeats (`again in the
   last 60 s: authenticating freq=2437 x5, no answer to the authentication x5`); the hotspot not found after a scan is
-  left out (the looks say that). It ends with its supplicant (TERMINATING, or no PONG after 10 s of silence) and
-  starts again with the next. By hand, `ocbmd wpa sta0 events 60` prints the same for 60 s. Being an `ocbmd` process
+  left out (the looks say that). How a join ended (30 Nov 2026): a disconnect the hotspot sent (not locally generated)
+  reads `the hotspot ended the join (reason N)`, N the 802.11 reason code of its deauthentication or disassociation;
+  the key handshake failing after its third message came and opened with the key (the supplicant's failed PTK install,
+  `WPA: Failed to set PTK to the driver`, which follows only a third message the right key opened) reads `the hotspot
+  ended the join after the key handshake (the key is right)`, and the supplicant's `reason=WRONG_KEY` for that join
+  gets `(not the key: the hotspot ended the join)`; with no third message the key is in doubt and the line stays
+  `4-way handshake failed (the key?)`. That morning's bench had the phone's hotspot deauthenticating the station 12-45
+  ms after the fourth message, before the key was set, and the old line sent the diagnosis to the password. Three such
+  ends in a row, the key right (a key that failed or timed out, or a join that held a minute, starts the count over),
+  say once `the hotspot keeps ending the join (3 in a row): turn it off and on`. It ends with its supplicant
+  (TERMINATING, or no PONG after 10 s of silence) and starts again with the next. By hand, `ocbmd wpa sta0 events 60`
+  prints the same for 60 s. Being an `ocbmd` process
   that lives all along, `pidof ocbmd` counts it: ocbm_boot.sh's failover watchdog (`pgrep -f /usr/sbin/ocbmd`, as the
   respawn wrapper), the supervisor's L2 check (the full path) and the trial self-test (an ` wpa ` command line left
   out) look for the daemon without it; the supervisor's `pkill -x ocbmd` ends it, and the keeper starts it again.
@@ -797,7 +807,9 @@ their description is in git (this document at d100800).
   - *The rest of the candidates, and their lines* (the monitor's beside dmesg): the answer taken and the association not
     answered (`trying freq=2437 (+N ms)` then `no answer to the association ...`, `assoc-reject status_code=N`; dmesg
     `bss_start Fails`, `Failed to connect`); the phone refusing (`auth-reject ... status_code=N`, 17: too many
-    clients); the key (`associated` then `the key handshake timed out` or `4-way handshake failed (the key?)`); the
+    clients); the key (`associated` then `the key handshake timed out` or `4-way handshake failed (the key?)`), or
+    the hotspot ending a join the key opened (`the hotspot ended the join after the key handshake (the key is right)`,
+    `the hotspot ended the join (reason 3)` once joined, above); the
     driver refusing the step (`the driver refused the authentication`; dmesg `pending auth on going`, `Fail to
     configure remain on channel`, `bssid not found in scan list`: moal's own scan table lacks the network); a new
     device to the phone at each start (`the station's own address: new since its last start`); the back-off
