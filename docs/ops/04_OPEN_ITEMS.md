@@ -859,7 +859,9 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   suggests its loop did not wait in that read). The
   update package needs room
   for the supplicant again (round 1: 3,880 KB of a final adapter's 3,900; round 2, without it: 3,447; this round's
-  figure in the hand-off notes). A newer driver (the plan's option 2) was judged a no-go on 27 Nov.
+  figure in the hand-off notes; 30 Nov, MGMT_WIFI_SCAN: 3,900 exactly, and the owner raised the planning estimate to
+  3,950, `ccpa/installer/update_budget`, whose note has the measured margins). A newer driver (the plan's option 2) was
+  judged a no-go on 27 Nov.
 
 - **An inbound RCS `'sync'` obliges a `'rply'`; the box logs and does not send one — BLOCKED, not
   merely unstarted.** `_controlServer_sendResponseInternal` writes `messageType = 0` while the
