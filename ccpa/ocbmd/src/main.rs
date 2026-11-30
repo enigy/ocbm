@@ -3834,6 +3834,8 @@ impl Daemon {
                     // Not a replacement, but a HELLO all the same while a session is live: the same host
                     // rebuilt its link and lost its A/V keys with it. The SUBSCRIBE that follows re-keys.
                     self.host_reattached = self.present && self.subscribed && !self.host_replaced;
+                    // A USB-only start stays one while this host is there, silent or not, until its CT_STOP.
+                    self.wifi.back = None;
                     // Optional host label after the nonce. Additive and length-tolerant in both
                     // directions: an older host sends nothing and is unchanged, and an older box
                     // ignores the extra bytes exactly as this one used to.
@@ -3981,6 +3983,7 @@ impl Daemon {
                     self.subscribed = true;
                     self.last_hb = Some(Instant::now());
                     self.hb_unsub_nudged_at = None; // the unsubscribed-heartbeat nudge is spent
+                    self.wifi.back = None; // a host with no HELLO here holds a USB-only start as one with it does
                     // FRESH-SESSION A/V RESYNC (2026-09-03). CT_HELLO clears these already; a SUBSCRIBE
                     // that did NOT follow a HELLO (a host re-arming over an attach that is still up)
                     // would otherwise hand the receiver the PREVIOUS session's queued tail — a partial
@@ -4187,6 +4190,9 @@ impl Daemon {
                     // Wi-Fi mode: the host has left, so another may take the box at once (wifi.rs, one host at a time).
                     if self.wifi.on {
                         self.release_box("it sent CT_STOP");
+                    } else if self.wifi.conf.is_some() {
+                        // A USB-only start: back to Wi-Fi hosts once USB is quiet (Daemon::back_at).
+                        self.wifi.back = Some(Instant::now());
                     }
                 } else if pl.first() == Some(&p::CT_RADIO) {
                     // App-commanded mid-session radio kill switch (docs/carplay/04_CAPABILITIES_AND_CONFIG.md radio gating). Actuation
@@ -4572,6 +4578,39 @@ impl Daemon {
             clear_session_state_for_exit(INSTALL_MODE_FILE, start_install_finish);
             std::process::exit(0);
         }
+        // A USB-only start whose USB host has left and USB is quiet: Wi-Fi hosts again, from ocbmd's next start.
+        let at = self.back_at();
+        if let Some(t) = at.filter(|t| now >= *t) {
+            let quiet = now.saturating_duration_since(t) + wifi::HOLD_SILENCE;
+            eprintln!("[ocbmd] wifi: USB host quiet for {} s: back to Wi-Fi hosts", quiet.as_secs());
+            self.wifi.back = None;
+            if cfg!(test) {
+                return; // the tests stop at the decision: the exit is the process's
+            }
+            clear_session_state_for_exit(INSTALL_MODE_FILE, start_install_finish);
+            std::process::exit(0);
+        }
+        // Where the driver keeps a read of the device until the host writes, the loop may sleep in that read past `at`:
+        // an alarm a second after it ends the read (EINTR), and this tick runs. Set again when a frame moves `at`, and
+        // cancelled once a host's HELLO or session comes, so it never lands in a session's reads.
+        if at != self.wifi.wake {
+            self.wifi.wake = at;
+            if !cfg!(test) {
+                quiet_alarm(at.map_or(0, |t| t.saturating_duration_since(now).as_secs() as u32 + 1));
+            }
+        }
+    }
+
+    /// A USB-only start with a link stored (wifi::Side::back: from the start until a host's HELLO or SUBSCRIBE, and
+    /// from that host's CT_STOP): when it goes back to Wi-Fi hosts, wifi::HOLD_SILENCE after the later of that moment
+    /// and USB's last frame. None while a host's session is up (presence, or its re-arm pending), in Wi-Fi mode, or
+    /// with no link.
+    fn back_at(&self) -> Option<Instant> {
+        let since = self.wifi.back.filter(|_| !self.wifi.on && self.wifi.conf.is_some())?;
+        if self.present || self.rearm_deadline.is_some() {
+            return None;
+        }
+        Some(self.last_frame.map_or(since, |t| t.max(since)) + wifi::HOLD_SILENCE)
     }
 
     /// Apply the link as stored: start or stop taking Wi-Fi hosts, hand the listener a new key, restart the station
@@ -5083,7 +5122,7 @@ fn start_acc_reader(
 /// sends HELLOs for (500 ms apart for 15 s), so a read the driver will not complete is replaced while a host asks.
 const USB_REARM: Duration = Duration::from_secs(10);
 /// The re-arm's signal. Nothing in or around ocbmd sends it; its handler does nothing and is installed without
-/// SA_RESTART, so a read it lands in returns EINTR.
+/// SA_RESTART, so a read it lands in returns EINTR. SIGALRM gets the same handler: a USB-only start's [`quiet_alarm`].
 const REARM_SIGNAL: libc::c_int = libc::SIGUSR2;
 
 extern "C" fn rearm_noop(_: libc::c_int) {}
@@ -5096,9 +5135,20 @@ fn rearm_signal_install() {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = rearm_noop as extern "C" fn(libc::c_int) as libc::sighandler_t;
             libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(REARM_SIGNAL, &sa, std::ptr::null_mut());
+            for sig in [REARM_SIGNAL, libc::SIGALRM] {
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
         }
     });
+}
+
+/// A USB-only start's wake (Daemon::wifi_tick): SIGALRM `secs` from now, 0 none. The loop's own read of the device
+/// waits for the host on a driver like the dev adapter's (docs/carplay/00_ARCHITECTURE.md); the signal ends it, as the
+/// re-arm ends the reader-only start's. Set only while USB's host is away, so it never lands in a session's reads.
+fn quiet_alarm(secs: u32) {
+    rearm_signal_install();
+    // SAFETY: alarm(2) takes a count; the handler above is installed first (SIGALRM's default ends the process).
+    unsafe { libc::alarm(secs) };
 }
 
 /// End the read the reader-only start's USB reader is parked in: it opens the device afresh ([`usb_listen`]). A signal
@@ -5493,7 +5543,11 @@ fn main() {
     let link_conf = wifi::read_link_conf(wifi::LINK_FILE);
     let wifi_mode = link_conf.is_some() && !usb_once;
     if usb_once && link_conf.is_some() {
-        eprintln!("[ocbmd] wifi: this start is USB only (a USB host took the box on a driver that serializes reads and writes)");
+        eprintln!(
+            "[ocbmd] wifi: this start is USB only (a USB host took the box on a driver that serializes reads and \
+             writes); Wi-Fi hosts again once its USB host has left (CT_STOP) and USB is quiet {} s",
+            wifi::HOLD_SILENCE.as_secs()
+        );
     }
     let (heard, answered) = host_frames_on_record();
     // M3: offered only on an adapter with no link, never used (setup.rs), whose boot no host has spoken in yet.
@@ -5550,6 +5604,13 @@ fn main() {
     let mut wifi_side = wifi::Side::off();
     wifi_side.conf = link_conf.clone();
     wifi_side.usb_direct = usb_reader_only;
+    // A USB-only start: the USB host that took the box is away until its HELLO or SUBSCRIBE (Daemon::back_at), and the
+    // alarm is set before the loop's first read of the device, which may wait for that host.
+    wifi_side.back = (usb_once && link_conf.is_some()).then(Instant::now);
+    if let Some(t) = wifi_side.back {
+        wifi_side.wake = Some(t + wifi::HOLD_SILENCE);
+        quiet_alarm(wifi::HOLD_SILENCE.as_secs() as u32 + 1);
+    }
     if wifi_mode {
         wifi_side.resume_trial(Instant::now()); // a band change on trial from before this start: its whole time again
     }
@@ -5797,6 +5858,7 @@ fn main() {
             || !d.wifi.links.is_empty()
             || d.setup.active()
             || matches!(d.setup.phase, setup::Phase::Waiting(_))
+            || d.wifi.back.is_some()
         {
             500
         } else {
@@ -6084,7 +6146,13 @@ fn main() {
         if d.setup.active() || matches!(d.setup.phase, setup::Phase::Waiting(_)) {
             d.setup_tick(Instant::now());
         }
-        if d.wifi.on || d.wifi.pending.is_some() || !d.wifi.links.is_empty() || d.wifi.restart_when_idle {
+        if d.wifi.on
+            || d.wifi.pending.is_some()
+            || !d.wifi.links.is_empty()
+            || d.wifi.restart_when_idle
+            || d.wifi.back.is_some()
+            || d.wifi.wake.is_some()
+        {
             d.wifi_tick(Instant::now(), direct_io);
         }
         // The reader-only start's USB read, issued afresh every USB_REARM (start_acc_reader): USB's only ear there.
@@ -8255,7 +8323,7 @@ mod tests {
         d.wifi_apply(came, before, at, false);
         let ap_flag = |d: &Daemon| d.wifi.shared.as_ref().map(|s| s.ap.load(std::sync::atomic::Ordering::Acquire));
         assert!(d.wifi.on && ap_flag(&d) == Some(false) && !d.wifi.apk.restart, "listening on the station's network; no AP kept");
-        assert_eq!(d.wifi.info(), format!("{{\"mode\":\"hotspot\",\"state\":\"joining\",\"channel\":0,\"ap_channel\":{}}}", wifi::ap_channel(&wifi::ap_conf_text(wifi::AP_SESSION_CONF, wifi::HOSTAPD_CONF))));
+        assert_eq!(d.wifi.info(), format!("{{\"mode\":\"hotspot\",\"state\":\"joining\",\"channel\":0,\"ap_channel\":{},\"usb_only\":false}}", wifi::ap_channel(&wifi::ap_conf_text(wifi::AP_SESSION_CONF, wifi::HOSTAPD_CONF))));
         d.handle_mgmt(&unhex(&format!("0e01{}0000", "11".repeat(32))));
         assert_eq!(acks(&mut d), vec!["820e00".to_string()], "the 36 B key-only vector: status 0");
         let c = wifi::read_link_conf(wifi::LINK_FILE).expect("stored");
@@ -8293,7 +8361,7 @@ mod tests {
         let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
         assert_eq!((c.ap, c.band_prev, c.ssid.as_str()), (Some(wifi::Band::G5), None, ""), "hotspot -> ap on 5 GHz: no trial, no hotspot");
         assert!(d.wifi.trial.is_none() && d.wifi.apk.restart && ap_flag(&d) == Some(true), "the AP to the band at once; the AP's network");
-        assert!(d.wifi.info().ends_with(",\"band_pending\":false}"), "{}", d.wifi.info());
+        assert!(d.wifi.info().ends_with(",\"band_pending\":false,\"usb_only\":false}"), "{}", d.wifi.info());
         d.wifi.apk.restart = false;
         let at2 = v2_applied(&mut d, 0x74, 0x02);
         assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().band_prev, Some(wifi::Band::G5), "5 -> 2.4 in mode ap: on trial");
@@ -8420,14 +8488,14 @@ mod tests {
         ap_mark(None);
         let mut d = td();
         v2_applied(&mut d, 0x71, 0x02);
-        assert!(d.wifi.trial.is_none() && d.wifi.info().ends_with(",\"band_pending\":false}"), "a first set-up: nothing to undo");
+        assert!(d.wifi.trial.is_none() && d.wifi.info().ends_with(",\"band_pending\":false,\"usb_only\":false}"), "a first set-up: nothing to undo");
         let at = v2_applied(&mut d, 0x71, 0x05);
         let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
         assert_eq!((c.ap, c.band_prev), (Some(wifi::Band::G5), Some(wifi::Band::G24)), "on flash: 5 GHz on trial, 2.4 kept");
         assert_eq!(d.wifi.trial, Some(at), "its time runs from the apply");
         assert!(d.wifi.apk.restart, "the AP moves to 5 GHz at once, as for any change asked");
         let info = d.wifi.info();
-        assert!(info.contains("\"ap_band\":\"5\"") && info.ends_with(",\"band_pending\":true}"), "{info}");
+        assert!(info.contains("\"ap_band\":\"5\"") && info.ends_with(",\"band_pending\":true,\"usb_only\":false}"), "{info}");
         d.wifi_tick(at + wifi::BAND_TRIAL - Duration::from_secs(1), false); // (ApKeep's look raises: no AP on the host)
         assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().ap, Some(wifi::Band::G5), "not before its time");
         d.wifi_tick(at + wifi::BAND_TRIAL, false); // (ApKeep's next look is 2 s on: `back` left for it)
@@ -8435,7 +8503,7 @@ mod tests {
         assert_eq!((c.ap, c.band_prev, c.key.0), (Some(wifi::Band::G24), None, [0x71; 32]), "back to 2.4 GHz on flash, the key kept");
         assert!(d.wifi.trial.is_none() && d.wifi.apk.back, "done once; the AP to move by the rule for another band's AP");
         let info = d.wifi.info();
-        assert!(info.contains("\"ap_band\":\"2.4\"") && info.ends_with(",\"band_pending\":false}"), "{info}");
+        assert!(info.contains("\"ap_band\":\"2.4\"") && info.ends_with(",\"band_pending\":false,\"usb_only\":false}"), "{info}");
         d.wifi.stop();
         let _ = std::fs::remove_file(wifi::LINK_FILE);
         let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
@@ -8465,7 +8533,7 @@ mod tests {
         d.wifi_band_heard();
         let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
         assert_eq!((c.ap, c.band_prev), (Some(wifi::Band::G5), None), "the AP on 5 GHz: kept, 2.4 forgotten on flash");
-        assert!(d.wifi.trial.is_none() && d.wifi.info().ends_with(",\"band_pending\":false}"));
+        assert!(d.wifi.trial.is_none() && d.wifi.info().ends_with(",\"band_pending\":false,\"usb_only\":false}"));
         d.wifi_tick(at + wifi::BAND_TRIAL, false);
         assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().ap, Some(wifi::Band::G5), "nothing goes back");
         // Kept, then 2.4 GHz again: on trial back to 5. The band before asked again by the host ends that trial.
@@ -8971,7 +9039,7 @@ mod tests {
         wifi::store(Some(&on_trial), wifi::LINK_FILE).unwrap();
         let mut d = td();
         d.wifi_apply(Some(Via::Usb), Some(c.clone()), Instant::now(), true);
-        assert!(d.wifi.trial.is_none() && d.wifi.info().ends_with(",\"band_pending\":true}"), "on flash, not run here");
+        assert!(d.wifi.trial.is_none() && d.wifi.info().ends_with(",\"band_pending\":true,\"usb_only\":true}"), "on flash, not run here");
         wifi::store(Some(&c), wifi::LINK_FILE).unwrap();
         let mut d = td();
         d.wifi.usb_direct = true;
@@ -9122,6 +9190,117 @@ mod tests {
         );
         assert!(wifi::take_usb_once());
         reader_ends_with_its_pipe(from_host, reader);
+    }
+
+    // ---- 30 Nov 2026: a USB-only start goes back to Wi-Fi hosts once its USB host has left --------------------------
+
+    /// A USB-only start's daemon (main: a USB host took the box on a serializing driver, a link stored): no Wi-Fi side,
+    /// and its USB host away from `t` until its HELLO or SUBSCRIBE (wifi::Side::back).
+    fn td_usb_only(t: Instant) -> Daemon {
+        let mut d = td();
+        d.wifi.conf = Some(wifi::LinkConf::on_ap(ocbm_link::LinkKey([0x52; 32]), wifi::Band::G24, None));
+        d.wifi.back = Some(t);
+        d
+    }
+
+    /// The truck, 30 Nov: Carlink fell back to USB, the adapter went USB only, Carlink's CT_STOP left it there ("14 s
+    /// of silence", no restart) and every Wi-Fi try was refused for the rest of the boot. Now: once its USB host has
+    /// said CT_STOP, HOLD_SILENCE with no USB frame (a frame after it starts the time again) and no host's session
+    /// takes the box back to Wi-Fi hosts; a start whose USB host never spoke goes back as well. The alarm that ends a
+    /// read the driver keeps follows the time (here its field: the tests send no signal).
+    #[test]
+    fn a_usb_only_start_goes_back_to_wifi_hosts_once_its_usb_host_has_left_and_usb_is_quiet() {
+        let _flag = presence_flag_lock();
+        let t0 = Instant::now();
+        let mut d = td_usb_only(t0);
+        assert_eq!(d.back_at(), Some(t0 + wifi::HOLD_SILENCE), "no host yet: from the start");
+        d.wifi_tick(t0 + wifi::HOLD_SILENCE - Duration::from_millis(1), true);
+        assert!(d.wifi.back.is_some(), "not before");
+        assert_eq!(d.wifi.wake, Some(t0 + wifi::HOLD_SILENCE), "the alarm set for it");
+        d.wifi_tick(t0 + wifi::HOLD_SILENCE, true);
+        assert!(d.wifi.back.is_none(), "back to Wi-Fi hosts (the tests stop at the decision)");
+        // A host's session, then its CT_STOP.
+        let mut d = td_usb_only(Instant::now());
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x0700_0001, b""), Instant::now());
+        subscribe(&mut d, b"cfg: usb\n");
+        assert!(d.present && d.back_at().is_none());
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        let stop = d.wifi.back.expect("its CT_STOP: away from now");
+        assert!(!d.present && d.back_at() == Some(stop + wifi::HOLD_SILENCE));
+        d.wifi_tick(stop + Duration::from_secs(1), true);
+        assert_eq!(d.wifi.wake, Some(stop + wifi::HOLD_SILENCE));
+        // A USB frame after it (a late beat): the quiet time runs from it.
+        d.last_frame = Some(stop + Duration::from_secs(5));
+        d.wifi_tick(stop + Duration::from_secs(14), true);
+        assert!(d.wifi.back.is_some() && d.wifi.wake == Some(stop + Duration::from_secs(15)), "the alarm moved with it");
+        d.wifi_tick(stop + Duration::from_secs(15), true);
+        assert!(d.wifi.back.is_none(), "back");
+        let _ = std::fs::remove_file(CARPLAY_CFG_FILE);
+    }
+
+    /// Never while a USB host is there: from its HELLO (or SUBSCRIBE) the start stays USB only, session or not, silent
+    /// or not (heartbeats are frames; a silence past the grace is the heartbeat watchdog's, and its host GONE sends
+    /// nothing back), until its CT_STOP; nor while a session's re-arm is pending; never in Wi-Fi mode or with no link.
+    /// The alarm is cancelled at the HELLO, so it never lands in a session's reads.
+    #[test]
+    fn a_usb_host_that_is_there_keeps_a_usb_only_start_whatever_its_silence() {
+        let _flag = presence_flag_lock();
+        let t0 = Instant::now();
+        let mut d = td_usb_only(t0);
+        d.wifi_tick(t0, true);
+        assert!(d.wifi.wake.is_some());
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x0700_0002, b""), t0);
+        assert!(d.wifi.back.is_none() && d.back_at().is_none(), "a HELLO: USB holds this start");
+        d.wifi_tick(t0, true);
+        assert_eq!(d.wifi.wake, None, "the alarm cancelled");
+        d.wifi_tick(t0 + Duration::from_secs(3600), true);
+        assert!(d.wifi.back.is_none(), "a host that spoke and went silent (a console, `ocbm-host info`): no restart");
+        subscribe(&mut d, b"cfg: usb\n");
+        d.go_idle(true); // its heartbeats stopped past the grace
+        d.wifi_tick(t0 + Duration::from_secs(3600), true);
+        assert!(d.wifi.back.is_none() && !d.present, "the watchdog's GONE sends nothing back");
+        // Its CT_STOP, then a host's SUBSCRIBE with no HELLO (one subscribed to the ocbmd before, heartbeating on): it
+        // is there as one with a HELLO is.
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(d.wifi.back.is_some());
+        subscribe(&mut d, b"cfg: usb\n");
+        assert!(d.present && d.wifi.back.is_none() && d.back_at().is_none(), "a session: never");
+        // A session up, or its re-arm pending: never, whatever the time says.
+        d.wifi.back = Some(t0);
+        assert_eq!(d.back_at(), None, "presence");
+        d.present = false;
+        d.rearm_deadline = Some(t0);
+        assert_eq!(d.back_at(), None, "a re-arm pending");
+        d.rearm_deadline = None;
+        assert!(d.back_at().is_some());
+        // Wi-Fi mode, or no link: a CT_STOP sends nothing back.
+        let mut d = td_wifi();
+        d.wifi.conf = Some(wifi::LinkConf::on_ap(ocbm_link::LinkKey([0x52; 32]), wifi::Band::G24, None));
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(d.wifi.back.is_none() && d.back_at().is_none(), "Wi-Fi mode");
+        d.wifi.on = false;
+        d.wifi.conf = None;
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(d.wifi.back.is_none(), "no link: the USB daemon of 2.7.1");
+        d.wifi.back = Some(t0);
+        assert_eq!(d.back_at(), None, "  and nothing to go back to");
+        let _ = std::fs::remove_file(CARPLAY_CFG_FILE);
+    }
+
+    /// MGMT_INFO's `wifi_link` says which: `usb_only` last, true in a USB-only start, false in Wi-Fi mode, and no such
+    /// key with no link (round 1's object, byte for byte).
+    #[test]
+    fn mgmt_info_says_usb_only_with_a_link_and_nothing_without_one() {
+        let mut d = td_usb_only(Instant::now());
+        assert!(d.wifi.info().ends_with(",\"band_pending\":false,\"usb_only\":true}"), "{}", d.wifi.info());
+        assert!(d.box_info_json().contains(",\"usb_only\":true}}"), "the last key of the last object");
+        d.wifi.conf = Some(wifi::LinkConf::on_hotspot(ocbm_link::LinkKey([0x52; 32]), "net", &"cd".repeat(32)));
+        assert!(d.wifi.info().starts_with("{\"mode\":\"hotspot\"") && d.wifi.info().ends_with(",\"usb_only\":true}"));
+        d.wifi.on = true;
+        assert!(d.wifi.info().ends_with(",\"usb_only\":false}"), "Wi-Fi mode: {}", d.wifi.info());
+        d.wifi.on = false;
+        d.wifi.conf = None;
+        assert!(d.wifi.info().starts_with("{\"mode\":\"off\"") && !d.wifi.info().contains("usb_only"), "{}", d.wifi.info());
     }
 
     /// The set-up code's digits as the armed btd would read them, None with no file.

@@ -1353,6 +1353,12 @@ pub struct Side {
     pub pending: Option<(Instant, Option<Via>, Option<LinkConf>)>,
     /// Restart ocbmd as soon as no host holds the box and no session is up.
     pub restart_when_idle: bool,
+    /// A USB-only start with a link stored (30 Nov 2026): since when USB's host has been away, from the start or its
+    /// CT_STOP; None from a host's HELLO or SUBSCRIBE until its CT_STOP. [`HOLD_SILENCE`] on from the later of this and
+    /// USB's last frame, with no host's session up, ocbmd starts again taking Wi-Fi hosts (main.rs `Daemon::back_at`).
+    pub back: Option<Instant>,
+    /// When the alarm that ends a read of the device the driver keeps until the host writes is set for (`back_at`).
+    pub wake: Option<Instant>,
     /// The link as stored.
     pub conf: Option<LinkConf>,
     /// Mode `ap`: the AP kept up for the head unit.
@@ -1390,6 +1396,8 @@ impl Side {
             usb_gone: false,
             pending: None,
             restart_when_idle: false,
+            back: None,
+            wake: None,
             conf: None,
             apk: ApKeep::default(),
             trial: None,
@@ -1448,15 +1456,22 @@ impl Side {
         self.links.iter().position(|l| l.id == id)
     }
 
-    /// MGMT_INFO's `"wifi_link"` object.
+    /// MGMT_INFO's `"wifi_link"` object. With a link stored its last key is `usb_only` (30 Nov 2026): true while this
+    /// start of ocbmd takes no Wi-Fi host (a USB-only start, a link set up over USB on a driver that serializes reads
+    /// and writes, a listener that could not start). No link: no such key, round 1's object as it was.
     pub fn info(&self) -> String {
         let ap = ap_channel(&ap_conf_text(AP_SESSION_CONF, HOSTAPD_CONF));
         let listening = self.shared.as_ref().is_some_and(|s| s.bound().is_some());
         let linked = matches!(self.via, Some(Via::Wifi(_)));
-        match self.conf.as_ref().and_then(|c| c.ap.map(|b| (b, c.band_prev.is_some()))) {
+        let mut j = match self.conf.as_ref().and_then(|c| c.ap.map(|b| (b, c.band_prev.is_some()))) {
             Some((b, pending)) => ap_info_json(b, linked, listening, ap, pending),
             None => info_json(self.conf.is_some(), linked, read_sta(STA_STATE).as_ref(), listening, ap),
+        };
+        if self.conf.is_some() {
+            j.pop(); // the object's closing brace
+            j.push_str(if self.on { ",\"usb_only\":false}" } else { ",\"usb_only\":true}" });
         }
+        j
     }
 }
 
