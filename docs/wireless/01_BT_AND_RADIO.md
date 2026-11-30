@@ -180,11 +180,17 @@ rewrite; an unknown SDIO id refuses both lines.
 
 #### `ccpa/rootfs/script/radio_hal.sh` — the seam
 
-Verbs `probe | status | wifi_ap_on | wifi_ap_off | wifi_ap_prep | bt_on | bt_off | preload`.
+Verbs `probe | status | wifi_ap_on | wifi_ap_rescue | wifi_ap_off | wifi_ap_prep | wifi_ap_restart | wifi_sta_up |
+setup_ap_on | setup_ap_off | bt_on | bt_off | preload`.
 Exit `0` converged now · `1` ran and failed · `2` already converged · `3` unsupported on this
 unit. Single-flight `mkdir` locks per subsystem; state published atomically to
 `/tmp/.radio_wlan_state` and `/tmp/.radio_bt_state`. `wifi_ap_prep` (16 Nov 2026) writes the AP's
-configuration ahead and raises nothing; the armed state below runs it.
+configuration ahead and raises nothing; the armed state below runs it. Since 29 Nov 2026 `wifi_ap_on` and
+`wifi_ap_rescue` say their outcome in the box log too, one line each (`[radio_hal] [up N] wifi_ap_on asked at up N[,
+the wlan lock taken at up N]: ` then `started, the AP serving on wlan0`, `already converged, hostapd running (pid N)`,
+`NOT started, the wlan lock busy over 30 s (held by pid N)`, `FAILED (exit 1, <detail>)` or `nothing started, no AP
+on this unit (<detail>)`), never the network's name or key; their other lines stay in `/tmp/wlan.log`. A hostapd is
+one `pidof` names by its own name, never a `ps` line (the hotspot mode's "AP a bring-up missed", below).
 
 Three contract clauses, each bought with a real failure:
 
@@ -322,7 +328,9 @@ real failure three phases before anything switched.
 > 1. `ls /script/radio_hal.sh /script/radio_detect.sh` on the target. A targeted `ocbm_push.sh` does
 >    NOT install them — its default set is `ocbmd` + `btd` — so a box can hold a
 >    supervisor that depends on files it never received.
-> 2. `cat /tmp/bt.log /tmp/wlan.log`. That is the ONLY place the failure is written.
+> 2. `cat /tmp/bt.log /tmp/wlan.log`. That is the ONLY place the failure is written. (Since 29 Nov 2026 `wifi_ap_on`
+>    also says its outcome in one box-log line, the seam above: a `[sup] radios starting` with no `wifi_ap_on asked at
+>    up` line after it is this fault's sign in a drive log.)
 >
 > Then read `CT_BOX_HEALTH` bit 0 (`BH_HCI_PRESENT`), which since 2026-08-29 means `hci0` is UP via
 > `HCIGETDEVINFO`. A health of `0x50` (`btd|rootfs-ok`) with bit 0 clear is this fault's
@@ -845,6 +853,27 @@ their description is in git (this document at d100800).
     runs (it came up before the station joined) is said once by the keeper and reported in MGMT_INFO; the next AP start
     follows. What the radio does meanwhile (refuse the association, move the uAP, time-share the two channels) is for
     the bench.
+- **The AP a bring-up missed (29 Nov 2026, the truck, build 0840dda; the fix not benched).** A cold boot with the head
+  unit attached and a hotspot stored: Bluetooth up at about 12.5 s, the phone handed the AP's configuration (hostapd.conf's
+  channel), and no AP that session: no `[radio] hostapd starting` line, `[ap-watch] ended ... AP-ENABLED not seen`
+  after 46 s, picture at 75 s after the owner's Reset Device. FOUND in the code: the supervisor's `wifi_ap_on` (asked at
+  3.86 s; the boot preload's wlan lock until 8.11 s) has one path that raises nothing under the lock, "already
+  converged", taken when `ap_running` is true, and `ap_running` asked `pgrep -x hostapd`, then `ps | grep -w hostapd`.
+  This adapter's BusyBox 1.32.1 has no standalone shell (its ash `help` lists no applets), so every applet runs as a
+  process of its own, and the keeper's `pidof hostapd`, run on each pass (one ran at 8.3 to 8.45 s), is a `ps` line
+  `pidof hostapd`. INFERRED: that line was the AP it saw; no other process then names hostapd. The verb's lines went to
+  `/tmp/wlan.log` alone, which the next bring-up emptied, and nothing raised the AP later: ocbmd's AP keeper is mode
+  `ap`'s. Now `ap_running`, radio_ap_up.sh's `ap_serving` and the supervisor's `wireless_stack_up` ask for hostapd by
+  its own name (`pidof`, `pgrep -x`); each bring-up says its outcome in the box log (the seam, above); and the AP has a
+  safety net. At each handoff (the transport flag's rising edge: btd's claim after its 0x5703, whose 0x5702 waited out
+  any bring-up holding the wlan lock) the supervisor looks once (`ap_rescue_look`: one `pgrep`). With no hostapd, no
+  bring-up whose holder lives holding the lock, and btd running (a flag a crashed session left asks nothing), it asks
+  `radio_hal.sh wifi_ap_rescue`, which looks again under the lock (mode `ap`: nothing, 3, ocbmd's keeper raises that
+  AP; an AP up: nothing, 2), brings the AP up as `wifi_ap_on` does, on the channel the phone was told (btd's: the
+  session's configuration while one is there, else hostapd.conf's), and says so: `[radio_hal] [up N] wifi_ap_rescue:
+  the phone has the AP's configuration, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up`,
+  then its outcome line. A normal start never gets that far: its hostapd runs at the look. Not covered: an AP that dies
+  within a session whose transport flag stays (no new handoff, no new look).
 
 ## The IW416's 2.4 GHz energy detect: the Wi-Fi link's 2.4 GHz fix (ADDENDUM 29, 28 Nov 2026; benched by hand only)
 
