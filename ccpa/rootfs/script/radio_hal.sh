@@ -5,7 +5,7 @@
 # path or an attach helper.
 #
 # VERBS   probe | status | wifi_ap_on | wifi_ap_rescue | wifi_ap_off | wifi_ap_prep | wifi_ap_restart | wifi_sta_up |
-#         setup_ap_on | setup_ap_off | bt_on | bt_off | preload
+#         wifi_scan | setup_ap_on | setup_ap_off | bt_on | bt_off | preload
 # EXIT    0 converged now   1 ran and failed   2 already converged   3 unsupported on this unit
 #
 # wifi_ap_prep (16 Nov 2026) writes the AP's configuration ahead, with no host here and nothing raised: the files
@@ -1012,6 +1012,39 @@ do_wifi_sta_up() {
   ifconfig "$_wsu" up 2>/dev/null
   log "wifi_sta_up: station interface $_wsu up"
   return 0
+}
+
+# MGMT_WIFI_SCAN, no hotspot (from wifi_sta.sh scan), under the wlan lock: a scan of every channel by our own
+# supplicant on the station's interface, the list (or busy|none|failed) to fd 3, then as it was. No link: busy
+# while an AP runs (it holds sta0; moal makes no station of wlan0); energy detect off with a link only.
+SCAN_T=/tmp/
+WSCAN=/var/run/wpa_scan
+scan_stop() {
+  _wsp=""; read -r _wsp 2>/dev/null <"${SCAN_T}wpa_scan.pid"
+  pid_live "$_wsp" && kill "$_wsp" && { _n=0; while [ "$_n" -lt 20 ] && pid_live "$_wsp"; do _n=$((_n+1)); sleep 0.1; done; }
+  rm -rf "${SCAN_T}wpa_scan.pid" "${SCAN_T}wpa_scan.conf" "$WSCAN"
+  [ -n "$_wsi" ] && [ $((_wsf & 1)) = 0 ] && ifconfig "$_wsi" down
+}
+do_wifi_scan() {
+  _wsi=""; _wsf=1; _f=""; sta_mode && return 4; read -r _f 2>/dev/null <"${SCAN_T}.radio_lock_wlan/pid"
+  if pid_live "$_f" || ! lock_take wlan; then log "wifi_scan: busy, the wlan lock held"; return 4; fi
+  trap 'scan_stop; rm -rf "${SCAN_T}.radio_lock_wlan"; exit 143' INT TERM HUP
+  ap_running && ! link_ap && { log "wifi_scan: busy, an AP holds the station's interface"; return 4; }
+  _wss=/usr/sbin/ocbm-wpa_supplicant
+  caps && [ "$RADIO_BACKEND" = mapped ] && [ -x "$_wss" ] || return 3
+  _wsi=$(sta_iface 2>/dev/null) || { wlan_driver_up || return 1
+    _n=0; while [ "$_n" -lt 100 ] && ! wlan_iface >/dev/null 2>&1; do _n=$((_n+1)); sleep 0.1; done
+    sta_settle && _wsi=$(sta_iface) || return 3; }
+  read -r _wsf 2>/dev/null <"/sys/class/net/$_wsi/flags"
+  ifconfig "$_wsi" up
+  [ -f "$WIFI_LINK_FILE" ] && [ -d /proc/mwlan ] && { _f=$(ocbmd edmac "$_wsi" 2>&1); [ -n "$_f" ] && log "$_f"; }
+  mkdir -p "$WSCAN"; echo "ctrl_interface=$WSCAN" >"${SCAN_T}wpa_scan.conf"; up_ms; _f=${_um:-0}
+  "$_wss" -B -P "${SCAN_T}wpa_scan.pid" -D nl80211,wext -i "$_wsi" -c "${SCAN_T}wpa_scan.conf" >/dev/null 2>&1 3>&-
+  _n=0; while [ "$_n" -lt 20 ] && [ ! -e "$WSCAN/$_wsi" ]; do _n=$((_n+1)); sleep 0.1; done
+  _r=failed; ocbmd wpa -p "$WSCAN" "$_wsi" fullscan && ocbmd wpa -p "$WSCAN" "$_wsi" list >&3 && _r=done
+  up_ms; scan_stop
+  log "wifi_scan: every channel on $_wsi, its own supplicant: $_r in $((${_um:-0} - _f)) ms, then as it was"
+  [ "$_r" = done ]
 }
 
 do_wifi_ap_off() {
@@ -2122,6 +2155,9 @@ case "$VERB" in
   # The Wi-Fi link's station (wifi_sta.sh): the WLAN driver loaded and the station's interface up, nothing else (no AP,
   # no address). Under the wlan lock, so it never meets a session's wifi_ap_on or the boot preload.
   wifi_sta_up) lock_take wlan || exit 1; do_wifi_sta_up; _r=$?; lock_drop wlan; exit $_r ;;
+  # MGMT_WIFI_SCAN (wifi_sta.sh scan): the list or a word to ocbmd's pipe (fd 3), every line to the box log.
+  wifi_scan)   exec 3>&1 >>"$BOXLOG" 2>&1; do_wifi_scan; _r=$?; lock_is_mine wlan && lock_drop wlan
+               case $_r in 0) ;; 3) echo none >&3 ;; 4) echo busy >&3 ;; *) echo failed >&3 ;; esac; exit $_r ;;
   # M3's set-up network (ocbmd src/setup.rs), under the wlan lock like the CarPlay AP.
   setup_ap_on)  lock_take wlan || exit 1; do_setup_ap_on;  _r=$?; lock_drop wlan; exit $_r ;;
   setup_ap_off) lock_take wlan || exit 1; do_setup_ap_off; _r=$?; lock_drop wlan; exit $_r ;;
@@ -2130,5 +2166,5 @@ case "$VERB" in
   # earlier (do_preload, and the Wi-Fi side of a together attach), so each goes here only while it is still this one's.
   preload)     lock_take wlan || exit 1; lock_take bt || { lock_drop wlan; exit 1; }
                do_preload; _r=$?; trap - EXIT INT TERM HUP; lock_drop_own bt; lock_drop_own wlan; exit $_r ;;
-  *) echo "$LOGP usage: radio_hal.sh probe|status|wifi_ap_on|wifi_ap_rescue|wifi_ap_off|wifi_ap_prep|wifi_ap_restart|wifi_sta_up|setup_ap_on|setup_ap_off|bt_on|bt_off|preload" >&2; exit 64 ;;
+  *) echo "$LOGP usage: radio_hal.sh probe|status|wifi_ap_on|wifi_ap_rescue|wifi_ap_off|wifi_ap_prep|wifi_ap_restart|wifi_sta_up|wifi_scan|setup_ap_on|setup_ap_off|bt_on|bt_off|preload" >&2; exit 64 ;;
 esac

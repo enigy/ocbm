@@ -79,6 +79,37 @@ AP_FREQS=2412-2462,5180-5240,5745-5825   # the channels an AP may use (ap_may_us
 log() { _lu=""; read -r _lu _li 2>/dev/null <"$R/proc/uptime"; printf '%s [up %s] %s\n' "$L" "${_lu:-?}" "$*" >> "$BOXLOG"; }
 up_s() { _us=""; read -r _us _ui 2>/dev/null <"$R/proc/uptime"; echo "${_us%.*}"; }
 
+# MGMT_WIFI_SCAN (ocbmd scan.rs): "scan fresh|last" prints the list or busy|none|failed. Fresh: busy in a CarPlay start
+# (not established; a phone's Bluetooth phase or AP handoff, or presence raised under START_QUIET ago). With a hotspot,
+# last lists this keeper's supplicant; fresh takes the wlan lock, asks host_scan, lists what it heard.
+SCAN_ASK=$R/tmp/wifi_scan_ask; SCAN_DONE=$R/tmp/wifi_scan_done
+if [ "${1:-}" = scan ]; then
+  _sh= _sb= _st= _sp= _sa= _sd= _sw= _si= _ss= _sk= _so=0
+  if [ "${2:-}" != last ]; then
+    read -r _sh 2>/dev/null <"$HEALTHY"; read -r _sb 2>/dev/null <"$R/tmp/bt_phase"; read -r _sp 2>/dev/null <"$PRESENT"
+    read -r _st 2>/dev/null <"$R/tmp/carplay_transport"; read -r _so 2>/dev/null <"$R/tmp/host_present_uptime"
+    case "$_sh:$_sb:$_st" in 1:*) ;; *:[1-6]:*|*:wireless) _sw=1 ;; esac
+    [ "$_sh" != 1 ] && [ "$_sp" = 1 ] && [ $(($(up_s) - _so / 1000)) -lt "$START_QUIET" ] && _sw=1
+    [ -n "$_sw" ] && { log "host scan: busy, CarPlay starting"; echo busy; exit 4; }
+  fi
+  grep -q '^ssid_hex=' "$CONF" 2>/dev/null || { [ "${2:-}" = last ] && { echo none; exit 3; }; exec sh "$HAL" wifi_scan; }
+  { read -r _si; read -r _ss; } 2>/dev/null <"$STATE"; _si=${_si#iface=}
+  [ "$_ss" = state=unsupported ] && { echo none; exit 3; }
+  [ -n "$_si" ] && [ -e "$CTRL/$_si" ] || { echo busy; exit 4; }
+  if [ "${2:-}" != last ]; then
+    read -r _sk 2>/dev/null <"$LOCK/pid"
+    [ -n "$_sk" ] && kill -0 "$_sk" 2>/dev/null && mkdir "$WLAN_LOCK" 2>/dev/null || { echo busy; exit 4; }
+    echo $$ > "$WLAN_LOCK/pid"; trap 'rm -rf "$WLAN_LOCK" "$SCAN_ASK"' EXIT
+    rm -f "$SCAN_DONE"; echo $$ > "$SCAN_ASK"; _sn=0
+    while [ "$_sn" -lt 150 ] && [ ! -e "$SCAN_DONE" ]; do _sn=$((_sn + 1)); sleep 0.2; done
+    read -r _sd _sw 2>/dev/null <"$SCAN_DONE"; rm -f "$SCAN_DONE"
+    [ "$_sd $_sw" = "$$ ok" ] || { [ "$_sd $_sw" = "$$ busy" ] && { echo busy; exit 4; }; echo failed; exit 1; }
+    _sa=$((_sn / 5 + 2))
+  fi
+  ocbmd wpa -p "$CTRL" "$_si" list $_sa || { echo failed; exit 1; }
+  exit 0
+fi
+
 # ---- one instance ----------------------------------------------------------------------------------------------
 if ! mkdir "$LOCK" 2>/dev/null; then
   _holder=""; read -r _holder 2>/dev/null <"$LOCK/pid"
@@ -274,6 +305,16 @@ edmac_off() {
   [ -n "$_edo" ] && log "$_edo"
   return 0
 }
+# The entry's scan of every channel, between this keeper's steps (no look, pause or join of its own meets it): busy as
+# hostapd starts or a CarPlay start holds the station, a join first (2 passes); "<number> ok|busy|failed".
+host_scan() {
+  _hn=""; read -r _hn 2>/dev/null <"$SCAN_ASK"; _ho=busy
+  if ap_starting || { [ -z "$joined_at" ] && [ "$starting" = 1 ]; }; then :
+  elif in_join && [ "$scan_wait" -lt 2 ]; then scan_wait=$((scan_wait + 1)); return 0
+  else _hs=$(up_s); _ho=failed; ocbmd wpa -p "$CTRL" "$IF" fullscan && _ho=ok
+    log "host scan of every channel: $_ho in $(($(up_s) - _hs)) s"; fi
+  scan_wait=0; rm -f "$SCAN_ASK"; echo "$_hn $_ho" > "$SCAN_DONE.new" && mv -f "$SCAN_DONE.new" "$SCAN_DONE"
+}
 
 log "keeping the station on the hotspot set up in $CONF"
 mkdir -p "$CTRL" "$R/var/run" 2>/dev/null
@@ -281,6 +322,7 @@ WPA=""; said_tools=0; said_ap_on_sta=0; none=0; wpa_down=0; wpa_next=0; lk_n=0
 last_ch=""; last_mismatch=""; joined_at=""; down_since=$(up_s)
 paused=0; ap_since=""; last_find=0; conf_freq="x"; wstate=""; last_ws=""; ws_said=0; ev_next=0; held_said=-300
 looked=0; seen_ch=""; seen_at=0; else_ch=""; else_n=0; last_plan=""; find_down=0; sta_said=0; moved=0; mv_ap=0
+starting=0; scan_wait=0
 while :; do
   # No station on this unit (below): nothing changes before the next boot.
   [ "$none" = 1 ] && { [ -n "${WIFI_STA_ONCE:-}" ] && exit 0; sleep "$TICK"; continue; }
@@ -364,6 +406,7 @@ while :; do
   st=$(cli status)
   wstate=$(echo "$st" | sed -n 's/^wpa_state=//p')
   freq=$(echo "$st" | sed -n 's/^freq=//p')
+  [ -e "$SCAN_ASK" ] && host_scan
   # The station's own address against its last start's, once (never logged): a new one, the phone sees a new device.
   if [ "$sta_said" = 0 ]; then
     _a=$(echo "$st" | sed -n 's/^address=//p'); _k=""; read -r _k 2>/dev/null <"$STA_MEMO"

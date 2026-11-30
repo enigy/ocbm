@@ -997,6 +997,52 @@ their description is in git (this document at d100800).
   countries (the EU and those that follow its harmonised standards), and this build turns it off, on both bands until
   the driver loads again, whenever a Wi-Fi link is set up. Adapters with no link keep the firmware's default.
 
+## The station's scan for the host: MGMT_WIFI_SCAN (30 Nov 2026; not benched)
+
+The owner's request of 30 Nov 2026: Carlink's hotspot set-up lists the networks the ADAPTER hears (the wire format is
+docs/carplay/01_OCBM_PROTOCOL.md, "MGMT_WIFI_SCAN"; ocbmd `src/scan.rs`). ocbmd never touches the radio for it: it runs
+`/script/wifi_sta.sh scan fresh|last` and reads the list (`ocbmd wpa <if> list`) or a word from its stdout. Nothing of
+it runs at boot or at a session's start, only when a host asks.
+
+- **The hotspot mode** (the keeper running): `last` reads the keeper's supplicant's table, no scan. `fresh` takes the
+  seam's wlan lock (busy when it is held: no AP bring-up meets the scan, and none starts until it is over), asks the
+  keeper through `/tmp/wifi_scan_ask` and waits up to 30 s for `/tmp/wifi_scan_done`. The keeper's `host_scan` scans
+  between its own steps, so no look, pause or join of its own meets it: busy while hostapd starts or while its
+  CarPlay-start pause holds the station, a join under way finished first (2 passes at most), then `ocbmd wpa <if>
+  fullscan` (one plain SCAN: every channel, the hotspot's name probed by the supplicant itself, `scan_ssid=1`; a scan
+  of its own under way waited out first). Then the list of what that scan heard (`list <age>`).
+- **No hotspot set up** (no link, the key alone, mode `ap`): `radio_hal.sh wifi_scan` under the wlan lock: the driver
+  loaded if it is not (it stays loaded), the station's interface (`sta_iface`, `sta0` on the IW416) up, OCBM's
+  supplicant started with no network on its own control socket (`/var/run/wpa_scan`, never the keeper's), `fullscan`,
+  `list`, then that supplicant stopped (2 s, as the keeper stops its own), its files gone and the interface down again
+  if it was down. Mode `ap`'s AP on `wlan0` is not touched.
+- **With no link and an AP up, busy.** The no-link AP is 2.7.1's, on `sta0`; `wlan0` is moal's uAP interface, and the
+  factory moal (437.p20, `iw416_ko.tar.gz`: its `woal_cfg80211_change_virtual_intf` and the string "Skip change virtual
+  intf type on uap", read from the module, not run) will not turn it into a station, and the adapter has no tool to add
+  an interface. So with a phone's wireless CarPlay on an adapter with no link (the first set-up's usual state) no scan
+  can run beside it without restarting the AP, which this build never does: Carlink is told busy, and LAST has only what
+  an earlier scan heard. It works with no phone on Wi-Fi, once that session ends, or with a link set up. Putting the
+  no-link AP on `wlan0` as the two modes do would lift it, and would change every no-link adapter's radio (the
+  owner's decision; not built).
+- **The CarPlay start's quiet**, the keeper's own rule (START_QUIET): no `fresh` while no session is established
+  (`/tmp/session_healthy` not 1) and a phone is in its Bluetooth phase (`/tmp/bt_phase` 1 to 6) or was handed the AP
+  (`/tmp/carplay_transport`), or `/tmp/host_present` was raised under 40 s ago (ocbmd's uptime stamp,
+  `/tmp/host_present_uptime`).
+- **What a scan does on the one radio.** It leaves the AP's channel (and a joined hotspot's) for each channel it scans;
+  wpa_supplicant's SCAN takes no dwell time and the driver's is its own (moal's `scan_chan_gap` parameter, "time gap
+  between two scans ... when connected to AP", is the stock file's default: not read). A phone's CarPlay on the AP
+  stalls, picture and audio, for up to the scan's seconds, and a Wi-Fi link over this radio (mode `ap`'s AP, or the
+  hotspot the station holds) may close after 3 s with nothing received (Carlink connects again). Whether a phone ever
+  leaves its session over it: not known. Bounded: one scan at a time, none within 10 s of the last one's end (that
+  list answers), none in a CarPlay start.
+- **Energy detect** (the section above): with a link set up the scan's own supplicant is started after `ocbmd edmac`, as
+  the keeper's is; with no link the firmware's default stays (the regulatory rule). The 25 Nov benches' scans at 2.4 GHz
+  worked with it on (the station's directed scans found the hidden hotspot on channel 6).
+- **Lines** (counts and times, never a name or an address): `[wifi_sta] [up N] host scan of every channel: ok in 4 s`,
+  `host scan: busy, CarPlay starting`; `[radio_hal] [up N] wifi_scan: every channel on sta0, its own supplicant: done in
+  4210 ms, then as it was`, `wifi_scan: busy, the wlan lock held`, `wifi_scan: busy, an AP holds the station's
+  interface`; and `ocbmd wpa: list: 23 networks heard` for each list.
+
 ## Between host sessions: armed (Bluetooth powered, invisible)
 
 **Status: built and benched 16 Nov 2026** (branch `resident-bt` merged with `carplayd-early` into a local `round2`,

@@ -387,6 +387,28 @@ pub const MGMT_SWITCH_DEVICE: u8 = 0x0D;
 /// mode) is no band change: no trial. Status 1 also when the AP is not nameable yet (try again in a moment).
 /// Only on a box with CAP_WIFI_LINK.
 pub const MGMT_WIFI_LINK: u8 = 0x0E;
+/// [MGMT_WIFI_SCAN][kind u8: WIFI_SCAN_LAST | WIFI_SCAN_FRESH] -> the networks the adapter's station hears, for the
+/// hotspot mode's set-up (the owner, 30 Nov 2026). Answered at once with
+/// [MGMT_ACK][0x0F][status WIFI_SCAN_*][age u16 LE][count u8] and `count` (at most WIFI_SCAN_MAX) entries of
+/// [name_len 1..32][name][freq u16 LE MHz][signal i8 dBm][security WIFI_SEC_*][flags WIFI_NET_*]: one per name, hidden
+/// networks left out, the strongest first; `age` = seconds since the oldest entry was heard, 0xFFFF with no list.
+/// LAST never scans; FRESH starts a scan of every channel and answers WIFI_SCAN_SCANNING, its outcome then read with
+/// LAST. Only on a box with CAP_WIFI_SCAN, never on a set-up link. docs/carplay/01_OCBM_PROTOCOL.md, "MGMT_WIFI_SCAN".
+pub const MGMT_WIFI_SCAN: u8 = 0x0F;
+pub const WIFI_SCAN_LAST: u8 = 0x00;
+pub const WIFI_SCAN_FRESH: u8 = 0x01;
+pub const WIFI_SCAN_OK: u8 = 0;
+pub const WIFI_SCAN_BUSY: u8 = 1;
+pub const WIFI_SCAN_FAILED: u8 = 2;
+pub const WIFI_SCAN_NO_RADIO: u8 = 3;
+pub const WIFI_SCAN_SCANNING: u8 = 4;
+pub const WIFI_SCAN_MAX: usize = 32;
+pub const WIFI_SEC_OPEN: u8 = 0;
+pub const WIFI_SEC_PSK: u8 = 1; // WPA2-PSK, and the WPA/WPA2 and WPA2/WPA3 mixed modes: what the station joins
+pub const WIFI_SEC_OTHER: u8 = 2; // WPA3-only, 802.1X, WEP, OWE: what it cannot
+pub const WIFI_NET_STORED: u8 = 0x01; // the hotspot the link holds
+pub const WIFI_NET_24: u8 = 0x02; // heard on 2.4 GHz
+pub const WIFI_NET_5: u8 = 0x04; // heard on 5 GHz
                                             //   Box->host:
 pub const MGMT_INFO: u8 = 0x81; // [MGMT_INFO][utf8 JSON] — identity + health + bonded-device snapshot
 pub const MGMT_ACK: u8 = 0x82; // [MGMT_ACK][verb u8][status u8] — 0 ok / 1 error, echoing the request verb
@@ -404,6 +426,7 @@ pub const CAP_INSTALL: u32 = 0x0000_0100; // box takes MGMT_INSTALL_CONFIRM / MG
 pub const CAP_UPDATE: u32 = 0x0000_0200; // box takes MGMT_UPDATE and reports "update" in MGMT_INFO
 pub const CAP_PHONE_SWITCH: u32 = 0x0000_0400; // box takes MGMT_SWITCH_DEVICE: Connect may end another phone's wireless session
 pub const CAP_WIFI_LINK: u32 = 0x0000_0800; // box takes MGMT_WIFI_LINK and reports "wifi_link" in MGMT_INFO
+pub const CAP_WIFI_SCAN: u32 = 0x0000_1000; // box takes MGMT_WIFI_SCAN: the networks its station hears
 
 // OCBM_CH_FILE sub-frame types. Host pushes one file at a time to the box so binary
 // deploys ride the reliable accessory pipe instead of corruption-prone base64-over-UART.
@@ -1169,6 +1192,37 @@ mod tests {
         assert_eq!(CMD_VIEW_AREA, 0x11);
         assert_eq!(CMD_REQUEST_UI_URL, 0x12);
         assert_eq!(CMD_VIDEO_ALLOWED, 0x13);
+    }
+
+    /// MGMT_WIFI_SCAN (30 Nov 2026) takes the next verb and the next capability bit: no verb or bit in use, and none of
+    /// the retired bits (0x02, 0x04, 0x08, 0x20). Its numbers as the protocol document pins them.
+    #[test]
+    fn mgmt_wifi_scan_takes_a_fresh_verb_and_capability_bit() {
+        let mut verbs = vec![
+            MGMT_GET_INFO, MGMT_REBOOT, MGMT_FORGET_ALL, MGMT_FORGET_DEVICE, MGMT_RESTART_WIRELESS, MGMT_ENTER_NCM,
+            MGMT_SET_POLICY, MGMT_CONNECT_DEVICE, MGMT_PAIR_WINDOW, MGMT_INSTALL_CONFIRM, MGMT_GO_STOCK, MGMT_UPDATE,
+            MGMT_SWITCH_DEVICE, MGMT_WIFI_LINK, MGMT_WIFI_SCAN, MGMT_INFO, MGMT_ACK,
+        ];
+        let n = verbs.len();
+        verbs.sort_unstable();
+        verbs.dedup();
+        assert_eq!(verbs.len(), n, "duplicate MGMT_* verb");
+        let caps = [
+            CAP_CONSOLE, CAP_FILE, CAP_PHONE_POLICY, CAP_PAIR_WINDOW, CAP_INSTALL, CAP_UPDATE, CAP_PHONE_SWITCH,
+            CAP_WIFI_LINK, CAP_WIFI_SCAN,
+        ];
+        let all = caps.iter().fold(0u32, |a, c| {
+            assert_eq!(c.count_ones(), 1);
+            assert_eq!(a & c, 0, "a capability bit used twice");
+            a | c
+        });
+        assert_eq!(all & 0x2e, 0, "a retired capability bit reused");
+        assert_eq!((MGMT_WIFI_SCAN, CAP_WIFI_SCAN, WIFI_SCAN_MAX), (0x0F, 0x1000, 32));
+        assert_eq!((WIFI_SCAN_LAST, WIFI_SCAN_FRESH), (0, 1));
+        let st = [WIFI_SCAN_OK, WIFI_SCAN_BUSY, WIFI_SCAN_FAILED, WIFI_SCAN_NO_RADIO, WIFI_SCAN_SCANNING];
+        assert_eq!(st, [0, 1, 2, 3, 4]);
+        assert_eq!([WIFI_SEC_OPEN, WIFI_SEC_PSK, WIFI_SEC_OTHER], [0, 1, 2]);
+        assert_eq!([WIFI_NET_STORED, WIFI_NET_24, WIFI_NET_5], [1, 2, 4]);
     }
 
     #[test]

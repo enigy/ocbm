@@ -27,6 +27,8 @@ hal_copy() {  # $1 root
   sed -e "s#/sys/#$1/sys/#g; s#/etc/ocbm/wifi_link#$1/etc/ocbm/wifi_link#g; s#/etc/hostapd.conf#$1/etc/hostapd.conf#g" \
       -e "s#/etc/udhcpd.conf#$1/etc/udhcpd.conf#g; s#=/tmp/#=$1/tmp/#g; s# /tmp/udhcpd_setup# $1/tmp/udhcpd_setup#g" \
       -e "s#/script/radio_ap_up.sh#$1/script/radio_ap_up.sh#g" \
+      -e "s#/var/run/wpa_scan#$1/var/run/wpa_scan#g; s#/usr/sbin/ocbm-wpa_supplicant#$1/usr/sbin/ocbm-wpa_supplicant#g" \
+      -e "s#/proc/mwlan#$1/proc/mwlan#g" \
     "$REPO/ccpa/rootfs/script/radio_hal.sh" > "$1/radio_hal.sh"
 }
 hal() {  # $1 root, $2 shell, $3 commands (the functions sourced)
@@ -182,6 +184,66 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check 'grep -qx "ap_up sta0 band=\[\] channel=\[\] AP" "$R/calls" && grep -qx "rc=0" "$R/calls"' \
     "  no link: the configuration written ahead for sta0 launched as in 2.7.1, no band, no channel to follow"
   rm -f "$R/tmp/.radio_ap_prepared" "$R/tmp/.radio_ap_link" "$R/up"
+
+  # MGMT_WIFI_SCAN with no hotspot (30 Nov 2026; wifi_sta.sh scan sends it here): one scan of every channel by a
+  # supplicant of the verb's own on the station's interface, under the wlan lock, the list to fd 3, then all as it was.
+  echo "== radio_hal.sh wifi_scan (MGMT_WIFI_SCAN, no hotspot) under $sh"
+  mkdir -p "$R/usr/sbin" "$R/var/run" "$R/proc"; rm -rf "$R/proc/mwlan"
+  cat > "$R/usr/sbin/ocbm-wpa_supplicant" <<EOF
+#!/bin/sh
+echo "supplicant \$*" >> "$R/calls"
+pf=""; i=""; c=""; while [ \$# -gt 0 ]; do [ "\$1" = -P ] && pf=\$2; [ "\$1" = -i ] && i=\$2; [ "\$1" = -c ] && c=\$2; shift; done
+cat "\$c" >> "$R/calls"; d=\$(sed -n 's/^ctrl_interface=//p' "\$c"); mkdir -p "\$d"; : > "\$d/\$i"
+( trap 'exit 0' TERM; while :; do sleep 0.1; done ) </dev/null >/dev/null 2>&1 &
+echo \$! > "\$pf"
+EOF
+  chmod 755 "$R/usr/sbin/ocbm-wpa_supplicant"
+  ws='lock_take() { echo "lock $1" >> "'"$R"'/calls"; }; caps() { RADIO_BACKEND=mapped; return 0; }; wlan_driver_up() { return 0; }
+      ifconfig() { echo "ifconfig $*" >> "'"$R"'/calls"; }; log() { echo "log $*" >> "'"$R"'/calls"; }
+      ap_running() { [ -e "'"$R"'/up" ]; }
+      ocbmd() { echo "ocbmd $*" >> "'"$R"'/calls"; case "$*" in *fullscan) [ ! -e "'"$R"'/scanfail" ] ;; *list) printf "L\003\000\000" ;; esac; }
+      exec 3>"'"$R"'/out3"; do_wifi_scan; echo "rc=$?" >> "'"$R"'/calls"'
+  aplink 5; : > "$R/up"; echo 0x1002 > "$R/sys/class/net/sta0/flags"; : > "$R/calls"; rm -f "$R/scanfail"
+  hal "$R" "$sh" "$ws"
+  check 'grep -qx "rc=0" "$R/calls" && [ "$(od -An -tx1 "$R/out3" | tr -d " \n")" = 4c030000 ]' \
+    "mode ap, its AP up on wlan0: the scan runs beside it (the station's sta0) and the list goes to fd 3"
+  check 'grep -qx "lock wlan" "$R/calls" && grep -qx "ifconfig sta0 up" "$R/calls" && grep -q "^supplicant -B -P .* -D nl80211,wext -i sta0 -c " "$R/calls"' \
+    "  under the wlan lock: sta0 up, a supplicant of its own on it"
+  check 'grep -qx "ctrl_interface=$R/var/run/wpa_scan" "$R/calls" && ! grep -q "network=" "$R/calls"' \
+    "  its own control socket (never the keeper's), no network"
+  check 'grep -q "^ocbmd wpa -p $R/var/run/wpa_scan sta0 fullscan" "$R/calls" && grep -q "^ocbmd wpa -p $R/var/run/wpa_scan sta0 list" "$R/calls"' \
+    "  every channel (fullscan), then its table listed"
+  check 'grep -qx "ifconfig sta0 down" "$R/calls" && [ ! -e "$R/tmp/wpa_scan.pid" ] && [ ! -e "$R/tmp/wpa_scan.conf" ] && [ ! -e "$R/var/run/wpa_scan" ]' \
+    "  then as it was: the supplicant stopped, its files gone, sta0 down again (it was down)"
+  check '! grep -q "ifconfig wlan0" "$R/calls" && grep -q "log wifi_scan: every channel on sta0, its own supplicant: done in" "$R/calls"' \
+    "  wlan0 (the AP) untouched; one line with the time"
+  check '! grep -q "ocbmd edmac" "$R/calls"' "  no energy detect change without the driver's /proc/mwlan"
+  mkdir -p "$R/proc/mwlan"; echo 0x1003 > "$R/sys/class/net/sta0/flags"; : > "$R/calls"
+  hal "$R" "$sh" "$ws"
+  check 'grep -qx "ocbmd edmac sta0" "$R/calls" && ! grep -qx "ifconfig sta0 down" "$R/calls"' \
+    "  a link set up and NXP's moal: energy detect off first, as the keeper does; sta0 was up: left up"
+  rm -f "$R/etc/ocbm/wifi_link"; rm -f "$R/up"; : > "$R/calls"
+  hal "$R" "$sh" "$ws"
+  check 'grep -qx "rc=0" "$R/calls" && ! grep -q "ocbmd edmac" "$R/calls"' \
+    "no link, no AP up (no phone's wireless CarPlay): the scan runs, energy detect as the firmware has it (regulatory)"
+  : > "$R/up"; : > "$R/calls"
+  hal "$R" "$sh" "$ws"
+  check 'grep -qx "rc=4" "$R/calls" && ! grep -q "^supplicant" "$R/calls" && grep -q "busy, an AP holds the station" "$R/calls"' \
+    "no link, an AP up (it holds sta0): busy, nothing started"
+  rm -f "$R/up"; : > "$R/scanfail"; : > "$R/calls"
+  hal "$R" "$sh" "$ws"
+  check 'grep -qx "rc=1" "$R/calls" && ! grep -q "sta0 list" "$R/calls" && [ ! -e "$R/tmp/wpa_scan.pid" ] && grep -q ": failed in" "$R/calls"' \
+    "  the scan failing: failed (1), no list, the supplicant stopped all the same"
+  printf 'key=%s\nssid_hex=6e6574\npsk=\n' "$KEY" > "$R/etc/ocbm/wifi_link"; rm -f "$R/scanfail"; : > "$R/calls"
+  hal "$R" "$sh" "$ws"
+  check 'grep -qx "rc=4" "$R/calls" && ! grep -q -e "^lock" -e "^supplicant" "$R/calls"' \
+    "  a hotspot set up (the keeper's station, run by hand): busy, never a second supplicant on sta0"
+  rm -f "$R/etc/ocbm/wifi_link"
+  mkdir -p "$R/tmp/.radio_lock_wlan"; echo $$ > "$R/tmp/.radio_lock_wlan/pid"; : > "$R/calls"
+  hal "$R" "$sh" "$ws"
+  check 'grep -qx "rc=4" "$R/calls" && ! grep -q "^lock" "$R/calls" && grep -q "busy, the wlan lock held" "$R/calls"' \
+    "  the wlan lock held by a live bring-up: busy at once (no 30 s wait)"
+  rm -rf "$R/tmp/.radio_lock_wlan" "$R/proc/mwlan"
 done
 # Round 3 (28 Nov 2026): the hotspot mode's station back in the seam, the AP layer and the payload; none of round 1's
 # bench levers for it (the module's words and patch, the join's switches, the keeper's debug mask and miss count).

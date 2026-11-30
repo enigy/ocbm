@@ -685,6 +685,85 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
     "bound: the address and netmask only, no default route"
   : > "$B/calls"; hook bound 192.168.43.7
   check 'grep -qx "ifconfig sta0 0.0.0.0" "$B/calls" && ! grep -q "192.168.43.7" "$B/calls"' "an address on the AP's own subnet is not taken"
+
+  # MGMT_WIFI_SCAN (30 Nov 2026; ocbmd src/scan.rs): the entry ocbmd runs (`wifi_sta.sh scan fresh|last`, its stdout
+  # ocbmd's pipe) and the keeper's own part of it (host_scan, between its steps).
+  echo "== wifi_sta.sh scan (MGMT_WIFI_SCAN) under $sh"
+  entry() {  # $1 root, then the entry's words: its stdout, and rc= its status
+    local R="$1"; shift
+    env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+      "$sh" "$KEEPER" scan "$@" 2>/dev/null; echo "rc=$?"
+  }
+  R="$T/scan"; unit "$R" "sta0 wlan0" "$HASH"; mkdir -p "$R/var/run/wpa_supplicant"
+  printf 'iface=sta0\nstate=joining\nchannel=0\n' > "$R/tmp/wifi_link_state"
+  : > "$R/var/run/wpa_supplicant/sta0"
+  check '[ "$(entry "$R" last | tr "\n" " ")" = "OK rc=0 " ] && grep -qx "wpa sta0 list" "$R/calls"' \
+    "scan last, the hotspot mode: the keeper's supplicant's table, listed (no scan, no lock)"
+  check '! grep -q fullscan "$R/calls" && [ ! -e "$R/tmp/.radio_lock_wlan" ] && [ ! -e "$R/tmp/wifi_scan_ask" ]' "  nothing asked"
+  check '[ "$(entry "$R" fresh | tr "\n" " ")" = "busy rc=4 " ] && [ ! -e "$R/tmp/wifi_scan_ask" ]' \
+    "scan fresh with no keeper running (its lock's pid): busy, nothing asked"
+  # A keeper alive (this shell, its lock's pid): the entry takes the wlan lock, asks, and lists what the scan heard.
+  mkdir -p "$R/tmp/.wifi_sta_lock"; echo $$ > "$R/tmp/.wifi_sta_lock/pid"; : > "$R/calls"
+  entry "$R" fresh > "$R/out" & ep=$!
+  n=0; while [ "$n" -lt 50 ] && [ ! -e "$R/tmp/wifi_scan_ask" ]; do n=$((n + 1)); sleep 0.1; done
+  ask=$(cat "$R/tmp/wifi_scan_ask" 2>/dev/null)
+  check '[ -n "$ask" ] && [ "$(cat "$R/tmp/.radio_lock_wlan/pid" 2>/dev/null)" = "$ask" ]' \
+    "scan fresh: the keeper asked (its number the entry's pid), the seam's wlan lock held by the entry meanwhile"
+  echo "$ask ok" > "$R/tmp/wifi_scan_done"; wait "$ep"
+  check '[ "$(tr "\n" " " < "$R/out")" = "OK rc=0 " ] && grep -q "^wpa sta0 list [0-9]" "$R/calls"' \
+    "  the keeper's ok: what that scan heard listed, no older than the wait (list <age>)"
+  check '[ ! -e "$R/tmp/.radio_lock_wlan" ] && [ ! -e "$R/tmp/wifi_scan_ask" ] && [ ! -e "$R/tmp/wifi_scan_done" ]' \
+    "  the lock, the question and the answer gone after"
+  entry "$R" fresh > "$R/out" & ep=$!
+  n=0; while [ "$n" -lt 50 ] && [ ! -e "$R/tmp/wifi_scan_ask" ]; do n=$((n + 1)); sleep 0.1; done
+  echo "$(cat "$R/tmp/wifi_scan_ask") busy" > "$R/tmp/wifi_scan_done"; wait "$ep"
+  check '[ "$(tr "\n" " " < "$R/out")" = "busy rc=4 " ] && [ ! -e "$R/tmp/.radio_lock_wlan" ]' "  the keeper's busy: busy"
+  mkdir "$R/tmp/.radio_lock_wlan"; echo $$ > "$R/tmp/.radio_lock_wlan/pid"
+  check '[ "$(entry "$R" fresh | tr "\n" " ")" = "busy rc=4 " ] && [ ! -e "$R/tmp/wifi_scan_ask" ]' \
+    "  the wlan lock held (a bring-up): busy, nothing asked"
+  rm -rf "$R/tmp/.radio_lock_wlan"
+  # The keeper's CarPlay-start quiet: not established, and a phone in its Bluetooth phase or handed the AP, or presence
+  # raised under 40 s ago (the keeper's own START_QUIET, by uptime).
+  for st in "bt_phase:3" "carplay_transport:wireless" "host_present:1"; do
+    echo "${st#*:}" > "$R/tmp/${st%%:*}"; echo 80000 > "$R/tmp/host_present_uptime"   # 20 s before the uptime's 100
+    check '[ "$(entry "$R" fresh | tr "\n" " ")" = "busy rc=4 " ] && grep -q "host scan: busy, CarPlay starting" "$R/tmp/box.log"' \
+      "  a CarPlay start ($st): busy"
+    # The session established: past the quiet, on to the keeper (none running here: busy at once, nothing about CarPlay).
+    echo 1 > "$R/tmp/session_healthy"; rm -rf "$R/tmp/.wifi_sta_lock"; : > "$R/tmp/box.log"
+    check '[ "$(entry "$R" fresh | tr "\n" " ")" = "busy rc=4 " ] && ! grep -q "CarPlay starting" "$R/tmp/box.log"' \
+      "  the same with the session established: not the quiet's busy"
+    mkdir -p "$R/tmp/.wifi_sta_lock"; echo $$ > "$R/tmp/.wifi_sta_lock/pid"
+    rm -f "$R/tmp/${st%%:*}" "$R/tmp/session_healthy" "$R/tmp/wifi_scan_ask"
+  done
+  echo 1 > "$R/tmp/host_present"; echo 50000 > "$R/tmp/host_present_uptime"; : > "$R/tmp/box.log"
+  entry "$R" fresh > /dev/null & ep=$!
+  n=0; while [ "$n" -lt 50 ] && [ ! -e "$R/tmp/wifi_scan_ask" ]; do n=$((n + 1)); sleep 0.1; done
+  check '[ -e "$R/tmp/wifi_scan_ask" ] && ! grep -q "CarPlay starting" "$R/tmp/box.log"' "  presence raised 50 s ago: past the quiet, asked"
+  echo "$(cat "$R/tmp/wifi_scan_ask") failed" > "$R/tmp/wifi_scan_done"; wait "$ep"; rm -f "$R/tmp/host_present"
+  printf 'iface=\nstate=unsupported\nchannel=0\n' > "$R/tmp/wifi_link_state"
+  check '[ "$(entry "$R" fresh | tr "\n" " ")" = "none rc=3 " ]' "no station on this unit (the keeper's unsupported): none"
+  printf 'iface=sta0\nstate=joining\nchannel=0\n' > "$R/tmp/wifi_link_state"; rm -f "$R/var/run/wpa_supplicant/sta0"
+  check '[ "$(entry "$R" last | tr "\n" " ")" = "busy rc=4 " ]' "the keeper's supplicant not up (no socket): busy"
+  # No hotspot set up (mode ap here): last says none; fresh is the seam's own scan.
+  printf 'key=%s\nmode=ap\nband=5\n' "$(printf '11%.0s' $(seq 32))" > "$R/etc/ocbm/wifi_link"; : > "$R/calls"
+  check '[ "$(entry "$R" last | tr "\n" " ")" = "none rc=3 " ] && [ "$(entry "$R" fresh)" = "rc=0" ] && grep -qx "radio_hal wifi_scan" "$R/calls"' \
+    "no hotspot: last says none (ocbmd answers its own list), fresh goes to the seam (radio_hal.sh wifi_scan)"
+  # host_scan: the keeper's pass with a question: every channel through its own supplicant, between its own steps.
+  R="$T/hs"; unit "$R" "sta0 wlan0" "$HASH"
+  echo 77 > "$R/tmp/wifi_scan_ask"
+  keep "$R" "$sh"
+  check 'grep -q "^wpa sta0 fullscan" "$R/calls" && [ "$(cat "$R/tmp/wifi_scan_done")" = "77 ok" ] && [ ! -e "$R/tmp/wifi_scan_ask" ]' \
+    "host_scan: the keeper scans every channel for the host (fullscan) and answers its number, ok"
+  check 'grep -q "host scan of every channel: ok in" "$R/tmp/box.log" && ! grep -qi "example" "$R/tmp/box.log"' "  said with its time, no name"
+  R="$T/hs2"; unit "$R" "sta0 wlan0" "$HASH"; echo 78 > "$R/tmp/wifi_scan_ask"
+  echo "wpa_state=AUTHENTICATING" > "$R/wpa_status"
+  keep "$R" "$sh"
+  check '! grep -q fullscan "$R/calls" && [ ! -e "$R/tmp/wifi_scan_done" ] && [ -e "$R/tmp/wifi_scan_ask" ]' \
+    "  a join under way: not now (the next pass), nothing scanned"
+  R="$T/hs3"; unit "$R" "sta0 wlan0" "$HASH"; echo 79 > "$R/tmp/wifi_scan_ask"
+  sleep 30 & sp=$!; echo "$sp" > "$R/tmp/.radio_ap_start"
+  keep "$R" "$sh"; kill "$sp" 2>/dev/null
+  check '! grep -q fullscan "$R/calls" && [ "$(cat "$R/tmp/wifi_scan_done")" = "79 busy" ]' "  hostapd starting (the AP layer's hold): busy"
 done
 # radio_hal.sh's STA mode: which interface the AP takes, and what its teardown touches. A copy with /sys, the link file
 # and hostapd.conf moved into a scratch root, sourced for its functions (as tools/radio_ap_up_test.sh does).

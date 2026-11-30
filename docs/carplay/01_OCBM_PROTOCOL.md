@@ -767,8 +767,8 @@ its status as in `MGMT_WIFI_LINK` v2's:
   heard since ocbmd started, or not known).
 - The entries, `count` of them, at most 32, one per NETWORK NAME: the adapter collapses duplicates (a name on several
   access points or on both bands is one entry: `freq`, `signal` and `security` of its strongest sighting, `flags` from
-  all of them) and leaves hidden networks out (an empty name, or all NUL); the strongest first, equal signals by name
-  bytes ascending; the 32 strongest names when it heard more. Worst case 6 + 32 × 38 = 1222 B, one frame on either
+  all of them) and leaves hidden networks out (an empty name, or all NUL); the strongest first, equal signals in the
+  order the supplicant's table holds them; the 32 strongest names when it heard more. Worst case 6 + 32 × 38 = 1222 B, one frame on either
   transport (OCBM's payload limit is 65,536 B over USB and over the Wi-Fi link, whose OCBW records carry 64 KiB).
   - `name`: the bytes on the air, 1 to 32, not necessarily UTF-8. `MGMT_WIFI_LINK` v1 takes only a UTF-8 name (status 1
     otherwise): a name that is not can be listed, not set up.
@@ -790,28 +790,43 @@ FRESH's list however old (in ocbmd's RAM: gone when ocbmd starts again), or none
 
 FRESH starts one scan of every channel the station's driver offers on both bands (no channel list: the radar channels
 are listened to) and answers at once: `4` started (or one under way already: never two), `0` with the last FRESH's list
-when that scan ended under 10 s ago (no new scan), `1` or `3`. Its outcome: ask LAST about once a second while it says
-`4`. The scan ends within 40 s of the FRESH (most in about 10 s: not measured), and LAST then says `0` with the list that
+when that scan ended under 10 s ago (no new scan), `2` when it could not be started at all. Whether the radio lets it
+scan is the adapter's scripts' to say, a moment later: BUSY (`1`) and NO_RADIO (`3`) come as LAST's status, usually
+within half a second (as built on 30 Nov 2026; a host that takes every status from either reply needs nothing else).
+Its outcome: ask LAST about once a second while it says `4`. The scan ends within 40 s of the FRESH (most in about 10 s: not measured), and LAST then says `0` with the list that
 scan heard (its age a few seconds), or `1`, `2` or `3`. Not one delayed reply: Carlink's MGMT lane takes one request at a
 time, waits 5 s for an answer and 10 s for the line, a full scan can outlast both, and the scan itself can drop a Wi-Fi
 link (below); the lane's other long jobs (`MGMT_UPDATE`, `MGMT_WIFI_LINK`'s apply) answer at once and are followed the
 same way.
 
-BUSY, when a FRESH would meet: a CarPlay session starting (`/tmp/session_healthy` not 1 and, within the last 40 s, a
-host's or the adapter's own session raised `/tmp/host_present`, a phone moved through its Bluetooth phase
-(`/tmp/bt_phase`) or was handed the AP (`/tmp/carplay_transport`): the station keeper's own quiet); a radio bring-up
-holding the wlan lock (an AP's start, the boot preload, the set-up network's); with no hotspot set up, an AP on the
-station's interface (an adapter with no link runs its AP there: a phone's wireless CarPlay, or the set-up network); in
-the hotspot mode, hostapd starting, the keeper's pause for a CarPlay start, or the keeper's supplicant not up.
+BUSY, when a FRESH would meet: a CarPlay session starting (`/tmp/session_healthy` not 1, and a phone in its Bluetooth
+phase (`/tmp/bt_phase` 1 to 6) or handed the AP (`/tmp/carplay_transport`), or a host's or the adapter's own session
+raised `/tmp/host_present` under 40 s ago, by the uptime ocbmd stamped then: the station keeper's own quiet); a radio
+bring-up holding the wlan lock (an AP's start, the boot preload, the set-up network's); with no hotspot set up, an AP on
+the station's interface; in the hotspot mode, hostapd starting, the keeper's pause for a CarPlay start, or the keeper
+or its supplicant not up.
 
-Where it scans. The hotspot mode: the station keeper scans, asked through `/tmp/wifi_scan_ask` (a number; its answer in
-`/tmp/wifi_scan_done`, the number and `ok`, `busy` or `failed`), between its own steps, so no look, pause or join of its
-own meets it (a join under way finishes first); it also probes for the stored hotspot by name, so a hotspot with its name
-hidden is listed. With no hotspot set up (no link, the key alone, mode `ap`): `radio_hal.sh wifi_scan`, under the wlan
-lock: this unit's driver loaded if it is not (it stays loaded, as after a session), the station's interface (`sta0` on
-the IW416) up, a supplicant of its own with no network and a control socket of its own, one scan, its list, then that
-supplicant stopped and the interface down again if it was down. Either way ocbmd reads the list through a pipe from
-`ocbmd wpa ... list`.
+**With no link and a phone's wireless CarPlay on the adapter, a FRESH is BUSY for that whole session** (the first set-up's
+usual state). An adapter with no link runs its AP as 2.7.1 does, on the first wireless interface, the station's `sta0`;
+the other, `wlan0`, is the driver's uAP interface, and the IW416's factory moal (437.p20) will not make it a station:
+its `woal_cfg80211_change_virtual_intf` says "Skip change virtual intf type on uap", and nothing on the adapter can add
+an interface. So there is no station to scan with beside that AP short of restarting it (the phone's CarPlay would
+drop and come back), which this build never does. The scan works there with no phone on Wi-Fi (no AP up), once that
+session ends, or with a link set up (both modes put the AP on `wlan0`, the station on `sta0`). Moving the no-link AP to
+`wlan0` too would make it work in every state, at the cost of changing every no-link adapter's radio from 2.7.1's (the
+owner's decision; not built).
+
+Where it scans. ocbmd runs `/script/wifi_sta.sh scan fresh|last` and reads its stdout through a pipe: the list as
+`ocbmd wpa ... list` prints it (`L`, the age as u16 LE, then the list as above) or a word, `busy`, `none` or `failed`.
+The hotspot mode: that entry takes the seam's wlan lock (busy when it is held) and asks the running station keeper
+through `/tmp/wifi_scan_ask` (a number; its answer in `/tmp/wifi_scan_done`, the number and `ok`, `busy` or `failed`,
+30 s at most), which scans between its own steps, so no look, pause or join of its own meets it (a join under way
+finishes first). Its supplicant probes for the stored hotspot by name in that scan too (`scan_ssid=1`: wpa_supplicant
+adds it to a manual scan itself), so a hotspot with its name hidden is listed. With no hotspot set up (no link, the key
+alone, mode `ap`): `radio_hal.sh wifi_scan`, under the wlan lock: this unit's driver loaded if it is not (it stays
+loaded, as after a session), the station's interface (`sta0` on the IW416) up, a supplicant of its own with no network
+and a control socket of its own, one scan, its list, then that supplicant stopped and the interface down again if it
+was down.
 
 The radio during a FRESH. One radio: the scan takes it off the AP's channel (and a joined hotspot's) for each channel it
 scans, and nothing here sets how long it stays (wpa_supplicant's SCAN takes no dwell time; the driver's is its own, not
@@ -825,8 +840,11 @@ keeper's does; an adapter with no link keeps the firmware's default (docs/wirele
 adapters with no link keep it). Scans at 2.4 GHz worked with it on: on the 25 Nov benches the station's directed scans
 found the hidden hotspot on channel 6, and what failed was its unicast exchange.
 
-Privacy: the names go to the host in this reply and nowhere else: no log line names one (the box log gives counts and
-timings), no file holds one; the last FRESH's list stays in ocbmd's RAM.
+Privacy: the names go to the host in this reply and nowhere else: no log line names one, no file holds one; the last
+list stays in ocbmd's RAM. The box log says counts and times: `[wifi_sta] [up N] host scan of every channel: ok in 4 s`
+(the hotspot mode), `[radio_hal] [up N] wifi_scan: every channel on sta0, its own supplicant: done in 4210 ms, then as it
+was` (no hotspot), `ocbmd wpa: list: 23 networks heard` (each list), and the refusals (`host scan: busy, CarPlay
+starting`, `wifi_scan: busy, the wlan lock held`, `wifi_scan: busy, an AP holds the station's interface`).
 
 Example (the test vector in ocbmd's `scan.rs`): LAST answered with two networks, the list 3 s old: `Example Net` on
 channel 6 at -40 dBm, WPA2-PSK, the hotspot the link holds; and the 4 bytes `43 61 66 e9` (not UTF-8) on 36 at -71 dBm,

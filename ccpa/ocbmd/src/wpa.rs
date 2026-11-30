@@ -39,10 +39,15 @@
 //! `events SECS [FILE]` (ADDENDUM 11): the supplicant's join events as they come, for SECS s (0: until it ends):
 //! [`events`]. FILE (ADDENDUM 13) keeps how many authentications in a row went unanswered, for the keeper's guard.
 //!
-//! Exit status: 0 a reply came, whatever it says (as wpa_cli), `find`'s look ended, or `events` ran; 1 no supplicant
-//! answered on `DIR/IFACE` within 10 s, the socket failed, or `find`'s scan failed or did not end (said on stderr);
-//! 2 usage. Nothing goes to stdout but the reply. Run before ocbmd's single-instance lock, as `jffs2-extract` is: it
-//! never touches the accessory, the daemon's files or its sockets.
+//! `fullscan` and `list [MAX_AGE]` (MGMT_WIFI_SCAN, 30 Nov 2026; `scan.rs`): one scan of every channel, awaited
+//! ([`fullscan`]), and the networks in the supplicant's table as that message's list ([`list`]). The station keeper's
+//! host scan and radio_hal.sh's `wifi_scan` run `fullscan`; ocbmd reads `list` through a pipe. Neither prints a name
+//! anywhere but `list`'s stdout.
+//!
+//! Exit status: 0 a reply came, whatever it says (as wpa_cli), `find`'s look ended, `events` ran, or `fullscan` /
+//! `list` did; 1 no supplicant answered on `DIR/IFACE` within 10 s, the socket failed, or a scan failed or did not end (said
+//! on stderr); 2 usage. Nothing goes to stdout but the reply. Run before ocbmd's single-instance lock, as
+//! `jffs2-extract` is: it never touches the accessory, the daemon's files or its sockets.
 
 use std::io::{Error, ErrorKind, Write};
 use std::os::unix::net::UnixDatagram;
@@ -64,6 +69,10 @@ const MAX_LEN: usize = 8192;
 const SCAN_WAIT: Duration = Duration::from_secs(10);
 /// `find`'s BSS table query: id, address, freq, level, age, name and the delimiter (wpa_ctrl.h `WPA_BSS_MASK_*`).
 const BSS_MASK: &str = "0x21287";
+/// `list`'s: id, freq, level, age, flags, name and the delimiter; no address.
+const LIST_MASK: &str = "0x21a85";
+/// `scan`: the longest wait for the end of a scan of every channel (the radar ones listened to; not measured here).
+const FULL_WAIT: Duration = Duration::from_secs(15);
 /// `find`: a sighting this many s old in the supplicant's own results answers the look with no scan; while it joins,
 /// [`JOIN_FRESH`] (its join's scan).
 const RECENT: u64 = 4;
@@ -103,16 +112,27 @@ pub fn cli(args: &[String]) -> Option<i32> {
     match words {
         [] => Some(usage()),
         // FREQS (digits, `-` and `,`), KEPT (a path); any other word is passed by (`quick`, the look's word until 11).
-        [w, a @ ..] if w == "find" && a.len() <= 3 => {
-            let freqs = a.iter().find(|w| w.starts_with(|c: char| c.is_ascii_digit())).map(String::as_str);
-            let kept = a.iter().find(|w| w.starts_with('/')).map(String::as_str);
-            Some(match find(path, iface, freqs, kept, client) {
-                Ok(seen) => {
-                    let _ = std::io::stdout().write_all(render(&seen).as_bytes());
+        // find, and MGMT_WIFI_SCAN's two (scan.rs): their output on stdout, exit 0; else the error on stderr, exit 1.
+        [w, a @ ..] if matches!((w.as_str(), a.len()), ("find", 0..=3) | ("fullscan", 0) | ("list", 0..=1)) => {
+            let r = match w.as_str() {
+                "find" => {
+                    let freqs = a.iter().find(|w| w.starts_with(|c: char| c.is_ascii_digit())).map(String::as_str);
+                    let kept = a.iter().find(|w| w.starts_with('/')).map(String::as_str);
+                    find(path, iface, freqs, kept, client).map(|seen| render(&seen).into_bytes())
+                }
+                "fullscan" => fullscan(path, iface, client).map(|()| Vec::new()),
+                _ => match a.first().map_or(Ok(u64::MAX), |v| v.parse()) {
+                    Ok(max) => list(path, iface, client, max),
+                    Err(_) => return Some(usage()),
+                },
+            };
+            Some(match r {
+                Ok(o) => {
+                    let _ = std::io::stdout().write_all(&o);
                     0
                 }
                 Err(e) => {
-                    eprintln!("ocbmd wpa: find on {dir}/{iface}: {e}");
+                    eprintln!("ocbmd wpa: {w} on {dir}/{iface}: {e}");
                     1
                 }
             })
@@ -148,7 +168,7 @@ pub fn cli(args: &[String]) -> Option<i32> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: ocbmd wpa [-p DIR] IFACE COMMAND [ARG...] | find [FREQS] [KEPT] | events SECS [FILE]");
+    eprintln!("usage: ocbmd wpa [-p DIR] IFACE COMMAND [ARG...] | find [FREQS] [KEPT] | events SECS [FILE] | fullscan | list [AGE]");
     2
 }
 
@@ -342,38 +362,78 @@ fn look(c: &mut Conn, freqs: Option<&str>, kept_file: Option<&str>, t0: Instant)
     let kept = kept_file.and_then(|p| std::fs::read_to_string(p).ok());
     let kept = kept.as_deref().map(str::trim).filter(|a| a.len() == 17);
     // The supplicant's own results first: what it heard in the last few s, or joins on, needs no scan of ours.
-    let mut joining = in_join(&c.ask("STATUS", REPLY_WAIT)?);
+    let joining = in_join(&c.ask("STATUS", REPLY_WAIT)?);
     let mut t = table(c, &ssid, kept, if joining { JOIN_FRESH } else { RECENT }, freqs)?;
     if !joining && t.seen.is_empty() {
-        // The scan's events from here on, those that came during the replies below included.
-        let mut i = c.events.len();
-        let r = c.ask(&scan_request(freqs, &ssid), REPLY_WAIT)?;
-        // FAIL-BUSY: a scan under way (its end is awaited instead), or a join begun since (the table it joins from).
-        let busy = r.starts_with(b"FAIL-BUSY");
-        if !busy && !r.starts_with(b"OK") {
-            return Err(other(&format!("scan refused ({})", String::from_utf8_lossy(&r).trim())));
-        }
-        joining = busy && in_join(&c.ask("STATUS", REPLY_WAIT)?);
-        let until = Instant::now() + SCAN_WAIT;
-        while !joining {
-            if i == c.events.len() && !c.event(until)? {
-                return Err(Error::new(ErrorKind::TimedOut, "no scan end in 10 s"));
-            }
-            let e = &c.events[i];
-            i += 1;
-            if e.starts_with("CTRL-EVENT-SCAN-FAILED") {
-                return Err(other(&format!("the scan failed ({})", mask(e).unwrap_or_default())));
-            }
-            if e.starts_with("CTRL-EVENT-SCAN-RESULTS") || (busy && join_end(e)) {
-                break;
-            }
-        }
+        let (_, joining) = scan_end(c, &scan_request(freqs, &ssid), SCAN_WAIT)?;
         t = table(c, &ssid, kept, if joining { JOIN_FRESH } else { t0.elapsed().as_secs() + 2 }, freqs)?;
     }
     if let (Some(p), Some((_, a)), false) = (kept_file, &t.named, t.kept_heard) {
         keep_addr(p, a);
     }
     Ok(t.seen)
+}
+
+/// One SCAN (`req`) and its end, awaited at most `wait`: (busy, joining). FAIL-BUSY is a scan under way, whose end is
+/// awaited instead (busy), or a join begun since (joining: nothing is awaited, the join's results are the table's).
+fn scan_end(c: &mut Conn, req: &str, wait: Duration) -> std::io::Result<(bool, bool)> {
+    // The scan's events from here on, those that came during the replies below included.
+    let mut i = c.events.len();
+    let r = c.ask(req, REPLY_WAIT)?;
+    let busy = r.starts_with(b"FAIL-BUSY");
+    if !busy && !r.starts_with(b"OK") {
+        return Err(other(&format!("scan refused ({})", String::from_utf8_lossy(&r).trim())));
+    }
+    let joining = busy && in_join(&c.ask("STATUS", REPLY_WAIT)?);
+    let until = Instant::now() + wait;
+    while !joining {
+        if i == c.events.len() && !c.event(until)? {
+            return Err(Error::new(ErrorKind::TimedOut, "no scan end in time"));
+        }
+        let e = &c.events[i];
+        i += 1;
+        if e.starts_with("CTRL-EVENT-SCAN-FAILED") {
+            return Err(other(&format!("the scan failed ({})", mask(e).unwrap_or_default())));
+        }
+        if e.starts_with("CTRL-EVENT-SCAN-RESULTS") || (busy && join_end(e)) {
+            break;
+        }
+    }
+    Ok((busy, joining))
+}
+
+/// `fullscan` (MGMT_WIFI_SCAN FRESH, scan.rs): one plain SCAN, awaited ([`FULL_WAIT`] at most): a manual scan of every
+/// channel the driver offers (wpa_supplicant 2.11, scan.c: a manual request takes no network's `scan_freq`), probing
+/// for each network with `scan_ssid=1` by name (the station keeper's hotspot, which may hide its name) and for any. A
+/// scan under way at FAIL-BUSY (the keeper's supplicant's own, perhaps of one channel) is awaited first, then ours goes
+/// once more; a join under way is an error (the keeper waits joins out before it scans). Prints nothing.
+fn fullscan(dir: &Path, iface: &str, client: &Path) -> std::io::Result<()> {
+    let mut c = Conn::open(dir, iface, client)?;
+    if !c.ask("ATTACH", REPLY_WAIT)?.starts_with(b"OK") {
+        return Err(other("the supplicant took no monitor"));
+    }
+    let mut r = scan_end(&mut c, "SCAN", FULL_WAIT);
+    if matches!(r, Ok((true, false))) {
+        r = scan_end(&mut c, "SCAN", FULL_WAIT);
+    }
+    let _ = c.ask("DETACH", Duration::from_secs(1));
+    match r? {
+        (_, true) => Err(other("a join under way")),
+        _ => Ok(()),
+    }
+}
+
+/// `list [MAX_AGE]` (MGMT_WIFI_SCAN, scan.rs): the networks in the supplicant's table heard in the last MAX_AGE s, as
+/// that message's list ([`crate::scan::encode`]; the stored hotspot is network 0's name), binary: `L`, the age (u16
+/// LE), then `[count][entries]`. On stderr, for the box log: how many networks it heard and listed (no name).
+fn list(dir: &Path, iface: &str, client: &Path, max_age: u64) -> std::io::Result<Vec<u8>> {
+    let mut c = Conn::open(dir, iface, client)?;
+    let stored = conf_ssid(&c.ask("GET_NETWORK 0 ssid", REPLY_WAIT)?);
+    let mut seen = Vec::new();
+    pages(&mut c, LIST_MASK, &mut |e| seen.extend(crate::scan::sighting(e, max_age)))?;
+    eprintln!("ocbmd wpa: list: {} networks heard", seen.len());
+    let (age, body) = crate::scan::encode(seen, stored.as_deref());
+    Ok([&[b'L'][..], &(age.min(0xFFFE) as u16).to_le_bytes(), &body].concat())
 }
 
 /// The hotspot in the BSS table: its sightings, the strongest one by name as (dBm, address), and whether the kept
@@ -385,47 +445,53 @@ struct Table {
 }
 
 /// The network's entries no older than `fresh` s on a channel of `freqs` (this radio's, when none), by its name or,
-/// the name hidden, by the `kept` address; page by page (a reply holds at most 4096 B: a page ends without `####` when
-/// more follow).
+/// the name hidden, by the `kept` address.
 fn table(c: &mut Conn, ssid: &[u8], kept: Option<&str>, fresh: u64, freqs: Option<&str>) -> std::io::Result<Table> {
     let mut t = Table { seen: Vec::new(), named: None, kept_heard: false };
+    pages(c, BSS_MASK, &mut |e| {
+        let freq: u32 = get(e, "freq").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let level: i32 = get(e, "level").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let age = get(e, "age").and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
+        let addr = get(e, "bssid").unwrap_or("");
+        let name = get(e, "ssid").map(unescape);
+        let ch = chan_of(freq);
+        let mine = kept.is_some_and(|k| k.eq_ignore_ascii_case(addr));
+        let named = name.as_deref() == Some(ssid);
+        let hidden = !named && mine && name.as_deref().is_some_and(|n: &[u8]| n.iter().all(|&b| b == 0));
+        if (named || hidden) && age <= fresh && ch != 0 && freqs.is_none_or(|f| in_freqs(freq, f)) {
+            t.kept_heard |= mine;
+            if named && t.named.as_ref().is_none_or(|(l, _)| level > *l) {
+                t.named = Some((level, addr.to_string()));
+            }
+            // The strongest first (in place: a sort's code costs flash).
+            let at = t.seen.iter().position(|s| s.1 < level).unwrap_or(t.seen.len());
+            t.seen.insert(at, (ch, level, hidden));
+        }
+    })?;
+    Ok(t)
+}
+
+/// An entry's value for `key` (its `key=value` line).
+pub(crate) fn get<'a>(e: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
+    e.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+/// The supplicant's BSS table with `mask`'s fields, page by page (a reply holds at most 4096 B: a page ends without
+/// `####` when more follow, the next from the id after its last): each entry's `key=value` lines to `each`.
+fn pages(c: &mut Conn, mask: &str, each: &mut dyn FnMut(&[(&str, &str)])) -> std::io::Result<()> {
     let mut from = 0u64;
     for _ in 0..16 {
-        let page = c.ask(&format!("BSS RANGE={from}- MASK={BSS_MASK}"), REPLY_WAIT)?;
+        let page = c.ask(&format!("BSS RANGE={from}- MASK={mask}"), REPLY_WAIT)?;
         let page = String::from_utf8_lossy(&page);
-        let (mut id, mut freq, mut level, mut age, mut name) = (None, 0u32, 0i32, u64::MAX, None);
-        let mut addr = String::new();
-        let mut last = false;
-        let mut next = None;
+        let (mut e, mut next, mut last) = (Vec::new(), None, false);
         for l in page.lines() {
             if l == "====" || l == "####" {
-                let ch = chan_of(freq);
-                let mine = kept.is_some_and(|k| k.eq_ignore_ascii_case(&addr));
-                let named = name.as_deref() == Some(ssid);
-                let hidden = !named && mine && name.as_deref().is_some_and(|n: &[u8]| n.iter().all(|&b| b == 0));
-                if (named || hidden) && age <= fresh && ch != 0 && freqs.is_none_or(|f| in_freqs(freq, f)) {
-                    t.kept_heard |= mine;
-                    if named && t.named.as_ref().is_none_or(|(l, _)| level > *l) {
-                        t.named = Some((level, addr.clone()));
-                    }
-                    // The strongest first (in place: a sort's code costs flash).
-                    let at = t.seen.iter().position(|s| s.1 < level).unwrap_or(t.seen.len());
-                    t.seen.insert(at, (ch, level, hidden));
-                }
-                next = id.map(|i: u64| i + 1);
-                (id, freq, level, age, name) = (None, 0, 0, u64::MAX, None);
-                addr.clear();
+                next = get(&e, "id").and_then(|v| v.parse::<u64>().ok()).map(|i| i + 1);
+                each(&e);
+                e.clear();
                 last = l == "####";
-            } else if let Some((k, v)) = l.split_once('=') {
-                match k {
-                    "id" => id = v.parse().ok(),
-                    "bssid" => addr = v.to_string(),
-                    "freq" => freq = v.parse().unwrap_or(0),
-                    "level" => level = v.parse().unwrap_or(0),
-                    "age" => age = v.parse().unwrap_or(u64::MAX),
-                    "ssid" => name = Some(unescape(v)),
-                    _ => {}
-                }
+            } else if let Some(kv) = l.split_once('=') {
+                e.push(kv);
             }
         }
         match next {
@@ -433,7 +499,7 @@ fn table(c: &mut Conn, ssid: &[u8], kept: Option<&str>, fresh: u64, freqs: Optio
             _ => break,
         }
     }
-    Ok(t)
+    Ok(())
 }
 
 /// `f` (MHz) within SCAN's `freq=` list: single frequencies and `a-b` ranges, comma-separated.
@@ -478,7 +544,7 @@ fn conf_ssid(r: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// An SSID as the supplicant prints it (printf_encode: `\"`, `\\`, `\e`, `\n`, `\r`, `\t`, `\xNN`) back to its bytes.
-fn unescape(s: &str) -> Vec<u8> {
+pub(crate) fn unescape(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1215,6 +1281,92 @@ mod tests {
         assert_eq!(render(&seen), "seen 0\n");
         assert!(asked[4].starts_with("SCAN ssid "), "no channels given: every channel ({})", asked[4]);
         assert_eq!(asked[5], "STATUS", "busy: a join begun meanwhile? (no: the scan under way is awaited)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in supplicant answering `n` requests with `answer` (each reply's datagrams, events first), the requests
+    /// returned.
+    fn stand_in(dir: &Path, n: usize, answer: fn(&str, usize) -> Vec<String>) -> std::thread::JoinHandle<Vec<String>> {
+        let _ = std::fs::remove_file(dir.join("sta0"));
+        let s = UnixDatagram::bind(dir.join("sta0")).unwrap();
+        std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            let mut b = [0u8; MAX_LEN];
+            while asked.len() < n {
+                let (len, from) = s.recv_from(&mut b).unwrap();
+                let to = from.as_pathname().unwrap().to_path_buf();
+                let req = String::from_utf8_lossy(&b[..len]).into_owned();
+                for d in answer(&req, asked.len()) {
+                    s.send_to(d.as_bytes(), &to).unwrap();
+                }
+                asked.push(req);
+            }
+            asked
+        })
+    }
+
+    /// MGMT_WIFI_SCAN's `fullscan`: one plain SCAN (every channel; the supplicant adds each scan_ssid network's probe
+    /// itself), awaited; a scan under way at FAIL-BUSY is awaited, then ours goes once more.
+    #[test]
+    fn fullscan_scans_every_channel_and_waits_out_a_scan_under_way() {
+        let dir = scratch("fullscan");
+        let sup = stand_in(&dir, 5, |req, i| match (req, i) {
+            ("SCAN", 1) => vec!["FAIL-BUSY\n".into(), "<3>CTRL-EVENT-SCAN-RESULTS ".into()],
+            ("STATUS", _) => vec!["wpa_state=SCANNING\n".into()],
+            ("SCAN", _) => vec!["<3>CTRL-EVENT-SCAN-STARTED ".into(), "OK\n".into(), "<3>CTRL-EVENT-SCAN-RESULTS ".into()],
+            _ => vec!["OK\n".into()],
+        });
+        assert_eq!(fullscan(&dir, "sta0", &dir).unwrap(), ());
+        assert_eq!(sup.join().unwrap(), ["ATTACH", "SCAN", "STATUS", "SCAN", "DETACH"], "no freq=, no name: plain SCAN, twice");
+        // A join under way instead (FAIL-BUSY, the state a join's): an error, nothing awaited.
+        let sup = stand_in(&dir, 4, |req, _| match req {
+            "SCAN" => vec!["FAIL-BUSY\n".into()],
+            "STATUS" => vec!["wpa_state=ASSOCIATING\n".into()],
+            _ => vec!["OK\n".into()],
+        });
+        assert!(fullscan(&dir, "sta0", &dir).is_err());
+        sup.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MGMT_WIFI_SCAN's `list`: the table with flags and no address, page by page, as the reply's list: `L`, the age, the
+    /// entries (the stored hotspot is network 0's name; its two sightings one entry; hidden and old ones left out).
+    #[test]
+    fn list_prints_the_tables_networks_as_the_replys_list() {
+        use ocbm_proto as p;
+        let dir = scratch("list");
+        let sup = stand_in(&dir, 3, |req, _| {
+            let e = |id: u32, freq: u32, level: i32, age: u32, flags: &str, name: &str| {
+                format!("id={id}\nfreq={freq}\nlevel={level}\nage={age}\nflags={flags}\nssid={name}\n====\n")
+            };
+            let psk = "[WPA2-PSK-CCMP][ESS]";
+            match req.split(' ').next().unwrap() {
+                "GET_NETWORK" => vec![NAME.bytes().map(|b| format!("{b:02x}")).collect()],
+                // The first page cut where the reply buffer ended; the next from the id after its last.
+                "BSS" if req.starts_with("BSS RANGE=0- ") => vec![e(1, 2437, -40, 1, psk, NAME_TXT) + &e(2, 5180, -60, 2, "[ESS]", "Other Net")],
+                "BSS" => {
+                    let p = e(3, 5745, -50, 2, psk, NAME_TXT) + &e(4, 2412, -30, 0, psk, "") + &e(5, 2462, -70, 200, "[WEP][ESS]", "Old");
+                    vec![last(p + &e(6, 2412, -80, 3, "[WPA2--CCMP][ESS]", "Caf\\xe9"))]
+                }
+                _ => vec!["UNKNOWN COMMAND\n".into()],
+            }
+        });
+        let out = list(&dir, "sta0", &dir, 100).unwrap();
+        let asked = sup.join().unwrap();
+        assert_eq!(asked, ["GET_NETWORK 0 ssid", "BSS RANGE=0- MASK=0x21a85", "BSS RANGE=3- MASK=0x21a85"]);
+        let mut want = vec![b'L', 3, 0, 3];
+        for (name, freq, level, sec, flags) in [
+            (NAME.as_bytes(), 2437u16, -40i8, p::WIFI_SEC_PSK, p::WIFI_NET_STORED | p::WIFI_NET_24 | p::WIFI_NET_5),
+            (b"Other Net", 5180, -60, p::WIFI_SEC_OPEN, p::WIFI_NET_5),
+            (b"Caf\xe9", 2412, -80, p::WIFI_SEC_OTHER, p::WIFI_NET_24),
+        ] {
+            want.push(name.len() as u8);
+            want.extend_from_slice(name);
+            want.extend_from_slice(&freq.to_le_bytes());
+            want.extend_from_slice(&[level as u8, sec, flags]);
+        }
+        assert_eq!(out, want);
+        assert_eq!(crate::scan::outcome(&out).0, p::WIFI_SCAN_OK, "what the daemon takes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

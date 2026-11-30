@@ -17,6 +17,7 @@ mod edmac;
 mod jffs2;
 mod mdns;
 mod meta;
+mod scan;
 mod setup;
 mod wifi;
 mod wpa;
@@ -321,6 +322,8 @@ struct Daemon {
     setup: setup::Setup,
     /// Wi-Fi mode: the session's latest metadata records, for a host that SUBSCRIBEs over a running session (meta.rs).
     meta_keep: meta::MetaKeep,
+    /// MGMT_WIFI_SCAN (scan.rs): the networks the station hears. Idle unless a host asked.
+    scan: scan::Scan,
 }
 
 /// M2 (the owner's word, 23 Nov 2026): a CarPlay session an adapter with the Wi-Fi link set up starts at power-up with
@@ -2284,6 +2287,9 @@ impl Daemon {
         self.box_health_tick(now);
         self.log_tick(now);
         self.health_tick(now);
+        if let Some(r) = self.scan.tick(now) {
+            self.send(p::CH_MGMT, p::F_SOM | p::F_EOM, &r);
+        }
     }
 
     /// One line describing every queue depth, every drop counter and the last `CT_BOX_HEALTH`
@@ -3649,6 +3655,12 @@ impl Daemon {
                 let ack = self.store_wifi_link(&pl[1..], came);
                 self.send(p::CH_MGMT, p::F_SOM | p::F_EOM, &ack);
             }
+            // The networks the station hears (scan.rs): answered at once, or a LAST that reads the station by scan.tick.
+            p::MGMT_WIFI_SCAN => {
+                if let Some(r) = self.scan.request(&pl[1..], Instant::now()) {
+                    self.send(p::CH_MGMT, p::F_SOM | p::F_EOM, &r);
+                }
+            }
             _ => {}
         }
     }
@@ -3887,7 +3899,7 @@ impl Daemon {
                     self.meta_keep.cancel();
                     let mut caps =
                         p::CAP_CONSOLE | p::CAP_FILE | p::CAP_PHONE_POLICY | p::CAP_PAIR_WINDOW
-                        | p::CAP_INSTALL | p::CAP_PHONE_SWITCH | p::CAP_WIFI_LINK;
+                        | p::CAP_INSTALL | p::CAP_PHONE_SWITCH | p::CAP_WIFI_LINK | p::CAP_WIFI_SCAN;
                     if std::path::Path::new(UPDATE_SCRIPT).exists() {
                         caps |= p::CAP_UPDATE;
                     }
@@ -5743,6 +5755,7 @@ fn main() {
         attach_live: false,
         setup: if setup_on { setup::Setup::waiting(Instant::now()) } else { setup::Setup::never() },
         meta_keep: meta::MetaKeep::default(),
+        scan: scan::Scan::default(),
     };
     let direct_io = acc_io == AccIo::Direct;
     let mut reasm = p::Reassembler::new();
@@ -5898,6 +5911,7 @@ fn main() {
             || d.setup.active()
             || matches!(d.setup.phase, setup::Phase::Waiting(_))
             || d.wifi.back.is_some()
+            || d.scan.busy()
         {
             500
         } else {
@@ -6431,6 +6445,7 @@ mod tests {
             attach_live: false,
             setup: setup::Setup::never(),
             meta_keep: meta::MetaKeep::default(),
+            scan: scan::Scan::default(),
         }
     }
 
@@ -8170,6 +8185,84 @@ mod tests {
         let ack = sent(&mut d).into_iter().find(|(_, _, pl)| pl.first() == Some(&p::CT_HELLO_ACK)).unwrap();
         let caps = u32::from_le_bytes([ack.2[2], ack.2[3], ack.2[4], ack.2[5]]);
         assert_ne!(caps & p::CAP_WIFI_LINK, 0);
+        assert_ne!(caps & p::CAP_WIFI_SCAN, 0, "MGMT_WIFI_SCAN (30 Nov 2026)");
+    }
+
+    /// MGMT_WIFI_SCAN through the daemon (scan.rs), its entry (wifi_sta.sh `scan`) stood in for by a script at the test
+    /// path that prints what the real one would: every reply at once or from the tick, with the pipe read as the loop
+    /// reads it. LAST with nothing known; FRESH answered SCANNING, its list then LAST's (and a FRESH within 10 s answered
+    /// with it, no new run); a busy and a failed FRESH (the list before kept); a malformed request; no name in a log.
+    #[test]
+    fn mgmt_wifi_scan_answers_at_once_and_its_fresh_scan_is_read_back_with_last() {
+        let _l = wifi_file_lock();
+        let entry = |out: &str| {
+            std::fs::write(scan::KEEPER, format!("printf '{out}'\necho \"$@\" > {}.args\n", scan::KEEPER)).unwrap();
+        };
+        let replies = |d: &mut Daemon| -> Vec<Vec<u8>> {
+            sent_lo(d).into_iter().filter(|(ch, _, pl)| *ch == p::CH_MGMT && pl[..2] == [p::MGMT_ACK, p::MGMT_WIFI_SCAN]).map(|f| f.2).collect()
+        };
+        // Ticks until the run is over (a test's child: a shell printing a few bytes).
+        let settle = |d: &mut Daemon| {
+            for _ in 0..250 {
+                std::thread::sleep(Duration::from_millis(20));
+                d.presence_tick(Instant::now());
+                if !d.scan.busy() {
+                    return;
+                }
+            }
+            panic!("the entry never ended");
+        };
+        let mut d = td();
+        let none = vec![p::MGMT_ACK, p::MGMT_WIFI_SCAN, p::WIFI_SCAN_OK, 0xff, 0xff, 0];
+        entry("none\\n");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_LAST]);
+        assert!(replies(&mut d).is_empty(), "a LAST asks the station first (the entry), answered from the tick");
+        settle(&mut d);
+        assert_eq!(replies(&mut d), vec![none.clone()], "nothing known: status 0, age 0xFFFF, no entry");
+        assert_eq!(std::fs::read_to_string(format!("{}.args", scan::KEEPER)).unwrap().trim(), "scan last");
+        // FRESH: SCANNING at once; the entry's list (2 entries, 3 s old), then LAST's.
+        let (_, list) = scan::encode(
+            vec![scan::Seen { name: b"Example Net".to_vec(), freq: 2437, level: -40, sec: p::WIFI_SEC_PSK, age: 3 }],
+            None,
+        );
+        let printf: String = [&b"L\x03\x00"[..], &list].concat().iter().map(|b| format!("\\{b:03o}")).collect();
+        entry(&printf);
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FRESH]);
+        let scanning = vec![p::MGMT_ACK, p::MGMT_WIFI_SCAN, p::WIFI_SCAN_SCANNING, 0xff, 0xff, 0];
+        assert_eq!(replies(&mut d), vec![scanning], "FRESH answers SCANNING at once");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_LAST]);
+        assert_eq!(replies(&mut d)[0][2], p::WIFI_SCAN_SCANNING, "a LAST meanwhile: SCANNING, no read of its own");
+        settle(&mut d);
+        assert_eq!(std::fs::read_to_string(format!("{}.args", scan::KEEPER)).unwrap().trim(), "scan fresh");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_LAST]);
+        let got = replies(&mut d);
+        assert_eq!(got.len(), 1, "the list is under a minute old: LAST answers it at once");
+        assert_eq!((got[0][2], got[0][5..].to_vec()), (p::WIFI_SCAN_OK, list.clone()));
+        assert!((3..=5).contains(&u16::from_le_bytes([got[0][3], got[0][4]])), "its age, from the entry's 3 s");
+        // Within 10 s of that scan's end a FRESH starts nothing and answers its list.
+        entry("busy\\n");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FRESH]);
+        assert!(!d.scan.busy() && replies(&mut d)[0][2] == p::WIFI_SCAN_OK, "no new run under 10 s");
+        // Busy, failed (no output at all) and no station: the FRESH's status, read with LAST (a fresh state each, past
+        // the 10 s).
+        for (out, want) in [("busy\\n", p::WIFI_SCAN_BUSY), ("", p::WIFI_SCAN_FAILED), ("none\\n", p::WIFI_SCAN_NO_RADIO)] {
+            d.scan = scan::Scan::default();
+            entry(out);
+            d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FRESH]);
+            settle(&mut d);
+            entry("none\\n");
+            d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_LAST]);
+            settle(&mut d);
+            let got = replies(&mut d);
+            assert_eq!(got.len(), 2, "{out:?}: SCANNING, then LAST's");
+            assert_eq!(got[1], [&[p::MGMT_ACK, p::MGMT_WIFI_SCAN, want][..], &[0xff, 0xff, 0]].concat(), "{out:?}");
+        }
+        for bad in [&[p::MGMT_WIFI_SCAN][..], &[p::MGMT_WIFI_SCAN, 2], &[p::MGMT_WIFI_SCAN, 0, 0]] {
+            d.handle_mgmt(bad);
+            assert_eq!(replies(&mut d), vec![vec![p::MGMT_ACK, p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FAILED, 0xff, 0xff, 0]]);
+        }
+        let _ = std::fs::remove_file(scan::KEEPER);
+        let _ = std::fs::remove_file(format!("{}.args", scan::KEEPER));
     }
 
     #[test]
