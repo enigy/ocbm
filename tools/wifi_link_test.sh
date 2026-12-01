@@ -218,6 +218,11 @@ EOF
   check '! grep -q "ifconfig wlan0" "$R/calls" && grep -q "log wifi_scan: every channel on sta0, its own supplicant: done in" "$R/calls"' \
     "  wlan0 (the AP) untouched; one line with the time"
   check '! grep -q "ocbmd edmac" "$R/calls"' "  no energy detect change without the driver's /proc/mwlan"
+  # sta0 as it was before the control directory goes (30 Nov 2026): a keeper started for a hotspot set up meanwhile
+  # waits for that directory, so the scan's last step never takes the interface from under the keeper's supplicant.
+  : > "$R/calls"; hal "$R" "$sh" "$(printf '%s' "$ws" | sed 's#ifconfig() { echo "ifconfig \$\*"#ifconfig() { [ -d "'"$R"'/var/run/wpa_scan" ] \&\& echo "ifconfig $* (the scan dir there)"#')"
+  check 'grep -qx "ifconfig sta0 down (the scan dir there)" "$R/calls"' \
+    "  sta0 down again before the scan's control directory goes (a keeper's supplicant waits for that directory)"
   mkdir -p "$R/proc/mwlan"; echo 0x1003 > "$R/sys/class/net/sta0/flags"; : > "$R/calls"
   hal "$R" "$sh" "$ws"
   check 'grep -qx "ocbmd edmac sta0" "$R/calls" && ! grep -qx "ifconfig sta0 down" "$R/calls"' \

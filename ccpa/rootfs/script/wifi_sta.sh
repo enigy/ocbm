@@ -2,9 +2,10 @@
 ########################
 # wifi_sta.sh - the Wi-Fi link's station keeper: keeps the station joined to the phone's hotspot, from power-up and for
 # the life of the adapter, so a host can reach ocbmd over it (ccpa/ocbmd/src/wifi.rs). Started by ocbm_boot.sh, and
-# again by ocbmd when MGMT_WIFI_LINK changes the hotspot, only while /etc/ocbm/wifi_link has an ssid_hex= line. One
-# instance (its lock holds its pid; SIGTERM stops it, its supplicant and its DHCP client). A keeper of its own: the
-# hotspot may come on before power-up, at the Bluetooth connect, late or by hand, whatever the session does.
+# again by ocbmd when MGMT_WIFI_LINK changes the hotspot or none runs, only while /etc/ocbm/wifi_link has an ssid_hex=
+# line. One instance (its lock holds its pid; SIGTERM stops it, its supplicant and its DHCP client; one stopping is
+# waited for: below). A keeper of its own: the hotspot may come on before power-up, at the Bluetooth connect, late or by
+# hand, whatever the session does.
 #
 # ONE RADIO (docs/wireless/01_BT_AND_RADIO.md, "The Wi-Fi link's station beside the AP", has the detail). The station
 # and the session's AP share the unit's one radio and its channel: radio_hal.sh's STA mode puts the AP on the other
@@ -111,11 +112,24 @@ if [ "${1:-}" = scan ]; then
 fi
 
 # ---- one instance ----------------------------------------------------------------------------------------------
-if ! mkdir "$LOCK" 2>/dev/null; then
+# The lock holds the keeper's pid, and `stopping` that pid once a SIGTERM is on its way (the trap's below, or ocbmd's
+# as it sends one). A keeper running: this one leaves. One stopping: waited for, 30 s at most, then this one takes the
+# lock (30 Nov 2026: a new hotspot's keeper found the one before still stopping, left, and none ran after). A stale lock
+# (its pid gone, a zombie's, or another process's now: its /proc command line, where there is one) is taken over.
+is_keeper() { kill -0 "$1" 2>/dev/null && { [ ! -e "$R/proc/$1/cmdline" ] || grep -qF "${0##*/}" "$R/proc/$1/cmdline"; }; }
+_tw=0
+until mkdir "$LOCK" 2>/dev/null; do
   _holder=""; read -r _holder 2>/dev/null <"$LOCK/pid"
-  if [ -n "$_holder" ] && kill -0 "$_holder" 2>/dev/null; then echo "$L already running (pid $_holder)"; exit 0; fi
-  rm -rf "$LOCK"; mkdir "$LOCK" 2>/dev/null || exit 1
-fi
+  if [ -n "$_holder" ] && is_keeper "$_holder"; then
+    _stp=""; read -r _stp 2>/dev/null <"$LOCK/stopping"
+    [ "$_stp" = "$_holder" ] || { echo "$L already running (pid $_holder)"; exit 0; }
+    [ "$_tw" = 0 ] && log "the keeper before this one (pid $_holder) is stopping: this one starts once it has ended"
+    [ "$_tw" -lt 150 ] || { log "the keeper before this one (pid $_holder) has not ended in 30 s: this one leaves"; exit 0; }
+  elif [ -n "$_holder" ] || [ "$_tw" -ge 5 ]; then
+    rm -rf "$LOCK"; continue   # stale, or no pid in it 1 s on
+  fi
+  _tw=$((_tw + 1)); sleep 0.2
+done
 echo $$ > "$LOCK/pid"
 
 pid_of() { _p=""; read -r _p 2>/dev/null <"$1"; [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && echo "$_p"; }
@@ -138,7 +152,10 @@ cleanup() {
   rm -rf "$LOCK"
 }
 trap 'cleanup' EXIT
-trap 'log "stopping"; cleanup; trap - EXIT; exit 143' INT TERM HUP
+# A keeper started meanwhile waits for this one (the lock's mark); the last line says when the station's side is gone.
+trap 'echo $$ 2>/dev/null >"$LOCK/stopping"; log "stopping"; cleanup
+  log "stopped: its supplicant, its monitor and its DHCP client gone (the station interface only, the AP untouched)"
+  trap - EXIT; exit 143' INT TERM HUP
 
 # ---- what it keeps ---------------------------------------------------------------------------------------------
 ssid_hex=$(sed -n 's/^ssid_hex=//p' "$CONF" 2>/dev/null | head -1)
@@ -322,7 +339,7 @@ WPA=""; said_tools=0; said_ap_on_sta=0; none=0; wpa_down=0; wpa_next=0; lk_n=0
 last_ch=""; last_mismatch=""; joined_at=""; down_since=$(up_s)
 paused=0; ap_since=""; last_find=0; conf_freq="x"; wstate=""; last_ws=""; ws_said=0; ev_next=0; held_said=-300
 looked=0; seen_ch=""; seen_at=0; else_ch=""; else_n=0; last_plan=""; find_down=0; sta_said=0; moved=0; mv_ap=0
-starting=0; scan_wait=0
+starting=0; scan_wait=0; seam_n=0
 while :; do
   # No station on this unit (below): nothing changes before the next boot.
   [ "$none" = 1 ] && { [ -n "${WIFI_STA_ONCE:-}" ] && exit 0; sleep "$TICK"; continue; }
@@ -371,6 +388,12 @@ while :; do
     said_ap_on_sta=1; [ -n "${WIFI_STA_ONCE:-}" ] && exit 0; sleep "$TICK"; continue
   fi
   said_ap_on_sta=0
+  # The seam's own scan (radio_hal.sh wifi_scan, begun before a hotspot was set up) runs a supplicant of its own on this
+  # interface until its control directory goes (the interface as it found it by then): none of ours beside it, 30 s at most.
+  if [ -d "$R/var/run/wpa_scan" ] && [ "$seam_n" -lt 150 ] && ! pid_of "$WPA_PID" >/dev/null; then
+    [ "$seam_n" = 0 ] && log "the seam's own scan runs on $IF: the supplicant starts once it is over"
+    seam_n=$((seam_n + 1)); [ -n "${WIFI_STA_ONCE:-}" ] && exit 0; sleep 0.2; continue
+  fi
   # The supplicant: started, and again no sooner than 30 s after its last start; one that does not start or does not
   # stay is said once, until it runs. A fresh configuration each start: the AP's channel while one runs; else every
   # channel, its first scan on the hotspot's last channel alone (initial_freq_list). Its socket waited for, 1 s at most.

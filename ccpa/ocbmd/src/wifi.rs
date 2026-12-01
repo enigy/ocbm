@@ -79,15 +79,16 @@ pub const BACK_AFTER_STOP_FLAG: &str = "/tmp/ocbmd_selftest_back_after_stop";
 const BENCH_IF_FILE: &str = "/tmp/bench_wifi_link_if";
 #[cfg(test)]
 const BENCH_IF_FILE: &str = "/tmp/ocbmd_selftest_no_such_bench_wifi_link_if";
-/// The station keeper and its single-instance lock (its pid inside).
+/// The station keeper and its single-instance lock (a directory: its pid in `pid`; `stopping` holds that pid once a
+/// SIGTERM is on its way, the keeper's own trap's or ocbmd's: [`KeeperAt`]).
 #[cfg(not(test))]
 const KEEPER: &str = "/script/wifi_sta.sh";
 #[cfg(test)]
 const KEEPER: &str = "/tmp/ocbmd_selftest_no_such_wifi_sta.sh";
 #[cfg(not(test))]
-const KEEPER_LOCK_PID: &str = "/tmp/.wifi_sta_lock/pid";
+const KEEPER_LOCK: &str = "/tmp/.wifi_sta_lock";
 #[cfg(test)]
-const KEEPER_LOCK_PID: &str = "/tmp/ocbmd_selftest_no_such_wifi_sta_lock/pid";
+const KEEPER_LOCK: &str = "/tmp/ocbmd_selftest_no_such_wifi_sta_lock";
 /// The AP's configuration, for its channel: [`AP_SESSION_CONF`] while the AP runs from it, else this flash file.
 pub const HOSTAPD_CONF: &str = "/etc/hostapd.conf";
 /// The configuration the AP runs from where it followed the station's channel (the hotspot mode, radio_ap_up.sh
@@ -445,42 +446,213 @@ pub fn store(c: Option<&LinkConf>, path: &str) -> std::io::Result<()> {
 
 // ---- the station keeper (the hotspot mode) ----------------------------------------------------------------------------
 
-/// Stop the running keeper (SIGTERM to the pid in its lock; it stops its supplicant and DHCP client itself), wait up
-/// to 3 s for its lock to go, then, if `start`, start it again exactly as ocbm_boot.sh does, its lines into the box
-/// log. On a thread of its own, so the poll loop never waits on it. Fire and forget for the new keeper: ocbmd ignores
-/// SIGCHLD, so nothing may wait on the child.
-pub fn keeper_restart(start: bool) {
-    let _ = std::thread::Builder::new().name("wifi-keeper".into()).stack_size(64 * 1024).spawn(move || {
-        if let Some(pid) = std::fs::read_to_string(KEEPER_LOCK_PID).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
-            if pid > 1 {
-                eprintln!("[ocbmd] wifi: stopping the station keeper (pid {pid})");
-                // SAFETY: kill(2) on the pid the keeper wrote into its own lock.
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-                let lock = std::path::Path::new(KEEPER_LOCK_PID).parent().map(|p| p.to_path_buf());
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < deadline && lock.as_ref().is_some_and(|l| l.exists()) {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+/// Where the station keeper is and how ocbmd starts it: its script, its lock directory, the /proc its pid is looked up
+/// in, the link file whose hotspot it keeps, the box log its lines go to, the command in front of the script and the
+/// environment beside it. The adapter's is [`KeeperAt::adapter`]; the tests' are scratch ones.
+#[derive(Clone, Debug)]
+pub struct KeeperAt {
+    pub script: String,
+    pub lock: String,
+    pub proc_dir: String,
+    pub link: String,
+    pub log: String,
+    pub run: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl KeeperAt {
+    /// `setsid sh /script/wifi_sta.sh`, as ocbm_boot.sh starts it (under test: paths that do not exist).
+    pub fn adapter() -> KeeperAt {
+        KeeperAt {
+            script: KEEPER.into(),
+            lock: KEEPER_LOCK.into(),
+            proc_dir: "/proc".into(),
+            link: LINK_FILE.into(),
+            log: "/tmp/box.log".into(),
+            run: vec!["setsid".into(), "sh".into()],
+            env: Vec::new(),
+        }
+    }
+}
+
+/// What holds the keeper's lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeper {
+    /// No keeper: no lock, or a stale one (its pid gone, a zombie, or now another process's).
+    None,
+    Running(i32),
+    /// SIGTERMed (the lock's `stopping` names its pid): stopping its supplicant, its monitor and its DHCP client.
+    Stopping(i32),
+}
+
+/// The keeper's lock as `k` finds it, no fork. Its pid is a keeper's while its command line names the script (a
+/// zombie's reads empty; a pid the kernel gave another process names something else), or, with no /proc entry to read
+/// (a host without /proc), while it lives. A stale lock never counts, and its pid is never signalled.
+pub fn keeper_at(k: &KeeperAt) -> Keeper {
+    let pid_in = |f: &str| std::fs::read_to_string(format!("{}/{f}", k.lock)).ok().and_then(|s| s.trim().parse::<i32>().ok()).filter(|p| *p > 1);
+    let Some(pid) = pid_in("pid") else { return Keeper::None };
+    let name = std::path::Path::new(&k.script).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let keeper = match std::fs::read(format!("{}/{pid}/cmdline", k.proc_dir)) {
+        Ok(cmd) => !name.is_empty() && cmd.windows(name.len()).any(|w| w == name.as_bytes()),
+        // SAFETY: kill(2) with signal 0 sends nothing: it asks whether the pid exists.
+        Err(_) => (unsafe { libc::kill(pid, 0) }) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM),
+    };
+    match keeper {
+        false => Keeper::None,
+        true if pid_in("stopping") == Some(pid) => Keeper::Stopping(pid),
+        true => Keeper::Running(pid),
+    }
+}
+
+/// One keeper stop or start at a time: MGMT_WIFI_LINK's restarts and the watch's starts ([`KeeperWatch`]).
+static KEEPER_TURN: Mutex<()> = Mutex::new(());
+/// A watch's start asked and not yet run.
+static KEEPER_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// How long a keeper's stop is waited for before the next one is started anyway (that one waits for it itself, 30 s
+/// more). The keeper acts on SIGTERM once the command it runs ends (its 2 s tick's sleep; a look's scan, 10 s at most;
+/// a host's scan of every channel, 15 s), then stops its supplicant, its monitor and its DHCP client (2 s each at most).
+/// 30 Nov 2026: 3 s were waited, and a keeper still stopping then took the next one for a running one.
+pub const KEEPER_STOP_WAIT: Duration = Duration::from_secs(30);
+
+/// The link file holds a hotspot (the hotspot mode with one: what ocbm_boot.sh starts a keeper for).
+fn hotspot_in(link: &str) -> bool {
+    std::fs::read_to_string(link).ok().and_then(|t| parse_link_file(&t)).is_some_and(|c| c.ap.is_none() && !c.ssid.is_empty())
+}
+
+/// SIGTERM to the keeper, its lock marked `stopping` first (a keeper started meanwhile then waits for it instead of
+/// leaving it the lock), then up to [`KEEPER_STOP_WAIT`] until it is gone. How long it took (the bound: still there);
+/// None: no keeper to stop.
+fn keeper_stop(k: &KeeperAt) -> Option<Duration> {
+    let pid = match keeper_at(k) {
+        Keeper::None => return None,
+        Keeper::Running(p) | Keeper::Stopping(p) => p,
+    };
+    let _ = std::fs::write(format!("{}/stopping", k.lock), format!("{pid}\n"));
+    eprintln!("[ocbmd] wifi: stopping the station keeper (pid {pid})");
+    // SAFETY: kill(2) on a pid keeper_at found to be the keeper's.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let t = Instant::now();
+    while matches!(keeper_at(k), Keeper::Running(p) | Keeper::Stopping(p) if p == pid) {
+        if t.elapsed() >= KEEPER_STOP_WAIT {
+            eprintln!(
+                "[ocbmd] wifi: the station keeper (pid {pid}) has not stopped in {} s: the next one takes over once it has",
+                KEEPER_STOP_WAIT.as_secs()
+            );
+            return Some(t.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("[ocbmd] wifi: the station keeper (pid {pid}) stopped in {} ms", t.elapsed().as_millis());
+    Some(t.elapsed())
+}
+
+/// Start the keeper as ocbm_boot.sh does, its lines into the box log. Fire and forget: ocbmd ignores SIGCHLD, so
+/// nothing may wait on the child.
+fn keeper_start(k: &KeeperAt) {
+    if !std::path::Path::new(&k.script).exists() {
+        eprintln!("[ocbmd] wifi: no {}: no station keeper on this adapter", k.script);
+        return;
+    }
+    let log = || std::fs::OpenOptions::new().append(true).create(true).open(&k.log).ok();
+    let (out, err) = match (log(), log()) {
+        (Some(o), Some(e)) => (std::process::Stdio::from(o), std::process::Stdio::from(e)),
+        _ => (std::process::Stdio::null(), std::process::Stdio::null()),
+    };
+    let Some((prog, args)) = k.run.split_first() else { return };
+    let mut c = std::process::Command::new(prog);
+    c.args(args).arg(&k.script).envs(k.env.iter().map(|(a, b)| (a, b)));
+    match c.stdin(std::process::Stdio::null()).stdout(out).stderr(err).spawn() {
+        Ok(_) => eprintln!("[ocbmd] wifi: station keeper started"),
+        Err(e) => eprintln!("[ocbmd] wifi: could not start the station keeper ({e})"),
+    }
+}
+
+/// MGMT_WIFI_LINK changed the hotspot: the running keeper stopped (it stops its supplicant and DHCP client itself),
+/// waited for until it is gone, then one started for the link as stored when this runs (none when it holds no
+/// hotspot), so set-ups in quick succession end on the last. On a thread of its own: the poll loop never waits on it.
+pub fn keeper_restart(k: KeeperAt) {
+    let _ = std::thread::Builder::new().name("wifi-keeper".into()).stack_size(64 * 1024).spawn(move || keeper_restart_now(&k));
+}
+
+/// The restart in the caller's thread: how long the keeper before took to stop (None: none ran).
+pub fn keeper_restart_now(k: &KeeperAt) -> Option<Duration> {
+    let _turn = KEEPER_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let stopped = keeper_stop(k);
+    if !hotspot_in(&k.link) {
+        eprintln!("[ocbmd] wifi: station keeper stopped; no hotspot to join");
+        return stopped;
+    }
+    keeper_start(k);
+    stopped
+}
+
+/// The watch's start ([`KeeperWatch`]): looked at again in its turn (a restart may have started one meanwhile); none
+/// there, or one stopping, and a hotspot stored: one started, which takes over from the one stopping once it has gone.
+pub fn keeper_ensure(k: KeeperAt) {
+    if KEEPER_ASKED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if std::thread::Builder::new().name("wifi-keeper".into()).stack_size(64 * 1024).spawn(move || keeper_ensure_now(&k)).is_err() {
+        KEEPER_ASKED.store(false, Ordering::Release);
+    }
+}
+
+pub fn keeper_ensure_now(k: &KeeperAt) {
+    let _turn = KEEPER_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    KEEPER_ASKED.store(false, Ordering::Release);
+    if !hotspot_in(&k.link) {
+        return;
+    }
+    match keeper_at(k) {
+        Keeper::Running(_) => return,
+        Keeper::Stopping(pid) => eprintln!(
+            "[ocbmd] wifi: the station keeper (pid {pid}) is stopping and a hotspot is set up: starting the next, which takes over once it has gone"
+        ),
+        Keeper::None => eprintln!("[ocbmd] wifi: no station keeper runs and a hotspot is set up: starting one"),
+    }
+    keeper_start(k);
+}
+
+/// The hotspot mode: a keeper runs while the link holds a hotspot. Looked for every [`KEEPER_LOOK`] (the lock's pid
+/// and its /proc entry read, no fork), the first look [`KEEPER_FIRST`] after this start of ocbmd or the hotspot's
+/// set-up (ocbm_boot.sh starts one at power-up, MGMT_WIFI_LINK's restart another). None there, or one stopping: one
+/// started ([`keeper_ensure`]), and should it be gone again at the next look, the one after waits twice as long (5 min
+/// at most). 30 Nov 2026: a restart's keeper had left, and none ran until the next boot.
+#[derive(Default)]
+pub struct KeeperWatch {
+    next: Option<Instant>,
+    starts: u32,
+    /// No keeper's script on this adapter: said once, never looked for again this start.
+    pub off: bool,
+}
+
+pub const KEEPER_FIRST: Duration = Duration::from_secs(30);
+pub const KEEPER_LOOK: Duration = Duration::from_secs(10);
+const KEEPER_LOOK_MAX: Duration = Duration::from_secs(300);
+
+impl KeeperWatch {
+    /// A look due now: a hotspot stored and its time come. With none, nothing until KEEPER_FIRST after one is.
+    pub fn due(&mut self, now: Instant, hotspot: bool) -> bool {
+        if !hotspot || self.off {
+            self.next = None;
+            return false;
+        }
+        match self.next {
+            None => {
+                self.next = Some(now + KEEPER_FIRST);
+                false
             }
+            Some(t) => now >= t,
         }
-        if !start {
-            eprintln!("[ocbmd] wifi: station keeper stopped; no hotspot to join");
-            return;
-        }
-        if !std::path::Path::new(KEEPER).exists() {
-            eprintln!("[ocbmd] wifi: no {KEEPER}: no station keeper on this adapter");
-            return;
-        }
-        let log = || std::fs::OpenOptions::new().append(true).create(true).open("/tmp/box.log").ok();
-        let (out, err) = match (log(), log()) {
-            (Some(o), Some(e)) => (std::process::Stdio::from(o), std::process::Stdio::from(e)),
-            _ => (std::process::Stdio::null(), std::process::Stdio::null()),
-        };
-        match std::process::Command::new("setsid").args(["sh", KEEPER]).stdin(std::process::Stdio::null()).stdout(out).stderr(err).spawn() {
-            Ok(_) => eprintln!("[ocbmd] wifi: station keeper started"),
-            Err(e) => eprintln!("[ocbmd] wifi: could not start the station keeper ({e})"),
-        }
-    });
+    }
+
+    /// What a look found: a keeper running, or none (one is being started): the next look's time.
+    pub fn seen(&mut self, now: Instant, running: bool) {
+        self.starts = if running { 0 } else { self.starts.saturating_add(1) };
+        let wait = if running { KEEPER_LOOK } else { (KEEPER_LOOK * (1u32 << self.starts.min(5))).min(KEEPER_LOOK_MAX) };
+        self.next = Some(now + wait);
+    }
 }
 
 // ---- the station's state ------------------------------------------------------------------------------------------
@@ -1387,6 +1559,9 @@ pub struct Side {
     /// Mode `ap`, a band change on trial (the link's `band_prev`): when this start's [`BAND_TRIAL`] began. None: none
     /// runs here.
     pub trial: Option<Instant>,
+    /// The hotspot mode's station keeper: where it is, and the watch that starts one when none runs.
+    pub keeper: KeeperAt,
+    pub kw: KeeperWatch,
 }
 
 impl Side {
@@ -1423,6 +1598,8 @@ impl Side {
             conf: None,
             apk: ApKeep::default(),
             trial: None,
+            keeper: KeeperAt::adapter(),
+            kw: KeeperWatch::default(),
         }
     }
 
@@ -1639,6 +1816,81 @@ pub fn test_link(id: u64) -> (Link, File, TcpStream) {
 #[cfg(test)]
 pub fn test_opened(l: &Link) {
     l.opened.store(true, Ordering::Release);
+}
+
+/// The tests' scratch adapter for the station keeper's own script (ccpa/rootfs/script/wifi_sta.sh, copied in so its
+/// command line is this root's alone, run by `sh` under WIFI_STA_ROOT as tools/wifi_sta_test.sh runs it): a hotspot's
+/// link (`ssid`), a station's interface beside the AP's, the uptime, and a supplicant stood in for that daemonizes as
+/// the real one does (its control socket and pid file there when it returns). `tick`: the keeper's WIFI_STA_TICK.
+#[cfg(test)]
+pub fn keeper_scratch(name: &str, ssid: &str, tick: &str) -> KeeperAt {
+    use std::os::unix::fs::PermissionsExt;
+    let r = format!("/tmp/ocbmd_selftest_keeper_{name}_{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&r);
+    for d in ["etc/ocbm", "tmp", "proc", "var/run", "usr/sbin", "script", "sys/class/net/sta0/wireless", "sys/class/net/wlan0/wireless"] {
+        std::fs::create_dir_all(format!("{r}/{d}")).unwrap();
+    }
+    std::fs::write(format!("{r}/proc/uptime"), "100.00 50.00\n").unwrap();
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../rootfs/script/wifi_sta.sh"), format!("{r}/script/wifi_sta.sh")).unwrap();
+    let sup = format!("{r}/usr/sbin/ocbm-wpa_supplicant");
+    std::fs::write(
+        &sup,
+        "#!/bin/sh\npf=\"\"; i=\"\"; while [ $# -gt 0 ]; do [ \"$1\" = -P ] && pf=$2; [ \"$1\" = -i ] && i=$2; shift; done\n\
+         : > \"$WIFI_STA_ROOT/var/run/wpa_supplicant/$i\"\n\
+         ( trap 'exit 0' TERM; while :; do sleep 0.1; done ) </dev/null >/dev/null 2>&1 &\necho $! > \"$pf\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&sup, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let k = KeeperAt {
+        script: format!("{r}/script/wifi_sta.sh"),
+        lock: format!("{r}/tmp/.wifi_sta_lock"),
+        proc_dir: format!("{r}/proc"),
+        link: format!("{r}/etc/ocbm/wifi_link"),
+        log: format!("{r}/tmp/box.log"),
+        run: vec!["sh".into()],
+        env: vec![("WIFI_STA_ROOT".into(), r.clone()), ("WIFI_STA_TICK".into(), tick.into())],
+    };
+    keeper_scratch_link(&k, ssid);
+    k
+}
+
+/// The scratch adapter's link set up for the hotspot `ssid` (empty: mode `ap`, no hotspot), as MGMT_WIFI_LINK stores it.
+#[cfg(test)]
+pub fn keeper_scratch_link(k: &KeeperAt, ssid: &str) {
+    let c = match ssid {
+        "" => LinkConf::on_ap(LinkKey([0x4b; 32]), Band::G24, None),
+        s => LinkConf::on_hotspot(LinkKey([0x4b; 32]), s, &"cd".repeat(32)),
+    };
+    store(Some(&c), &k.link).unwrap();
+}
+
+/// The keepers of the scratch adapter `k` that run (its script's command line, no zombie), by `ps`.
+#[cfg(test)]
+pub fn keepers_running(k: &KeeperAt) -> Vec<i32> {
+    let out = std::process::Command::new("ps").args(["-A", "-o", "pid=,stat=,command="]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let (pid, stat) = (w.next()?.parse().ok()?, w.next()?);
+            (!stat.starts_with('Z') && l.contains(&k.script)).then_some(pid)
+        })
+        .collect()
+}
+
+/// The scratch adapter's processes ended (its keepers by SIGKILL, and the supplicant they started, by its pid file)
+/// and its root removed.
+#[cfg(test)]
+pub fn keeper_scratch_end(k: &KeeperAt) {
+    let r = k.env.iter().find(|(n, _)| n == "WIFI_STA_ROOT").map(|(_, r)| r.clone()).unwrap_or_default();
+    let sup = std::fs::read_to_string(format!("{r}/var/run/wpa_sta.pid")).ok().and_then(|s| s.trim().parse::<i32>().ok());
+    for p in keepers_running(k).into_iter().chain(sup).filter(|p| *p > 1) {
+        // SAFETY: kill(2) on this test's own keepers and the supplicant they started.
+        unsafe { libc::kill(p, libc::SIGKILL) };
+    }
+    if r.starts_with("/tmp/ocbmd_selftest_keeper_") {
+        let _ = std::fs::remove_dir_all(&r);
+    }
 }
 
 /// An address for the tests' listener.
@@ -2241,5 +2493,153 @@ mod tests {
         let took = cut_after(stranger, t0);
         assert!(took >= Duration::from_millis(4500) && took <= Duration::from_millis(6500), "the stranger cut after {took:?}");
         shared.stop.store(true, Ordering::Release);
+    }
+
+    /// `cond` true within `secs` s, looked at every 50 ms.
+    fn wait_for(cond: impl Fn() -> bool, secs: u64) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        cond()
+    }
+
+    /// The keeper's lock as ocbmd reads it (30 Nov 2026): its pid is the keeper's while its /proc command line names the
+    /// script, or with no /proc entry while it lives; the lock's `stopping` naming that pid: stopping. A pid gone, a
+    /// zombie (its command line empty) or now another process's: no keeper, so a stale lock never holds a start up and
+    /// its pid is never signalled.
+    #[test]
+    fn the_keepers_lock_is_read_and_a_stale_one_is_no_keeper() {
+        let r = format!("/tmp/ocbmd_selftest_keeper_at_{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(format!("{r}/lock")).unwrap();
+        let k = KeeperAt { lock: format!("{r}/lock"), proc_dir: format!("{r}/proc"), script: "/script/wifi_sta.sh".into(), ..KeeperAt::adapter() };
+        let mut live = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let _ = gone.wait();
+        let (lp, gp) = (live.id() as i32, gone.id() as i32);
+        let pid = |p: i32| std::fs::write(format!("{r}/lock/pid"), format!("{p}\n")).unwrap();
+        let cmdline = |c: &[u8]| {
+            std::fs::create_dir_all(format!("{r}/proc/{lp}")).unwrap();
+            std::fs::write(format!("{r}/proc/{lp}/cmdline"), c).unwrap();
+        };
+        assert_eq!(keeper_at(&k), Keeper::None, "no pid in the lock");
+        pid(gp);
+        assert_eq!(keeper_at(&k), Keeper::None, "its pid gone (no /proc entry, and kill finds none)");
+        pid(lp);
+        assert_eq!(keeper_at(&k), Keeper::Running(lp), "no /proc entry and the pid alive (a host without /proc)");
+        cmdline(b"sh\0/script/wifi_sta.sh\0");
+        assert_eq!(keeper_at(&k), Keeper::Running(lp), "its command line names the script");
+        std::fs::write(format!("{r}/lock/stopping"), format!("{gp}\n")).unwrap();
+        assert_eq!(keeper_at(&k), Keeper::Running(lp), "a stopping mark of another pid's: running");
+        std::fs::write(format!("{r}/lock/stopping"), format!("{lp}\n")).unwrap();
+        assert_eq!(keeper_at(&k), Keeper::Stopping(lp), "its own pid in the mark: stopping");
+        cmdline(b"sleep\x0030\x00");
+        assert_eq!(keeper_at(&k), Keeper::None, "the pid now another process's: no keeper");
+        cmdline(b"");
+        assert_eq!(keeper_at(&k), Keeper::None, "a zombie (its command line empty): no keeper");
+        std::fs::write(format!("{r}/lock/pid"), "x\n").unwrap();
+        assert_eq!(keeper_at(&k), Keeper::None, "no number");
+        let _ = live.kill();
+        let _ = live.wait();
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// The keeper watch (30 Nov 2026): no look before KEEPER_FIRST from a hotspot's being there (ocbm_boot.sh's keeper,
+    /// or the set-up's restart, comes first), then one each KEEPER_LOOK while a keeper runs; none there again after a
+    /// start: twice the wait each time, 5 min at most; no hotspot: nothing, and KEEPER_FIRST again once there is one.
+    #[test]
+    fn the_keeper_watch_looks_after_its_first_wait_then_each_ten_seconds_and_backs_off() {
+        let mut w = KeeperWatch::default();
+        let t0 = Instant::now();
+        assert!(!w.due(t0, false) && !w.due(t0, true), "the first ask with a hotspot: no look yet");
+        assert!(!w.due(t0 + KEEPER_FIRST - Duration::from_millis(1), true));
+        let t = t0 + KEEPER_FIRST;
+        assert!(w.due(t, true), "KEEPER_FIRST on");
+        w.seen(t, true);
+        assert!(!w.due(t + KEEPER_LOOK - Duration::from_millis(1), true) && w.due(t + KEEPER_LOOK, true), "a keeper running: each 10 s");
+        let mut at = t + KEEPER_LOOK;
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            w.seen(at, false);
+            let mut d = Duration::from_secs(1);
+            while !w.due(at + d, true) {
+                d += Duration::from_secs(1);
+            }
+            waits.push(d.as_secs());
+            at += d;
+        }
+        assert_eq!(waits, [20, 40, 80, 160, 300, 300, 300], "none there again after each start: twice the wait, 5 min at most");
+        w.seen(at, true);
+        assert!(w.due(at + KEEPER_LOOK, true), "one running again: 10 s");
+        assert!(!w.due(at + KEEPER_LOOK, false), "no hotspot (none, mode ap, a set-up to apply): nothing");
+        assert!(!w.due(at + KEEPER_LOOK * 2, true) && w.due(at + KEEPER_LOOK * 2 + KEEPER_FIRST, true), "a hotspot again: KEEPER_FIRST first");
+    }
+
+    /// The 30 Nov 2026 bench (build 2.7.1 ocbm ad0be08): a new hotspot set up over USB while the keeper ran beside a
+    /// phone's CarPlay; ocbmd's restart waited 3 s for the keeper to stop, then started the next one, which found the
+    /// first still stopping, said "already running" and left: no keeper ran after, until the next boot. Here the
+    /// keeper's own script, its stop held up as on the adapter (a SIGTERM waits for the command it runs: here its tick's
+    /// 4 s sleep), and keeper_restart: the first one gone, then one keeper, on the new hotspot, none left as running.
+    #[test]
+    fn a_hotspot_replaced_while_the_keeper_runs_ends_with_one_keeper_on_the_new_one() {
+        let mut k = keeper_scratch("replace", "Old Hotspot", "4");
+        let r = k.env[0].1.clone();
+        let conf = || std::fs::read_to_string(format!("{r}/tmp/wpa_sta.conf")).unwrap_or_default();
+        let ssid = |s: &str| format!("\tssid={}\n", ocbm_link::hex(s.as_bytes()));
+        let log = || std::fs::read_to_string(&k.log).unwrap_or_default();
+        assert_eq!(keeper_restart_now(&k), None, "no keeper yet: one started");
+        assert!(wait_for(|| conf().contains(&ssid("Old Hotspot")) && log().contains("scans every channel (no AP up)"), 10), "the first keeper's first pass:\n{}", log());
+        let Keeper::Running(first) = keeper_at(&k) else { panic!("{:?}\n{}", keeper_at(&k), log()) };
+        // In its tick's sleep now: the SIGTERM waits for it (the next keeper ticks each 0.2 s).
+        std::thread::sleep(Duration::from_millis(300));
+        keeper_scratch_link(&k, "New Hotspot");
+        k.env[1].1 = "0.2".into();
+        let took = keeper_restart_now(&k).expect("the first keeper stopped");
+        assert!(took >= Duration::from_secs(3) && took < KEEPER_STOP_WAIT, "its stop outlasted ad0be08's 3 s, and was waited out ({took:?})");
+        assert!(
+            wait_for(|| conf().contains(&ssid("New Hotspot")) && matches!(keeper_at(&k), Keeper::Running(p) if p != first), 10),
+            "the next keeper on the new hotspot: {:?}\n{}",
+            keeper_at(&k),
+            log()
+        );
+        let running = keepers_running(&k);
+        let Keeper::Running(next) = keeper_at(&k) else { unreachable!() };
+        assert_eq!(running, [next], "exactly one keeper, the lock's");
+        assert!(!log().contains("already running"), "none left as running:\n{}", log());
+        assert_eq!(log().matches("] stopping").count(), 1, "the first one stopped once");
+        keeper_scratch_end(&k);
+    }
+
+    /// A stale lock never holds a start up and its pid is never signalled (30 Nov 2026): its pid now another process's
+    /// (its /proc command line names something else), the restart signals nothing, waits for nothing, and the keeper it
+    /// starts takes the lock; its pid gone (a keeper killed outright), the watch's start does the same.
+    #[test]
+    fn a_stale_keeper_lock_is_never_signalled_and_never_blocks_a_start() {
+        let k = keeper_scratch("stale", "Example Hotspot", "0.2");
+        let r = k.env[0].1.clone();
+        let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let op = other.id() as i32;
+        std::fs::create_dir_all(format!("{r}/proc/{op}")).unwrap();
+        std::fs::write(format!("{r}/proc/{op}/cmdline"), b"sleep\x0030\x00").unwrap();
+        std::fs::create_dir_all(&k.lock).unwrap();
+        std::fs::write(format!("{}/pid", k.lock), format!("{op}\n")).unwrap();
+        assert_eq!(keeper_restart_now(&k), None, "no keeper to stop: nothing signalled, nothing waited for");
+        assert!(wait_for(|| matches!(keeper_at(&k), Keeper::Running(p) if p != op), 10), "the keeper took the lock: {:?}", keeper_at(&k));
+        assert!(other.try_wait().unwrap().is_none(), "the other process was not signalled");
+        let _ = other.kill();
+        let _ = other.wait();
+        keeper_scratch_end(&k);
+        let k = keeper_scratch("stale2", "Example Hotspot", "0.2");
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let _ = gone.wait();
+        std::fs::create_dir_all(&k.lock).unwrap();
+        std::fs::write(format!("{}/pid", k.lock), format!("{}\n", gone.id())).unwrap();
+        keeper_ensure_now(&k);
+        assert!(wait_for(|| matches!(keeper_at(&k), Keeper::Running(p) if p != gone.id() as i32), 10), "taken: {:?}", keeper_at(&k));
+        keeper_scratch_end(&k);
     }
 }

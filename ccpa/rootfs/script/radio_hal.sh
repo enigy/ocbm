@@ -1030,8 +1030,9 @@ scan_stop() {
   [ -n "${_wfw:-}" ] && rm -f "$WL_RESTART"
   _wsp=""; read -r _wsp 2>/dev/null <"${SCAN_T}wpa_scan.pid"
   pid_live "$_wsp" && kill "$_wsp" && { _n=0; while [ "$_n" -lt 20 ] && pid_live "$_wsp"; do _n=$((_n+1)); sleep 0.1; done; }
-  rm -rf "${SCAN_T}wpa_scan.pid" "${SCAN_T}wpa_scan.conf" "$WSCAN"
+  # The interface as it was before the control directory goes: a keeper started meanwhile waits for that directory.
   [ -n "$_wsi" ] && [ $((_wsf & 1)) = 0 ] && ifconfig "$_wsi" down
+  rm -rf "${SCAN_T}wpa_scan.pid" "${SCAN_T}wpa_scan.conf" "$WSCAN"
 }
 # The phone's wireless session still there: btd. Its own exit stops the carplayd it spawned and waits for it, and the
 # teardown SIGKILLs carplayd before btd; no child of this verb may name carplayd (the teardown's pkill -f would take it).

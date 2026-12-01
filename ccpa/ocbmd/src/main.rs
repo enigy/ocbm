@@ -2278,6 +2278,7 @@ impl Daemon {
             }
         }
         self.self_session_tick(now);
+        self.keeper_tick(now);
         self.phone_tick(now);
         self.pairing_code_tick(now);
         self.bt_phase_tick(now);
@@ -4644,6 +4645,26 @@ impl Daemon {
         }
     }
 
+    /// The hotspot mode's keeper watch (wifi::KeeperWatch), each pass and in every start of ocbmd: an Instant's compare
+    /// until a look is due; then the keeper's lock read, no fork, and with none running (or one stopping) one started on
+    /// a thread. Never with a set-up still to apply (its restart comes).
+    fn keeper_tick(&mut self, now: Instant) {
+        let hotspot = self.wifi.pending.is_none() && self.wifi.conf.as_ref().is_some_and(|c| c.ap.is_none() && !c.ssid.is_empty());
+        if !self.wifi.kw.due(now, hotspot) {
+            return;
+        }
+        let running = matches!(wifi::keeper_at(&self.wifi.keeper), wifi::Keeper::Running(_));
+        if !running && !std::path::Path::new(&self.wifi.keeper.script).exists() {
+            eprintln!("[ocbmd] wifi: no {}: no station keeper on this adapter", self.wifi.keeper.script);
+            self.wifi.kw.off = true;
+            return;
+        }
+        self.wifi.kw.seen(now, running);
+        if !running {
+            wifi::keeper_ensure(self.wifi.keeper.clone());
+        }
+    }
+
     /// Apply the link as stored: start or stop taking Wi-Fi hosts, hand the listener a new key, restart the station
     /// keeper for a new hotspot; and when the request came over a Wi-Fi link that the change cuts (a new key, a new
     /// hotspot, a new mode or band, the link removed), close that link: its host reconnects. Mode `ap` (v2): the
@@ -4723,14 +4744,15 @@ impl Daemon {
                         Err(e) => eprintln!("[ocbmd] wifi: the listener could not start ({e}); USB only"),
                     }
                 }
-                // A keeper for a hotspot that came, changed or went (mode `ap` has none: it stops one there was).
+                // A keeper for a hotspot that came, changed or went (mode `ap` has none: it stops one there was). The
+                // restart starts one for the link as stored when it runs, so set-ups in quick succession end on the last.
                 if hotspot_changed && (had_hotspot || !c.ssid.is_empty()) {
-                    wifi::keeper_restart(!c.ssid.is_empty());
+                    wifi::keeper_restart(self.wifi.keeper.clone());
                 }
             }
         }
         if conf.is_none() && had_hotspot {
-            wifi::keeper_restart(false);
+            wifi::keeper_restart(self.wifi.keeper.clone());
         }
         // The band's trial, where this start takes Wi-Fi hosts (a USB-only start on a serializing driver takes none: its
         // next start gives the trial its whole time, wifi::Side::resume_trial).
@@ -8561,6 +8583,45 @@ mod tests {
         d.wifi.stop();
         let _ = std::fs::remove_file(wifi::LINK_FILE);
         let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+    }
+
+    /// The keeper watch (30 Nov 2026: a restart's keeper had left as "already running", and no keeper ran with the new
+    /// hotspot stored until the next boot): ocbmd, on its pass's tick, starts a keeper when none runs and a hotspot is
+    /// stored, at its first look KEEPER_FIRST on, never before; one running is left alone. The keeper's own script, in a
+    /// scratch root.
+    #[test]
+    fn the_daemon_starts_a_station_keeper_when_none_runs_with_a_hotspot_stored() {
+        let wait = |cond: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end && !cond() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            cond()
+        };
+        let mut d = td();
+        let k = wifi::keeper_scratch("watch", "Example Hotspot", "0.2");
+        d.wifi.keeper = k.clone();
+        d.wifi.conf = Some(wifi::LinkConf::on_hotspot(ocbm_link::LinkKey([0x4b; 32]), "Example Hotspot", &"cd".repeat(32)));
+        let log = || std::fs::read_to_string(&k.log).unwrap_or_default();
+        let t0 = Instant::now();
+        d.keeper_tick(t0);
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST - Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(wifi::keepers_running(&k).is_empty() && wifi::keeper_at(&k) == wifi::Keeper::None, "no look before KEEPER_FIRST");
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST);
+        assert!(wait(&|| matches!(wifi::keeper_at(&k), wifi::Keeper::Running(_))), "started at the first look:\n{}", log());
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST + wifi::KEEPER_LOOK * 3);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(wifi::keepers_running(&k).len(), 1, "one running: none more started");
+        assert_eq!(log().matches("keeping the station on the hotspot").count(), 1, "{}", log());
+        // Mode ap set up (no hotspot): its restart stops the keeper, and the watch starts none.
+        wifi::keeper_scratch_link(&k, "");
+        wifi::keeper_restart_now(&k);
+        d.wifi.conf = Some(wifi::LinkConf::on_ap(ocbm_link::LinkKey([0x4b; 32]), wifi::Band::G24, None));
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST * 9);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(wifi::keepers_running(&k).is_empty() && wifi::keeper_at(&k) == wifi::Keeper::None, "mode ap: no keeper\n{}", log());
+        wifi::keeper_scratch_end(&k);
     }
 
     /// Hotspot -> ap is a mode change, not a band change: the AP restarts on the band, no trial (the head unit joins the

@@ -1463,7 +1463,10 @@ while :; do
     wireless_was_owner=1
   elif [ "$wireless_was_owner" = 1 ]; then
     wireless_was_owner=0
-    echo "[sup] wireless session ended (transport flag cleared) -- resetting health state"
+    # Its uptime (no fork): with the keeper's stamped lines it places the phone's leaving, which hostapd's lines (no
+    # time of their own) only order (30 Nov 2026).
+    uptime_now
+    echo "[sup] wireless session ended (transport flag cleared) at uptime $_up_raw -- resetting health state"
     saw_paired=0; saw_record=0; healthy=0; established_since=0; write_healthy 0
   fi
   ap_rescue_tick   # the AP looked for once at each handoff (the AP's safety net, ap_rescue_look)

@@ -10,7 +10,8 @@
 # each pause's end; a join made in a look kept; the next start at once after a stop of its own: round 3b), the
 # station's own address, a start whose pid file comes after its socket (ADDENDUM 11), its waits (no supplicant, one
 # interface, an AP on the station's interface, the seam's wlan lock), the 2.4 GHz fix before each supplicant start
-# (`ocbmd edmac`, ADDENDUM 29), and its clean stop;
+# (`ocbmd edmac`, ADDENDUM 29), its clean stop, and one keeper across a restart (one stopping waited for, a stale lock
+# taken over, the seam's own scan waited for: 30 Nov 2026);
 # and radio_hal.sh's STA mode (mode ap and M3's set-up network are tools/wifi_link_test.sh's). Under every POSIX shell
 # found (sh, dash), and BusyBox's by tools/busybox_suites.sh.
 #
@@ -104,6 +105,16 @@ pf=""; i=""; while [ $# -gt 0 ]; do [ "$1" = -P ] && pf=$2; [ "$1" = -i ] && i=$
 p=$!; ( sleep 0.4; echo "$p" > "$pf" ) </dev/null >/dev/null 2>&1 &
 EOF
 chmod 755 "$S/wpa_late"
+# One that takes 1.5 s to go after its SIGTERM (its own deinit), as the adapter's can (30 Nov 2026).
+cat > "$S/wpa_slow" <<'EOF'
+#!/bin/sh
+echo "wpa_supplicant $*" >> "$STUB_R/calls"
+pf=""; i=""; while [ $# -gt 0 ]; do [ "$1" = -P ] && pf=$2; [ "$1" = -i ] && i=$2; shift; done
+: > "$STUB_R/var/run/wpa_supplicant/$i"
+( trap 'sleep 1.5; exit 0' TERM; while :; do sleep 0.1; done ) </dev/null >/dev/null 2>&1 &
+echo $! > "$pf"
+EOF
+chmod 755 "$S/wpa_slow"
 
 unit() {  # $1 dir, $2 interfaces ("sta0 wlan0"), $3 psk: a scratch adapter with the link set up
   local R="$1" i
@@ -212,6 +223,8 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   kill "$BG"; wait "$BG" 2>/dev/null; BG=""
   check '[ ! -e "$R/var/run/wpa_sta.pid" ] && [ ! -e "$R/var/run/udhcpc_sta.pid" ] && [ ! -e "$R/var/run/wpa_events.pid" ] && [ ! -e "$R/tmp/wifi_link_state" ] && [ ! -d "$R/tmp/.wifi_sta_lock" ]' \
     "SIGTERM: the supplicant, its monitor, the DHCP client, the state and the lock gone"
+  check '[ "$(grep -o "\] stopp[a-z]*" "$R/tmp/box.log" | tr "\n" " ")" = "] stopping ] stopped " ]' \
+    "  said as it began and once it was done (stopping, then stopped: the station's side gone)"
   check '! grep -q "another control directory" "$R/calls" && ! grep -q "^wpa_cli" "$R/calls"' \
     "  every request through ocbmd wpa to the keeper's control directory; the wpa_cli left beside it never called"
 
@@ -676,6 +689,66 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   # A second keeper while one runs: it leaves at once.
   R="$T/l"; unit "$R" "sta0 wlan0" "$HASH"; mkdir -p "$R/tmp/.wifi_sta_lock"; echo $$ > "$R/tmp/.wifi_sta_lock/pid"
   check '[ "$(env WIFI_STA_ROOT="$R" WIFI_STA_ONCE=1 "$sh" "$KEEPER" 2>&1)" = "[wifi_sta] already running (pid $$)" ]' "one keeper at a time"
+  # 30 Nov 2026 (ad0be08): a new hotspot set up while the keeper ran; ocbmd's restart SIGTERMed it, waited 3 s and
+  # started the next one, which found it still stopping, said "already running" and left: no keeper after that. One
+  # stopping (its lock's mark: its trap's, or ocbmd's) is waited for, starting nothing, then this one takes the lock.
+  R="$T/sw"; unit "$R" "sta0 wlan0" "$HASH"
+  sh -c 'trap "exit 0" TERM; while :; do sleep 0.1; done' </dev/null >/dev/null 2>&1 & OLD=$!
+  mkdir -p "$R/tmp/.wifi_sta_lock"; echo "$OLD" > "$R/tmp/.wifi_sta_lock/pid"; echo "$OLD" > "$R/tmp/.wifi_sta_lock/stopping"
+  keep "$R" "$sh" & NK=$!
+  n=0; while [ "$n" -lt 50 ] && ! grep -q "is stopping: this one starts" "$R/tmp/box.log" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  sleep 0.4
+  check 'grep -q "(pid $OLD) is stopping: this one starts once it has ended" "$R/tmp/box.log" && ! grep -q "^wpa_supplicant" "$R/calls" 2>/dev/null' \
+    "a keeper stopping (its lock's mark): the next one waits for it and starts nothing (ad0be08: left as already running)"
+  kill "$OLD"; wait "$OLD" 2>/dev/null; rm -rf "$R/tmp/.wifi_sta_lock"
+  wait "$NK"
+  check 'grep -q "^wpa_supplicant " "$R/calls"' "  once it has gone: this one takes the lock and starts its supplicant"
+  # A stale lock: its pid now another process's, or a zombie's (/proc's command line: something else, or empty): taken
+  # over, and that process left alone (ad0be08: "already running", for a pid that was no keeper's).
+  for kind in other zombie; do
+    R="$T/st$kind"; unit "$R" "sta0 wlan0" "$HASH"
+    sh -c 'while :; do sleep 0.1; done' </dev/null >/dev/null 2>&1 & OP=$!
+    mkdir -p "$R/tmp/.wifi_sta_lock" "$R/proc/$OP"; echo "$OP" > "$R/tmp/.wifi_sta_lock/pid"
+    case $kind in other) echo "sleep 0.1" ;; zombie) : ;; esac > "$R/proc/$OP/cmdline"
+    keep "$R" "$sh"
+    check 'grep -q "^wpa_supplicant " "$R/calls" && kill -0 "$OP" 2>/dev/null' \
+      "a lock whose pid is $( [ $kind = other ] && echo "another process's now" || echo "a zombie's" ): taken over, that process left alone"
+    kill "$OP"; wait "$OP" 2>/dev/null
+  done
+  # The bench's whole sequence: a keeper on one hotspot, its supplicant 1.5 s to go; the link replaced, then ocbmd's
+  # restart as it runs now (the lock marked, SIGTERM), the next keeper started at once, before the first is gone. One
+  # keeper at the end, the next one, on the new hotspot; none left as running.
+  R="$T/rl"; unit "$R" "sta0 wlan0" "$HASH"; ln -sf "$S/wpa_slow" "$R/usr/sbin/ocbm-wpa_supplicant"
+  env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+    "$sh" "$KEEPER" >/dev/null 2>&1 &
+  K1=$!
+  n=0; while [ "$n" -lt 100 ] && [ ! -s "$R/tmp/wifi_link_state" ]; do n=$((n + 1)); sleep 0.1; done
+  printf 'key=%s\nssid_hex=4e657720486f7473706f74\npsk=%s\n' "$(printf '22%.0s' $(seq 32))" "$HASH" > "$R/etc/ocbm/wifi_link"
+  echo "$K1" > "$R/tmp/.wifi_sta_lock/stopping"; kill "$K1"
+  env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+    "$sh" "$KEEPER" >"$R/out" 2>&1 &
+  BG=$!
+  n=0; while [ "$n" -lt 100 ] && ! grep -qx "	ssid=4e657720486f7473706f74" "$R/tmp/wpa_sta.conf" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  wait "$K1" 2>/dev/null
+  check '! kill -0 "$K1" 2>/dev/null && [ "$(cat "$R/tmp/.wifi_sta_lock/pid" 2>/dev/null)" = "$BG" ] && kill -0 "$BG" 2>/dev/null && grep -qx "	ssid=4e657720486f7473706f74" "$R/tmp/wpa_sta.conf"' \
+    "a hotspot replaced while the keeper ran (its supplicant slow to go): the first gone, the next keeping the new one"
+  check '! grep -q "already running" "$R/out" && [ "$(grep -c "^wpa_supplicant -B" "$R/calls")" = 2 ]' \
+    "  none left as running; one supplicant start each"
+  kill "$BG"; wait "$BG" 2>/dev/null; BG=""
+  # The seam's own scan on sta0 (radio_hal.sh wifi_scan, begun before the hotspot was set up: its supplicant's control
+  # directory there): no supplicant of the keeper's beside it; the scan over, the keeper's starts.
+  R="$T/ss"; unit "$R" "sta0 wlan0" "$HASH"; mkdir -p "$R/var/run/wpa_scan"
+  env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+    "$sh" "$KEEPER" >/dev/null 2>&1 &
+  BG=$!
+  n=0; while [ "$n" -lt 50 ] && ! grep -q "the seam's own scan runs on sta0" "$R/tmp/box.log" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  sleep 0.4
+  check 'grep -q "the seam.s own scan runs on sta0: the supplicant starts once it is over" "$R/tmp/box.log" && ! grep -q "^wpa_supplicant" "$R/calls" 2>/dev/null' \
+    "the seam's own scan on sta0 (its control directory): no supplicant of the keeper's beside it"
+  rm -rf "$R/var/run/wpa_scan"
+  n=0; while [ "$n" -lt 50 ] && ! grep -q "^wpa_supplicant" "$R/calls" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  check 'grep -q "^wpa_supplicant " "$R/calls"' "  the scan over (its directory gone): the keeper's starts"
+  kill "$BG"; wait "$BG" 2>/dev/null; BG=""
 
   echo "== wifi_sta_dhcp.sh under $sh"
   B="$T/hook"; mkdir -p "$B/tmp"; : > "$B/calls"
