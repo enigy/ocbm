@@ -867,9 +867,16 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   1 Dec benches) should end none from either side; not benched. A host that is really gone now holds the box against
   Wi-Fi hosts until 5 to 6 s after it went (was 2 to 3 s; USB hosts as before, not held off by it), and a link that does
   end leaves its host 3 to 4 s of the 10 s heartbeat grace to attach again (was 6 to 7 s). Audio is never read-gated:
-  what a stall queues (about 0.2 MB of AAC in 6 s, under the 1 MiB OUT_QUEUE_CAP) now arrives late where the dead link
-  used to clear it, and Carlink's media lane plays it at its own pace (a 2 MiB pipe), so whether music then runs a stall
-  behind until it pauses is for the bench. The
+  what a stall queues (about 0.2 MB of AAC in 6 s, under the 1 MiB OUT_QUEUE_CAP) now arrives late, in one burst, where
+  the dead link used to clear it, and the 1 Dec bench heard music stay about 3 s behind after a stall. Carlink `c972741`
+  skips it at the sink, the box unchanged (it forwards seam bytes unparsed, and what sits in its pipe and socket buffers
+  is past its reach): its Wi-Fi transport calls a record after 1.5 s of nothing a stall (this box sends one each second
+  at least), and for 3 s after it each audio stream skips, before decrypt, the packets whose clear RTP timestamp puts
+  them more than their ordinary spread + 100 ms (150-600 ms) behind their baseline, until its first live one; one
+  `audio catch-up:` line each. Not benched. The 1 Dec bench also saw an outage of about 3.5 s reach Carlink as more
+  than 6 s of silence (closed by its dead rule; the box's rtt 34-45 ms, retrans 0/7 just before), most likely the box's
+  TCP backing its retransmissions off (with that RTT about 0.24, 0.72, 1.7, 3.6, 7.4 s after the first loss; inferred,
+  not measured). The
   update package needs room
   for the supplicant again (round 1: 3,880 KB of a final adapter's 3,900; round 2, without it: 3,447; this round's
   figure in the hand-off notes; 30 Nov, MGMT_WIFI_SCAN: 3,900 exactly, and the owner raised the planning estimate to
