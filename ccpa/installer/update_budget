@@ -9,7 +9,13 @@
 #           needed 3900 exactly, and FORCE's scripts each took one 4 KB block more). The binding check is the
 #           update's own on the adapter (ccpa/installer/ocbm_update.sh): its free flash against only the files that
 #           differ from what it runs, plus the 384 KB spare; short of that it refuses and changes nothing. Measured
-#           margins, 30 Nov: a published-2.7.1 adapter needs about 1947 KB free for that package, the owner's truck
-#           (final, 2.7.1) had about 3524 KB free, and the dev adapter needs 852 KB.
+#           margins, 30 Nov: a published-2.7.1 adapter needs about 1947 KB free for that package, and the dev adapter
+#           needs 852 KB. Free flash on a final adapter (corrected 1 Dec 2026): the owner's truck read 4,216-4,668 KB
+#           free on published versions, outside update trials, and about 4,224 KB on published 2.7.1; the "about
+#           3524 KB" noted here on 30 Nov was read while it ran a Wi-Fi-link bench build with ocbm-wpa_supplicant on it.
+#           Kept at 3950 on 1 Dec, when release packages went to two steps (docs/ops/00_BUILD_AND_DEPLOY.md, "Update
+#           packages"; a release then needs the 2.7.1 figure, about 1,967 KB): final_kb is what a final adapter can
+#           count on, below every reading above, not a package's size, and the bench packages, which name every
+#           published version, still need their 1.0.1 figure (3,917 KB at 6993910) to fit under it.
 final_kb=3950
 trial_kb=1252

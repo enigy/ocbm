@@ -880,8 +880,10 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   update package needs room
   for the supplicant again (round 1: 3,880 KB of a final adapter's 3,900; round 2, without it: 3,447; this round's
   figure in the hand-off notes; 30 Nov, MGMT_WIFI_SCAN: 3,900 exactly, and the owner raised the planning estimate to
-  3,950, `ccpa/installer/update_budget`, whose note has the measured margins). A newer driver (the plan's option 2) was
-  judged a no-go on 27 Nov.
+  3,950, `ccpa/installer/update_budget`, whose note has the measured margins). Those are the figures from 1.0.1; since
+  1 Dec the release package updates from 2.7.1 alone (two steps for older adapters, the owner's decision), so the
+  release needs the 2.7.1 figure, 1,967 KB at `6993910`, and the 1.0.1 figure (3,917) binds the bench package only
+  (docs/ops/00_BUILD_AND_DEPLOY.md, "Update packages"). A newer driver (the plan's option 2) was judged a no-go on 27 Nov.
 
 - **An inbound RCS `'sync'` obliges a `'rply'`; the box logs and does not send one — BLOCKED, not
   merely unstarted.** `_controlServer_sendResponseInternal` writes `messageType = 0` while the
@@ -1210,6 +1212,15 @@ The macOS host app (`host/MacHost`) left the tree in OCBM 1.0.5; its items are a
 - **No Linux CI job runs the BusyBox suites under BusyBox 1.32.1, the adapter's.** `shell-tests.yml` runs
   the shell suites on macOS under sh and dash only, so an applet difference (1.32.1's `tr` has no
   `[:print:]`, found in the Mac's round 2 for 2.6.0, `e27af19`) is not caught in CI. Not in 2.6.0.
+
+- **Two-step updates from 2.7.1 (the owner's decision, 1 Dec 2026): the firmware side is done; Carlink's side and a
+  bench are open.** Done: the recipe (the next release's package names 2.7.1's published sums alone, FROM_MIN 2.7.1),
+  `make_ocbm_update.sh`'s guards for it, `update_budget`'s corrected free-flash note, and offline tests that every
+  published updater refuses such a package cleanly and 2.7.1's takes it (docs/ops/00_BUILD_AND_DEPLOY.md, "Update
+  packages"). Open: Carlink pins v2.7.1's package beside the release's, offers 2.7.1 as "step 1 of 2" to an adapter
+  older than 2.7.1, and offers step 2 only after step 1 has committed, with its own confirm, never unasked; and a bench
+  of both steps over USB and from a stick (two passes) on an adapter on 2.7.0 or older, with the free flash before and
+  after each step.
 
 ---
 

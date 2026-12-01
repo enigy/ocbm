@@ -142,12 +142,38 @@ should come back on its own, as at the start of every drive. On the first adapte
 | State | What it means | Free flash |
 | --- | --- | --- |
 | Trial | Where step 5 leaves it. OCBM runs and Carlinkit's firmware stays on the flash as a fallback; the self-test runs at every start; Carlink offers the way back to stock. | About 1 MB (964 KB on the first adapter, whose backup carried the community firmware's extras) |
-| Final | After a Carlink build that confirms the install (`MGMT_INSTALL_CONFIRM`) has run a session, the Carlinkit stack is removed when that session ends. | About 4 MB |
+| Final | After a Carlink build that confirms the install (`MGMT_INSTALL_CONFIRM`) has run a session, the Carlinkit stack is removed when that session ends. | Typically about 4.2 to 4.7 MB |
 
 An adapter with `CAP_UPDATE` takes an update package the app pushes over the OCBM link and installs it
 as a trial that falls back to the version it replaced if the self-test fails
-(`ccpa/installer/ocbm_update.sh`). It needs flash for the changed files, at about 0.7 of their size,
-plus 384 KB spare. In trial, small updates fit; one that replaces `carplayd` (about 1.9 MB) needs final.
+(`ccpa/installer/ocbm_update.sh`). **An update needs free flash while it runs.** The files it replaces
+stay on the adapter until the new version has passed its trial, so that the adapter can go back to
+them, and the new files sit beside them: it needs room for the changed files, at about 0.7 of their
+size, plus 384 KB kept spare. Without that room it refuses and changes nothing. In trial, small
+updates fit; one that replaces `carplayd` (about 1.9 MB) needs final, and so far every release
+package has needed final.
+
+**Adapters older than 2.7.1 update in two steps.** From the release after 2.7.1, an update package
+updates from OCBM 2.7.1 only. An adapter on 2.7.0 or older first updates to 2.7.1, with the
+published v2.7.1 package, and then to the new release. Each step is an update of its own, with its
+own trial, and the second needs its room only after the first has finished and its old files are
+gone. Handed the new package first, an older adapter refuses it ("This package updates OCBM 2.7.1 or
+newer; the adapter runs 2.7.0.") and nothing changes. In Carlink the two steps come one at a time:
+2.7.1 as step 1 of 2, then the new release once 2.7.1 has passed its trial, each with its own
+confirm. The most free flash each step needs:
+
+| The adapter runs | Step 1: to 2.7.1 | Step 2: to the new release |
+| --- | --- | --- |
+| 1.0.1 to 1.0.4 | about 3,350 KB | about 1,970 KB |
+| 1.0.5 or 1.0.6 | about 3,310 KB | about 1,970 KB |
+| 2.0.0 to 2.6.0 | about 2,930 KB | about 1,970 KB |
+| 2.6.1 or 2.6.5 | about 2,580 KB | about 1,970 KB |
+| 2.7.0 | about 2,470 KB | about 1,970 KB |
+| 2.7.1 | (none: one step) | about 1,970 KB |
+
+The step 2 figure is for this branch's programs; the new release's notes give its own. A
+finished adapter typically has about 4.2 to 4.7 MB free, so both steps fit; one still in its install
+trial (about 1.2 MB free) finishes its install first (in Carlink: Remove stock CarPlay).
 
 **From a USB stick, with no internet and no computer.** Put the package and its checksum file
 (`ocbm-update-X.Y.Z.tgz` and `ocbm-update-X.Y.Z.tgz.sha256`, from the enigy/ocbm releases page) on any
@@ -162,6 +188,13 @@ without room for the update, the report says so: remove stock CarPlay in Carlink
 stock and install the full image. While the install waits for its finish (confirmed), the package is
 left untouched until a later start.
 
+**Two steps from a stick are two passes.** The adapter takes one package per start, and with two
+packages on the stick it uses neither. Put the v2.7.1 package and its `.sha256` on the stick alone
+and start the adapter. Once it has run with Carlink (that ends the update's trial) and
+`OCBM_RESULT.txt` says UPDATED, put the new package and its `.sha256` on the stick in their place and
+start the adapter again (turn the vehicle on, or unplug the adapter and plug it back in). A package
+the adapter refused is renamed `.refused`: copy it to the stick again for the next pass.
+
 **With the image instead.** The same `A15W_Update.img` that converts a stock adapter also updates one
 already on OCBM, in trial or final: put it on a stick and start the adapter with it in. It installs
 as an update (newer versions only, same trial and fallback), and `OCBM_RESULT.txt` says UPDATING, then
@@ -171,6 +204,9 @@ as a package: the files that changed since the installed version, at about 0.7 o
 1.2 MB on flash, and a trial installed over leftovers of a hand install has about 900 KB, so there it is
 REFUSED with "Not enough flash". In a trial, go back to stock in Carlink and install the new image fresh
 (the Bluetooth name, identity and phone pairing are kept), or remove stock CarPlay first.
+The image is one step from any OCBM version: it brings its own updater and needs no 2.7.1 first, but
+it needs the room for the whole update at once: about 3.9 MB from 1.0.x, about 3.5 MB from 2.0.0
+to 2.7.0, and about 2 MB from 2.7.1. On a stock adapter it installs OCBM in one step, as before.
 A final adapter also runs Carlinkit's own images from a stick, as stock does; see
 `docs/ops/01_RECOVERY.md` for what that leaves.
 

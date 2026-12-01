@@ -51,9 +51,26 @@ Everything above the kernel is rewritten open-source.
 |---|---|
 | Build the box daemons and the host CLI | `./build.sh` — detail in [`docs/ops/00_BUILD_AND_DEPLOY.md`](docs/ops/00_BUILD_AND_DEPLOY.md) |
 | Install OCBM on a stock adapter | Carlink's adapter page, or the installer image (`tools/make_ocbm_installer.sh`) from a USB stick |
+| Update an adapter that runs OCBM | Carlink's adapter page, or the update package from a USB stick: [below](#updating-an-adapter-that-runs-ocbm) |
 | Move a hand-installed adapter to the one-file install (over-the-air updates) | [`MIGRATING.md`](MIGRATING.md) |
 | Recover a wedged or bricked box | [`docs/ops/01_RECOVERY.md`](docs/ops/01_RECOVERY.md) |
 | Verify a change before committing | `tools/run_tests.sh`, `python3 tools/docs_check.py`, and the test plans in [`docs/ops/02_TESTING.md`](docs/ops/02_TESTING.md) |
+
+## Updating an adapter that runs OCBM
+
+An update needs free flash while it runs: the files it replaces stay on the adapter until the new version has passed its
+trial, so that the adapter can go back to them, and the new files sit beside them (at about 0.7 of their size, with
+384 KB kept spare). A finished adapter (stock CarPlay removed) typically has about 4.2 to 4.7 MB free; one still in its
+install trial has about 1.2 MB, and finishes its install first.
+
+From the release after 2.7.1, the update package updates from OCBM 2.7.1 only. An adapter on 2.7.0 or older updates in
+two steps: to 2.7.1 first, with the published v2.7.1 package (it needs about 2.5 to 3.3 MB free, depending on the version
+the adapter runs), then to the new release (about 2 MB). Each step is a trial of its own, and Carlink asks before each.
+From a USB stick that is two passes, one package on the stick at a time: v2.7.1's first, then the new one once
+`OCBM_RESULT.txt` says UPDATED. The installer image is still one step, on a stock adapter and on any OCBM version, given
+room for the whole update at once. Details and figures: [`MIGRATING.md`](MIGRATING.md), "After the migration: trial,
+final and updates"; for maintainers, [`docs/ops/00_BUILD_AND_DEPLOY.md`](docs/ops/00_BUILD_AND_DEPLOY.md), "Update
+packages".
 
 ## The one hard constraint (the vendor floor)
 
