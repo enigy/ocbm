@@ -202,6 +202,12 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   rm -f "$d/rebooted"; mkdir -p "$d/run"; echo 1 > "$d/run/host_present"; refresh "$d"; snap "$d/root" > "$d/b6"; run_once "$sh" "$d"; rc=$?
   check '[ $rc = 1 ] && grep -q "^OCBM install: WAITING FOR THE NEXT START" "$d/stick/OCBM_RESULT.txt" && [ "$(snap "$d/root")" = "$(cat "$d/b6")" ] && [ -e "$d/stick/A15W_Update.img" ] && [ ! -e "$d/rebooted" ] && [ ! -e "$d/update" ]' \
     "an app connected (a stick put in mid-drive): the image waits for the next start, nothing changed, the unpacked image gone from RAM"
+  # The image stays one step (1 Dec 2026, when release packages went to two steps from 2.7.1): the package once.sh makes
+  # of its payload updates from any OCBM (FROM_MIN 0.0.0), so an adapter older than a release package's FROM_MIN takes
+  # the image at once. Its updater, stopped just before it places anything, shows the package it was handed.
+  e="$T/$sh-imgmin"; cp -pR "$d" "$e"; rm -f "$e/run/host_present" "$e/run/box.log" "$e/rebooted"; refresh "$e"; run_once "$sh" "$e" STOP_AT=place
+  check '[ "$(cat "$e/run/ocbm-update/FROM_MIN" 2>/dev/null)" = 0.0.0 ] && grep -q "updating 0.9.0 ocbm older to $VER" "$e/run/box.log" && [ ! -e "$e/root/etc/ocbm/update_pending" ] && [ "$(cat "$e/root/usr/sbin/ocbmd")" = old-ocbmd ]' \
+    "the image's own package updates from any OCBM (FROM_MIN 0.0.0): one step from 0.9.0, every check of its updater passed"
   rm -f "$d/run/host_present" "$d/rebooted"; refresh "$d"; run_once "$sh" "$d"; rc=$?
   check '[ $rc = 1 ] && grep -q "^OCBM install: UPDATING" "$d/stick/OCBM_RESULT.txt" && grep -q "No update is guaranteed" "$d/stick/OCBM_RESULT.txt" && [ -e "$d/rebooted" ] && grep -qx placed "$d/root/etc/ocbm/update_pending" && [ -e "$d/stick/A15W_Update.img.used" ] && [ -e "$d/root/etc/ocbm/stick_update" ]' \
     "an older OCBM installed: the image updates it through ocbm_update.sh, used once, and restarts into the trial"

@@ -488,6 +488,44 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check '[ $rc = 1 ] && grep -q "already runs OCBM 1.1.0" "$d/root/etc/ocbm/update_result"' "but older than 1.1.0 itself"
   NEW="$NEW_SAVE"
 
+  # Two steps (the owner's decision, 1 Dec 2026): a release package names 2.7.1's sums alone, so it carries only what
+  # changed since 2.7.1 and says FROM_MIN 2.7.1. Each published version's own updater, where git has it (its tag; 1.0.1
+  # has none and was built at bd4a13c), refuses it at FROM_MIN before it counts a file: one line in update_result, nothing
+  # else written, no restart. Without that history (a shallow clone) this tree's updater, 2.7.1's, stands in.
+  echo "== $sh: a release package from 2.7.1 alone: every older published version refuses it, 2.7.1 takes it"
+  OLD_SAVE="$OLD"; NEW_SAVE="$NEW"; NEW="2.8.0 ocbm next"
+  for v in 1.0.1 1.0.2 1.0.3 1.0.4 1.0.5 1.0.6 2.0.0 2.5.0 2.6.0 2.6.1 2.6.5 2.7.0 2.7.1; do
+    OLD="$v ocbm published"; d="$T/$sh-two-$v"; make_box "$d" final
+    ref="v$v"; [ "$v" = 1.0.1 ] && ref=bd4a13c
+    who="this tree's updater"
+    if git -C "$REPO" show "${ref}:ccpa/installer/ocbm_update.sh" > "$d/published_update.sh" 2>/dev/null && [ -s "$d/published_update.sh" ]; then
+      cp "$d/published_update.sh" "$d/root/script/ocbm_update.sh"; who="its own updater"
+    fi
+    make_pkg "$d/run/ocbm-update.tgz" "" 2.7.1
+    update "$sh" "$d"; rc=$?
+    if [ "$v" = 2.7.1 ]; then
+      check '[ $rc = 0 ] && grep -qx placed "$d/root/etc/ocbm/update_pending" && [ -e "$d/rebooted" ]' \
+        "OCBM 2.7.1 ($who) takes it: placed, restarting into its trial"
+    else
+      check '[ $rc = 1 ] && is_old "$d" && [ "$(cat "$d/root/etc/ocbm/update_result")" = "refused $NEW: This package updates OCBM 2.7.1 or newer; the adapter runs $v." ] && [ ! -e "$d/rebooted" ] && [ ! -d "$d/run/ocbm_mode.lock" ] && [ ! -d "$d/run/ocbm-update" ]' \
+        "OCBM $v ($who) refuses it, nothing changed"
+    fi
+  done
+  # A bench unit runs a bench build that keeps the last published number, 2.7.1. The package leaves out every file the
+  # release has as 2.7.1 had it, so a unit whose own copy of one of those differs is refused ("lacks"), nothing changed;
+  # one whose bench files are all files the release changes too takes it.
+  OLD="2.7.1 ocbm bench"; d="$T/$sh-two-bench"; make_box "$d" final
+  printf 'bench-btd\n' > "$d/root/usr/sbin/btd"; make_pkg "$d/run/ocbm-update.tgz" "" 2.7.1
+  update "$sh" "$d"; rc=$?
+  check '[ $rc = 1 ] && is_old "$d" && [ "$(content "$d" usr/sbin/btd)" = bench-btd ] && [ "$(cat "$d/root/etc/ocbm/update_result")" = "refused $NEW: The package lacks /usr/sbin/btd, which this adapter needs: it updates from OCBM 2.7.1, and the adapter runs 2.7.1." ]' \
+    "a bench unit labelled 2.7.1 whose btd differs, which the release left as 2.7.1 had it: refused (lacks), nothing changed"
+  d="$T/$sh-two-bench2"; make_box "$d" final
+  printf 'bench-ocbmd\n' > "$d/root/usr/sbin/ocbmd"; make_pkg "$d/run/ocbm-update.tgz" "" 2.7.1
+  update "$sh" "$d"; rc=$?
+  check '[ $rc = 0 ] && grep -qx placed "$d/root/etc/ocbm/update_pending" && [ "$(content "$d" usr/sbin/ocbmd)" = new-ocbmd ]' \
+    "a bench unit labelled 2.7.1 whose ocbmd differs, which the release changes too: takes it"
+  OLD="$OLD_SAVE"; NEW="$NEW_SAVE"
+
   # Offline, from a USB stick (Scott, 3 Nov): no internet on the head unit and no computer.
   echo "== $sh: an update from a USB stick"
   d="$T/$sh-stick"; make_box "$d" final; stick_pkg "$d" dispatch; boot "$sh" "$d"
@@ -553,10 +591,12 @@ cp "$INST/retired.list" "$b/inst/retired.list"
 echo 1.0.0 > "$b/inst/VERSION"
 printf 'final_kb=3900\ntrial_kb=1252\n' > "$b/inst/update_budget"
 export BIN_DIR="$b/bin" IRS_BIN="$b/irs" INSTALLER_DIR="$b/inst" PUBLISHED=""   # no published versions but those named below
+stage_payload() {  # $1 dir: the payload's files as the installer image would carry them
+  rm -rf "$1"; mkdir -p "$1"
+  "$REPO/tools/make_ocbm_installer.sh" --sources | while IFS='|' read -r src dst; do mkdir -p "$1/$(dirname "$dst")"; cp "$src" "$1/$dst"; done
+}
 src_sums() {  # the payload's SHA256SUMS as the installer image would carry it
-  local s="$b/stage"; rm -rf "$s"; mkdir -p "$s"
-  "$REPO/tools/make_ocbm_installer.sh" --sources | while IFS='|' read -r src dst; do mkdir -p "$s/$(dirname "$dst")"; cp "$src" "$s/$dst"; done
-  sums_of "$s"; rm -rf "$s"
+  stage_payload "$b/stage"; sums_of "$b/stage"; rm -rf "$b/stage"
 }
 src_sums > "$b/from/SHA256SUMS"; echo "1.0.0 ocbm base" > "$b/from/VERSION"
 check '! "$REPO/tools/make_ocbm_update.sh" --from "$b/from/SHA256SUMS" "$b/out" >/dev/null 2>&1' "refuses to build a package of the version it updates from"
@@ -593,6 +633,66 @@ check '[ $rc = 0 ] && [ "$(cd "$b/x/files" && find . -type f | sed "s|^\./||" | 
   "files/ holds a file that differs from any one published version (iap_role_switch, 1.0.5 only)"
 check '[ "$(cat "$b/x/FROM_MIN")" = 1.0.0 ] && echo "$out" | grep -q "iap_role_switch (differs from 1.0.5)" && echo "$out" | grep -q "checked against 1.0.5 1.0.0"' \
   "FROM_MIN is the oldest given, and the build names the versions it checked"
+
+echo "== make_ocbm_update.sh: a release package from the last published version alone (two steps, 1 Dec 2026)"
+# Published here: 1.0.0 (from/), 1.0.5 (from2/) and 1.1.0, the payload as it stands now (ocbmd v2; from3/, its files
+# kept in pub110/ for an adapter on it). The next version, 1.2.0, changes btd.
+mkdir -p "$b/from3"; stage_payload "$b/pub110"; sums_of "$b/pub110" > "$b/from3/SHA256SUMS"; echo "1.1.0 ocbm pub110" > "$b/from3/VERSION"
+echo 1.2.0 > "$b/inst/VERSION"; printf 'btd v2\n' > "$b/bin/btd"
+pk2="$b/out/ocbm-update-1.2.0.tgz"
+unpack2() { rm -rf "$b/x"; mkdir -p "$b/x" && (cd "$b/x" && gzip -dc "$pk2" | tar -xf -); }
+files2() { (cd "$b/x/files" && find . -type f | sed "s|^\./||" | LC_ALL=C sort | tr "\n" " "); }
+kb() { local s; s=$(du -k "$1" | cut -f1); echo $(( (s * 7 + 9) / 10 )); }   # as both scripts count
+out=$(PUBLISHED="1.0.0 1.0.5 1.1.0" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out" 2>&1); rc=$?; unpack2
+check '[ $rc = 0 ] && [ "$(cat "$b/x/FROM_MIN")" = 1.1.0 ] && [ "$(files2)" = "usr/sbin/btd " ]' \
+  "--from 1.1.0 alone: FROM_MIN 1.1.0, and files/ holds only what changed since 1.1.0"
+need_one=$(sed -n 's/^need_kb=//p' "$b/x/ROOM")
+check '[ "$need_one" = $((384 + $(kb "$b/bin/btd"))) ] && echo "$out" | grep -q "about $need_one KB on flash"' \
+  "ROOM's need_kb is a 1.1.0 adapter's figure: btd at 0.7 of its size, plus the 384 KB spare ($need_one KB)"
+check 'echo "$out" | grep -q "checked against 1.1.0; adapters on older OCBM update to 1.1.0 first)"' \
+  "the build says adapters on older versions update to 1.1.0 first"
+# The same figure on the adapter: a final adapter on 1.1.0 (its files the payload above) counts it as the build did, and
+# takes the package with exactly that much free, not one KB less.
+box110() {  # $1 dir: a final adapter on 1.1.0, the package in its /tmp
+  local R="$1/root"; rm -rf "$1"
+  mkdir -p "$R/etc/ocbm" "$1/run" "$1/sys/bus/sdio/devices/mmc0" "$1/sys/module/libcomposite/parameters" "$1/proc"
+  cp -pR "$b/pub110/." "$R/"; mv "$R/script/ocbm_dispatch.sh" "$R/script/start_main_service.sh"
+  echo final > "$R/script/ocbm_mode"; echo "1.1.0 ocbm pub110" > "$R/etc/ocbm/installed_version"; echo A15W > "$R/etc/box_product_type"
+  echo 0x9159 > "$1/sys/bus/sdio/devices/mmc0/device"; echo 0 > "$1/sys/module/libcomposite/parameters/mfgmode"
+  cp "$pk2" "$1/run/ocbm-update.tgz"
+}
+upd110() {  # $1 dir, $2 the free flash the adapter reports
+  env ROOT="$1/root" SYS="$1/sys" PROC="$1/proc" RUN="$1/run" REBOOT="touch $1/rebooted" FAKE_FREE_KB="$2" \
+    sh "$1/root/script/ocbm_update.sh" "$1/run/ocbm-update.tgz" > "$1/out" 2>&1
+}
+box110 "$b/a1"; upd110 "$b/a1" "$need_one"; rc=$?
+check '[ $rc = 0 ] && grep -q " 1 files, ~$((need_one - 384)) KB on flash; $need_one KB free" "$b/a1/out" && grep -qx placed "$b/a1/root/etc/ocbm/update_pending"' \
+  "a 1.1.0 adapter counts the same ~$((need_one - 384)) KB plus the spare, and with $need_one KB free takes it"
+box110 "$b/a2"; upd110 "$b/a2" $((need_one - 1)); rc=$?
+check '[ $rc = 1 ] && grep -q "^refused 1.2.0 ocbm .*: Not enough flash: $((need_one - 1)) KB free" "$b/a2/root/etc/ocbm/update_result" && [ ! -e "$b/a2/root/etc/ocbm/update_pending" ]' \
+  "  with one KB less it refuses, nothing changed"
+box110 "$b/a3"; echo "1.0.5 ocbm other" > "$b/a3/root/etc/ocbm/installed_version"; upd110 "$b/a3" 99999; rc=$?
+check '[ $rc = 1 ] && grep -q "updates OCBM 1.1.0 or newer; the adapter runs 1.0.5" "$b/a3/root/etc/ocbm/update_result" && [ ! -e "$b/a3/root/etc/ocbm/update_pending" ]' \
+  "an adapter on 1.0.5 refuses it at FROM_MIN, whatever its room: it takes 1.1.0 first"
+# The one-step package of before 1 Dec, from every published version, for comparison: FROM_MIN 1.0.0, the oldest's figure.
+out=$(PUBLISHED="1.0.0 1.0.5 1.1.0" "$REPO/tools/make_ocbm_update.sh" --from "$b/from/SHA256SUMS" --from "$b/from2/SHA256SUMS" --from "$b/from3/SHA256SUMS" "$b/out" 2>&1); rc=$?; unpack2
+check '[ $rc = 0 ] && [ "$(cat "$b/x/FROM_MIN")" = 1.0.0 ] && [ "$(files2)" = "usr/bin/iap_role_switch usr/sbin/btd usr/sbin/ocbmd " ] && [ "$(sed -n "s/^need_kb=//p" "$b/x/ROOM")" -gt "$need_one" ] && ! echo "$out" | grep -q "first)"' \
+  "from every published version instead (one step): FROM_MIN 1.0.0, three files, a larger need_kb, no step note"
+# Guards for the two-step case.
+mkdir -p "$b/from4"; cp "$b/from3/SHA256SUMS" "$b/from4/"; echo "1.1.5 ocbm unpublished" > "$b/from4/VERSION"
+check 'PUBLISHED="1.0.0 1.0.5 1.1.0" "$REPO/tools/make_ocbm_update.sh" --from "$b/from4/SHA256SUMS" "$b/out" 2>&1 >/dev/null | grep -q "FROM_MIN 1.1.5 is not a published version"' \
+  "refuses a FROM_MIN that is not published when published versions are older: they would have no first step"
+if head_rev=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null) && [ -n "$head_rev" ]; then
+  echo "1.1.0 ocbm $head_rev" > "$b/from3/VERSION"   # 1.1.0 "released" at HEAD: these are its own sums
+  check 'PUBLISHED="1.0.0 1.0.5 1.1.0@HEAD" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out" >/dev/null 2>&1' \
+    "builds from sums whose VERSION names the commit the release was made at"
+  echo "1.1.0 ocbm 0000000" > "$b/from3/VERSION"   # another build with the same version number (a bench build's)
+  check 'PUBLISHED="1.0.0 1.0.5 1.1.0@HEAD" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out" 2>&1 >/dev/null | grep -q "are of build .0000000., not of its release"' \
+    "refuses the sums of another build of the release's version number: an adapter on the release could lack a file"
+  echo "1.1.0 ocbm pub110" > "$b/from3/VERSION"
+else
+  echo "  (skipped: no git history here to name a release's commit by)"
+fi
 
 echo
 [ "$fails" = 0 ] && { echo "ocbm_update_test: all passed"; exit 0; }
