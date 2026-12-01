@@ -33,7 +33,9 @@
 //! - ONE HOST AT A TIME (main.rs `Daemon::admit`): the first host whose HELLO the box takes holds it, over USB or
 //!   Wi-Fi, until it leaves (CT_STOP, its link ends, or [`HOLD_SILENCE`] without a frame). A Wi-Fi host refused
 //!   meanwhile has its connection closed at once, before any OCBM byte. USB ALWAYS WINS: a USB host's frame takes the
-//!   box from a Wi-Fi holder at once (its link closes), and no USB frame is ever dropped.
+//!   box from a Wi-Fi holder at once (its link closes), and no USB frame is ever dropped. On a driver that serializes
+//!   reads and writes (a reader-only start, [`Side::usb_direct`]) a USB host's HELLO, or frames with no HELLO that keep
+//!   coming ([`usb_run`]), restart ocbmd for one USB-only start instead, and any other USB frame is set aside.
 //!
 //! The mDNS advert, on the listener's network, is `mdns.rs`.
 
@@ -128,6 +130,16 @@ pub const MAX_CANDIDATES: usize = 4;
 pub const HOLD_SILENCE: Duration = Duration::from_secs(10);
 /// An authenticated link that sends no HELLO within this long is closed.
 pub const HELLO_WITHIN: Duration = Duration::from_secs(5);
+/// A reader-only start ([`Side::usb_direct`]) restarts for one USB-only start at a USB host's HELLO, which a host
+/// sends first and repeats until its HELLO_ACK, or at USB frames with no HELLO that keep coming ([`usb_run`]): each
+/// no more than this after the one before...
+pub const USB_LIVE_GAP: Duration = Duration::from_secs(2);
+/// ...for at least this long: a host's 1 Hz heartbeat. That host's session outlived an ocbmd relaunch (the
+/// supervisor's L2 restart, a respawn): it beats on with no HELLO, and SUBSCRIBEs again at the SEV_HOST_GONE the
+/// USB-only start answers a beat with. Anything shorter is set aside, such as a frame left over from before the start
+/// that came once its read was posted (the 1 Dec 2026 bench: a CT_STOP or a heartbeat sent the adapter straight back
+/// to USB only, and TCP 7020 never stayed open).
+pub const USB_LIVE_FOR: Duration = Duration::from_secs(3);
 /// A band changed while a link exists is on trial this long from the change's apply (half a second after its ACK), or
 /// from ocbmd's start when the trial was kept from before it (a power cut, or ocbmd started again: no clock survives a
 /// power cut, so every start gives the new band the whole time): no Wi-Fi host completing the OCBW handshake on the new
@@ -1445,6 +1457,28 @@ pub fn hello_nonce(ch: u16, pl: &[u8]) -> Option<u32> {
     Some(if pl.len() >= 6 { u32::from_le_bytes([pl[2], pl[3], pl[4], pl[5]]) } else { 0 })
 }
 
+/// A reader-only start's run of USB frames with no HELLO, each within [`USB_LIVE_GAP`] of the one before: its first
+/// frame's time, its last's, and how many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbRun {
+    pub first: Instant,
+    pub last: Instant,
+    pub frames: u32,
+}
+
+/// A USB frame with no HELLO at `now` on a reader-only start, after the run so far (None: none yet): the run it is part
+/// of (that run's next frame when it came within [`USB_LIVE_GAP`] of its last, else a new run's first), and true once
+/// that run has lasted [`USB_LIVE_FOR`]: a live host. Pure: the time is the caller's.
+pub fn usb_run(run: Option<UsbRun>, now: Instant) -> (UsbRun, bool) {
+    let r = match run {
+        Some(r) if now.saturating_duration_since(r.last) <= USB_LIVE_GAP => {
+            UsbRun { last: now, frames: r.frames.saturating_add(1), ..r }
+        }
+        _ => UsbRun { first: now, last: now, frames: 1 },
+    };
+    (r, now.saturating_duration_since(r.first) >= USB_LIVE_FOR)
+}
+
 /// A sink for the loop's output while no host holds the box (Wi-Fi mode): frames are written and gone, so nothing
 /// queues and the A/V seams are not held back ("parked").
 pub fn sink() -> File {
@@ -1536,6 +1570,12 @@ pub struct Side {
     /// This unit's accessory I/O is the loop's own ([`crate::AccIo::Direct`]): a USB host taking the box restarts
     /// ocbmd for one plain USB start ([`USB_ONCE_FLAG`]), since the Wi-Fi side's USB reader would keep writes out.
     pub usb_direct: bool,
+    /// When this start of ocbmd began (main's `Side::off`): a reader-only start's restart for a HELLO says how long in.
+    pub started: Instant,
+    /// A reader-only start's USB frames with no HELLO (main.rs `Daemon::usb_frame`): the run they make ([`usb_run`]),
+    /// and how many this start set aside.
+    pub usb_run: Option<UsbRun>,
+    pub usb_aside: u32,
     /// USB's reader ended while USB did not hold the box: carry on over Wi-Fi, restart once idle.
     pub usb_gone: bool,
     /// A stored MGMT_WIFI_LINK to apply: when, the transport it came over, and the link as it was before.
@@ -1589,6 +1629,9 @@ impl Side {
             busy_published: None,
             usb_out: None,
             usb_direct: false,
+            started: Instant::now(),
+            usb_run: None,
+            usb_aside: 0,
             usb_gone: false,
             pending: None,
             restart_when_idle: false,
@@ -2641,5 +2684,31 @@ mod tests {
         keeper_ensure_now(&k);
         assert!(wait_for(|| matches!(keeper_at(&k), Keeper::Running(p) if p != gone.id() as i32), 10), "taken: {:?}", keeper_at(&k));
         keeper_scratch_end(&k);
+    }
+
+    /// A reader-only start's rule for USB frames with no HELLO (1 Dec 2026): a run is frames each no more than
+    /// USB_LIVE_GAP after the one before, and a live host's once it has lasted USB_LIVE_FOR. A 1 Hz beat gets there at
+    /// its fourth beat (its fifth if a little fast), frames further apart or a burst never do.
+    #[test]
+    fn usb_frames_with_no_hello_are_a_live_host_once_they_have_kept_coming_3_s() {
+        let t0 = Instant::now();
+        let lives = |secs: &[f64]| -> Vec<bool> {
+            let mut run = None;
+            secs.iter()
+                .map(|&s| {
+                    let (r, live) = usb_run(run, t0 + Duration::from_secs_f64(s));
+                    run = Some(r);
+                    live
+                })
+                .collect()
+        };
+        assert_eq!(usb_run(None, t0), (UsbRun { first: t0, last: t0, frames: 1 }, false), "a first frame: a run of one");
+        assert_eq!(lives(&[0.0, 1.0, 2.0, 3.0]), [false, false, false, true], "1 Hz: the fourth beat");
+        assert_eq!(lives(&[0.0, 1.1, 2.2, 3.3]), [false, false, false, true], "a little slow");
+        assert_eq!(lives(&[0.0, 0.95, 1.9, 2.85, 3.8]), [false, false, false, false, true], "a little fast: the fifth");
+        assert_eq!(lives(&[0.0, 2.0, 4.0]), [false, false, true], "2 s apart is still one run");
+        assert_eq!(lives(&[0.0, 2.001, 4.002, 6.003, 8.004]), [false; 5], "more than 2 s apart: never");
+        assert_eq!(lives(&[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]), [false; 10], "a burst within 1 s: never");
+        assert_eq!(lives(&[0.0, 0.5, 1.0, 3.1, 3.6, 4.1]), [false; 6], "two bursts 2.1 s apart: never");
     }
 }

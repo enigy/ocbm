@@ -4296,9 +4296,10 @@ fn via_name(v: Option<Via>) -> String {
 impl Daemon {
     /// May a frame from `via` be handled? Its transport's host holds the box, or takes it now. USB ALWAYS: a host on
     /// the cable takes the box with any frame, from a Wi-Fi holder too (physical presence beats radio; 2.7.1 took any
-    /// host on the cable). Over Wi-Fi only the HELLO, which is all a host sends until its HELLO_ACK, and only from a
-    /// holder that has not spoken within [`wifi::HOLD_SILENCE`] (whoever it is: the listener closes a new connection
-    /// before its hello while the holder is fresh, so no nonce of the holder's could move the box sooner).
+    /// host on the cable; on a reader-only start only a frame [`Daemon::usb_frame`] found a host's comes here). Over
+    /// Wi-Fi only the HELLO, which is all a host sends until its HELLO_ACK, and only from a holder that has not spoken
+    /// within [`wifi::HOLD_SILENCE`] (whoever it is: the listener closes a new connection before its hello while the
+    /// holder is fresh, so no nonce of the holder's could move the box sooner).
     fn admit(&mut self, via: Via, ch: u16, pl: &[u8], now: Instant) -> Admit {
         if self.wifi.via == Some(via) {
             // The listener's view of "busy" follows, at most once a second (a frame can come thousands of times a second).
@@ -4321,8 +4322,13 @@ impl Daemon {
     }
 
     /// A frame from USB (the loop's): the set-up window and every set-up link end at once, in Wi-Fi mode USB takes the
-    /// box ([`Daemon::admit`]), and the frame is handled, as every USB frame was in 2.7.1.
+    /// box ([`Daemon::admit`]), and the frame is handled, as every USB frame was in 2.7.1. On a reader-only start
+    /// (usb_direct) only a USB host's frame does that ([`Daemon::usb_host_on_reader_only`]), and ocbmd restarts for
+    /// it; any other is set aside.
     fn usb_frame(&mut self, ch: u16, flags: u8, pl: &[u8], now: Instant) {
+        if self.wifi.usb_direct && !self.usb_host_on_reader_only(ch, pl, now) {
+            return;
+        }
         if self.setup.phase != setup::Phase::Over || self.wifi.links.iter().any(|l| l.setup) {
             self.setup_end("a USB host spoke");
         }
@@ -4332,6 +4338,47 @@ impl Daemon {
         self.handle(ch, flags, pl);
     }
 
+    /// A reader-only start's USB frame (1 Dec 2026): is it a host's? Its HELLO is (a host sends it first and repeats
+    /// it until its HELLO_ACK), and so are frames with no HELLO that keep coming ([`wifi::usb_run`]): a host whose
+    /// session outlived an ocbmd relaunch beats on with no HELLO. Either is said in one line, and ocbmd restarts for
+    /// one USB-only start ([`Daemon::take_box`]). Any other frame is set aside, not handled and no host's: one left
+    /// over from before this start can come once its read is posted (on the 1 Dec bench a CT_STOP or a heartbeat sent
+    /// the adapter straight back to USB only, three times). The first a start sets aside is said, the rest counted.
+    fn usb_host_on_reader_only(&mut self, ch: u16, pl: &[u8], now: Instant) -> bool {
+        let aside = self.wifi.usb_aside; // set aside before this frame
+        let why = match wifi::hello_nonce(ch, pl) {
+            Some(nonce) => {
+                let into = now.saturating_duration_since(self.wifi.started).as_secs();
+                let before = match aside {
+                    0 => String::new(),
+                    1 => ", after 1 USB frame with no HELLO set aside".to_string(),
+                    n => format!(", after {n} USB frames with no HELLO set aside"),
+                };
+                format!("a USB host's HELLO (nonce={nonce:#010x}) {into} s into this start{before}")
+            }
+            None => {
+                let (run, live) = wifi::usb_run(self.wifi.usb_run, now);
+                self.wifi.usb_run = Some(run);
+                if !live {
+                    self.wifi.usb_aside += 1;
+                    if aside == 0 {
+                        let first = pl.first().map_or_else(|| "none".to_string(), |b| format!("{b:#04x}"));
+                        eprintln!(
+                            "[ocbmd] wifi: a USB frame that is no HELLO set aside on a reader-only start (ch {ch:#06x}, \
+                             first byte {first}, {} B); more are counted",
+                            pl.len()
+                        );
+                    }
+                    return false;
+                }
+                let (n, span) = (run.frames, run.last.saturating_duration_since(run.first).as_secs());
+                format!("USB frames that keep coming with no HELLO ({n} in {span} s, {aside} set aside): a live USB host")
+            }
+        };
+        eprintln!("[ocbmd] wifi: {why}; restarting for one USB-only start");
+        true
+    }
+
     /// Give the box to `via`'s host: the loop's output becomes its transport's, the previous holder's Wi-Fi link (if
     /// any) closes, and what was queued for the previous holder goes.
     fn take_box(&mut self, via: Via, now: Instant) {
@@ -4339,8 +4386,8 @@ impl Daemon {
         let out = match via {
             Via::Usb if self.wifi.usb_direct => {
                 // This unit's driver serializes reads and writes: the Wi-Fi side's USB reader would keep the loop's
-                // writes out. One plain USB start serves this host; the host's own HELLO retry carries on.
-                eprintln!("[ocbmd] wifi: a USB host on a driver that serializes reads and writes; restarting for one USB-only start");
+                // writes out. One plain USB start serves this host, said by Daemon::usb_host_on_reader_only; the host's
+                // own HELLO retry, or its next heartbeat, carries on there.
                 wifi::set_usb_once();
                 if cfg!(test) {
                     return; // the tests stop at the decision (USB_ONCE_FLAG written): the exit is the process's
@@ -5168,7 +5215,8 @@ fn start_acc_relay(dev: File) -> std::io::Result<(AccRelay, std::sync::Arc<Write
 
 /// Read the accessory on a thread of its own and never write it: the Wi-Fi link's way with a driver that serializes
 /// reads and writes ([`AccIo::Direct`]), whose parked reader would keep any writer out. The loop then serves Wi-Fi
-/// hosts; a USB host's first frame restarts ocbmd for one plain USB start (`Daemon::take_box`).
+/// hosts; a USB host's HELLO, or its frames that keep coming, restart ocbmd for one plain USB start
+/// (`Daemon::usb_host_on_reader_only`), and any other USB frame is set aside.
 ///
 /// That thread is USB's only ear on such a start, and its read is issued afresh ([`usb_listen`]): every [`USB_REARM`]
 /// the loop ends it ([`usb_rearm`]), and the device is opened again; after a read that failed, a second later. One read
@@ -5234,15 +5282,23 @@ fn usb_rearm(reader: &std::thread::JoinHandle<()>) {
 
 /// The reader-only start's USB reader: `dev` into `host_bytes`, for as long as the loop holds the pipe's other end. A
 /// read the re-arm ends is followed by a fresh `open()` at once; any other end of a read (a gadget torn down or reset)
-/// by one a second later, said once; so USB is never left unread while the process runs.
+/// by one a second later, said once; so USB is never left unread while the process runs. After the first read that
+/// failed, the first frame header to follow is said once a start, its channel and sequence number only: a frame left
+/// over from before the start can be told from a new host's (1 Dec 2026).
 fn usb_listen(mut dev: File, mut host_bytes: File, mut open: impl FnMut() -> std::io::Result<File>) -> String {
     let mut buf = vec![0u8; 16 * 1024];
     let mut said = false;
+    // Looking for that header: the bytes looked through ([`first_header`]); `looked` once this start has begun to.
+    let (mut look, mut looked): (Option<Vec<u8>>, bool) = (None, false);
     loop {
         let failed = loop {
             match (&dev).read(&mut buf) {
                 Ok(0) => break Some("end of stream".to_string()),
                 Ok(n) => {
+                    if let Some((ch, seq)) = look.as_mut().and_then(|seen| first_header(seen, &buf[..n])) {
+                        eprintln!("[ocbmd] wifi: USB's first frame after the read that failed: ch {ch:#06x}, seq {seq}");
+                        look = None;
+                    }
                     if let Err(e) = host_bytes.write_all(&buf[..n]) {
                         return format!("write failed: {e}");
                     }
@@ -5263,6 +5319,9 @@ fn usb_listen(mut dev: File, mut host_bytes: File, mut open: impl FnMut() -> std
                 if !std::mem::replace(&mut said, true) {
                     eprintln!("[ocbmd] wifi: USB's read ended ({why}); the accessory is opened again each second");
                 }
+                if !std::mem::replace(&mut looked, true) {
+                    look = Some(Vec::new());
+                }
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
@@ -5278,6 +5337,18 @@ fn usb_listen(mut dev: File, mut host_bytes: File, mut open: impl FnMut() -> std
             }
         };
     }
+}
+
+/// The first whole frame header in what USB's reader has looked through: `seen` (at most a header's worth kept from
+/// earlier reads), then `more`. Its channel and sequence number; no payload is looked at. None: none yet, and `seen`
+/// keeps the bytes a header could begin in.
+fn first_header(seen: &mut Vec<u8>, more: &[u8]) -> Option<(u16, u32)> {
+    seen.extend_from_slice(more);
+    let found = seen.windows(p::HDR_LEN).find_map(p::Header::parse);
+    if found.is_none() {
+        seen.drain(..seen.len().saturating_sub(p::HDR_LEN - 1));
+    }
+    found.map(|h| (h.channel, h.seq))
 }
 
 /// How ocbmd reads and writes the accessory.
@@ -5629,8 +5700,8 @@ fn main() {
     let setup_on = !wifi_mode && link_conf.is_none() && !usb_once && !heard && setup::wanted();
     // On a serializing driver the Wi-Fi side, and a start that may offer the set-up network, read USB on a thread of
     // their own and never write it: the loop's own read of the device sleeps in acc_read while no USB host speaks, and
-    // Wi-Fi hosts or set-up clients with it (the review of 24 Nov, G). A USB host's first frame restarts ocbmd for one
-    // plain USB start (Daemon::take_box).
+    // Wi-Fi hosts or set-up clients with it (the review of 24 Nov, G). A USB host's HELLO, or its frames that keep
+    // coming, restart ocbmd for one plain USB start (Daemon::usb_host_on_reader_only).
     let usb_reader_only = acc_io == AccIo::Direct && (wifi_mode || setup_on);
     let (AccRelay { from_host, to_host }, writer_watch, usb_reader) = if usb_reader_only {
         start_acc_reader(acc, || OpenOptions::new().read(true).write(true).open(ACC_DEV))
@@ -9471,6 +9542,173 @@ mod tests {
         );
         assert!(wifi::take_usb_once());
         reader_ends_with_its_pipe(from_host, reader);
+    }
+
+    // ---- 1 Dec 2026: a reader-only start takes a USB host at its HELLO, or at frames that keep coming --------------
+
+    /// Has a reader-only start decided to restart for one USB-only start (Daemon::take_box: USB_ONCE_FLAG written)?
+    fn usb_once_set() -> bool {
+        std::path::Path::new(wifi::USB_ONCE_FLAG).exists()
+    }
+
+    /// Frames a USB host sends that are no HELLO: a heartbeat, a CT_STOP and a MGMT request.
+    fn no_hellos() -> [(u16, Vec<u8>); 3] {
+        [(p::CH_CTRL, vec![p::CT_HEARTBEAT]), (p::CH_CTRL, vec![p::CT_STOP]), (p::CH_MGMT, vec![p::MGMT_GET_INFO])]
+    }
+
+    /// (a) On a reader-only start a CT_HEARTBEAT, a CT_STOP or a MGMT request on USB is no host's: alone or together,
+    /// each is set aside (not handled: nothing answered, no host frame noted) and nothing restarts. A host's HELLO
+    /// restarts ocbmd for one USB-only start.
+    #[test]
+    fn on_a_reader_only_start_a_heartbeat_stop_or_mgmt_frame_is_set_aside_and_a_hello_restarts() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let mut d = td_reader_only();
+        let t0 = Instant::now();
+        // Each alone, more than USB_LIVE_GAP apart (a run of its own each), then the three at once.
+        for (i, (ch, pl)) in no_hellos().iter().enumerate() {
+            d.usb_frame(*ch, p::F_SOM | p::F_EOM, pl, t0 + (wifi::USB_LIVE_GAP + Duration::from_secs(1)) * i as u32);
+            assert!(!usb_once_set(), "frame {i} alone: no restart");
+        }
+        let t1 = t0 + Duration::from_secs(60);
+        for (ch, pl) in no_hellos() {
+            d.usb_frame(ch, p::F_SOM | p::F_EOM, &pl, t1);
+        }
+        assert!(!usb_once_set(), "the three together: no restart");
+        assert_eq!(d.wifi.usb_aside, 6, "all six set aside");
+        assert!(sent(&mut d).is_empty() && sent_lo(&mut d).is_empty(), "nothing answered: none was handled");
+        assert!(d.last_frame.is_none() && d.wifi.via.is_none(), "no host frame noted, nobody holds the box");
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x05b0_0003, b""), t1 + Duration::from_secs(1));
+        assert!(wifi::take_usb_once(), "a host's HELLO restarts ocbmd for one USB-only start");
+    }
+
+    /// (b) The 1 Dec 2026 bench as a test. Back to Wi-Fi hosts after a USB host's CT_STOP and 10 s of quiet, the
+    /// reader-only start's first read of the device failed ("USB's read ended (read failed: Resource temporarily
+    /// unavailable (os error 11))"), and the device opened again handed it a frame left over from before: the start
+    /// went straight back to USB only, three times, and TCP 7020 never stayed open. The fake: an empty O_NONBLOCK
+    /// pipe whose write end stays open (EAGAIN at once), then a pipe already holding a CT_STOP and a heartbeat (the last
+    /// host's sequence numbers). Both are set aside and nothing restarts within 3 s; then a host's HELLO restarts it.
+    #[test]
+    fn leftover_frames_after_a_failed_read_are_set_aside_and_a_hello_still_restarts() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let (empty, _empty_w) = cloexec_pipe().unwrap(); // its write end kept open: no end of stream, EAGAIN
+        set_nonblocking(&empty);
+        let (fresh, host) = cloexec_pipe().unwrap();
+        let _fresh = fresh.try_clone().unwrap(); // the host's bytes always land, read or not
+        let mut kept = Vec::new();
+        p::frame_into(&mut kept, p::CH_CTRL, p::F_SOM | p::F_EOM, 811, &[p::CT_STOP]);
+        p::frame_into(&mut kept, p::CH_CTRL, p::F_SOM | p::F_EOM, 812, &[p::CT_HEARTBEAT]);
+        (&host).write_all(&kept).unwrap();
+        let (from_host, reader) = start_acc_reader(empty, move || fresh.try_clone()).unwrap();
+        let mut d = td_reader_only();
+        assert!(!usb_pump(&mut d, &from_host, &reader, USB_REARM, Duration::from_secs(3)), "no restart within 3 s");
+        assert_eq!(d.wifi.usb_aside, 2, "the kept CT_STOP and heartbeat were read, and set aside");
+        (&host).write_all(&usb_hello(0x05b0_0004)).unwrap();
+        assert!(usb_pump(&mut d, &from_host, &reader, USB_REARM, Duration::from_secs(5)), "a host's HELLO restarts it");
+        assert!(wifi::take_usb_once());
+        reader_ends_with_its_pipe(from_host, reader);
+    }
+
+    /// usb_listen's word after a read that failed: the first whole frame header to follow, across reads and past bytes
+    /// that are none, by its channel and sequence number; at most a header's worth kept while none has come.
+    #[test]
+    fn the_first_frame_header_after_a_failed_read_is_found_across_reads() {
+        let mut f = Vec::new();
+        p::frame_into(&mut f, p::CH_MGMT, p::F_SOM | p::F_EOM, 812, &[p::MGMT_GET_INFO]);
+        let mut seen = Vec::new();
+        assert_eq!(first_header(&mut seen, &[0x55; 40]), None, "no header in these");
+        assert_eq!(seen.len(), p::HDR_LEN - 1, "a header's worth at most kept");
+        assert_eq!(first_header(&mut seen, &f[..7]), None, "half a header");
+        assert_eq!(first_header(&mut seen, &f[7..]), Some((p::CH_MGMT, 812)), "its other half in the next read");
+    }
+
+    /// (c) A reader-only start that offers the set-up network (M3 on a driver that serializes reads and writes, main's
+    /// `setup_on`: no link yet, so no Wi-Fi host either): a heartbeat on USB, or a leftover CT_STOP, is no host speaking.
+    /// The window, its set-up link and its network stay, and nothing restarts. A host's HELLO ends the window and its
+    /// link and restarts ocbmd for one USB-only start, as any USB frame did before. (A start on the relay threads still
+    /// ends its window at any USB frame: a_usb_frame_ends_the_set_up_window_and_its_links_and_is_taken.)
+    #[test]
+    fn a_reader_only_starts_set_up_window_survives_a_heartbeat_and_ends_at_a_hello() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let mut d = td();
+        d.wifi.usb_direct = true;
+        d.setup.phase = setup::Phase::Offered(Instant::now() + setup::WINDOW);
+        let (_out, mut host) = setup_link_on(&mut d, 1 << 44);
+        let t = Instant::now();
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_HEARTBEAT], t);
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP], t + Duration::from_millis(500));
+        assert!(matches!(d.setup.phase, setup::Phase::Offered(_)), "the window goes on: {:?}", d.setup.phase);
+        assert!(!d.wifi.links[0].is_closed() && !usb_once_set(), "its set-up link too, and nothing restarts");
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x05b0_0005, b""), t + Duration::from_secs(1));
+        assert_eq!(d.setup.phase, setup::Phase::Over, "a host's HELLO ends the window");
+        assert!(closed(&mut host), "and its set-up link");
+        assert!(wifi::take_usb_once(), "and restarts ocbmd for one USB-only start");
+    }
+
+    /// (e) A host whose session outlived an ocbmd relaunch (the supervisor's L2 restart, a respawn) beats on at 1 Hz
+    /// with no HELLO: its beats restart ocbmd once they have kept coming USB_LIVE_FOR, at the fourth beat 3 s on, and
+    /// not before. The USB-only start then answers a beat with SEV_HOST_GONE, and the host SUBSCRIBEs again.
+    #[test]
+    fn a_1_hz_heartbeat_with_no_hello_restarts_after_about_3_s_and_not_before() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let mut d = td_reader_only();
+        let t0 = Instant::now();
+        let beat = |d: &mut Daemon, s: u64| {
+            d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_HEARTBEAT], t0 + Duration::from_secs(s));
+        };
+        for s in 0..3 {
+            beat(&mut d, s);
+            assert!(!usb_once_set(), "the beat at {s} s: not yet");
+        }
+        beat(&mut d, 3);
+        assert!(wifi::take_usb_once(), "the beat at 3 s: a live host; ocbmd restarts for one USB-only start");
+        // That start (no usb_direct, the link stored): the host's next beat is answered.
+        let mut d = td_usb_only(Instant::now());
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_HEARTBEAT], Instant::now());
+        assert!(
+            sent(&mut d).iter().any(|(_, _, pl)| pl[..] == [p::CT_SESSION_EVENT, p::SEV_HOST_GONE]),
+            "SEV_HOST_GONE: the host SUBSCRIBEs again"
+        );
+    }
+
+    /// (f) A burst of leftover frames within 1 s (heartbeats, a CT_STOP, a touch, a MGMT request), then silence: never
+    /// a restart, however long the start runs on.
+    #[test]
+    fn a_burst_of_leftover_frames_then_silence_never_restarts() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let mut d = td_reader_only();
+        let t0 = Instant::now();
+        let mut kinds = no_hellos().to_vec();
+        kinds.push((p::CH_INPUT, vec![0; 12]));
+        for i in 0..10u32 {
+            let (ch, pl) = &kinds[i as usize % kinds.len()];
+            d.usb_frame(*ch, p::F_SOM | p::F_EOM, pl, t0 + Duration::from_millis(100) * i);
+        }
+        for s in [1, 5, 60, 3600] {
+            d.wifi_tick(t0 + Duration::from_secs(s), true);
+        }
+        assert!(!usb_once_set(), "no restart");
+        assert_eq!(d.wifi.usb_aside, 10, "all ten set aside");
+    }
+
+    /// (g) Two bursts more than USB_LIVE_GAP apart do not add up to a live host, though together they span more than
+    /// USB_LIVE_FOR: a host's beat is frames that keep coming, not frames now and then.
+    #[test]
+    fn two_bursts_more_than_2_s_apart_are_no_live_host() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let mut d = td_reader_only();
+        let t0 = Instant::now();
+        for ms in [0, 400, 800, 1_000, 3_100, 3_500, 3_900, 4_300] {
+            d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_HEARTBEAT], t0 + Duration::from_millis(ms));
+        }
+        assert!(!usb_once_set(), "2.1 s between the bursts: two runs, no restart");
+        let run = d.wifi.usb_run.map(|r| (r.frames, r.first));
+        assert_eq!(run, Some((4, t0 + Duration::from_millis(3_100))), "the second burst a run of its own");
     }
 
     // ---- 30 Nov 2026: a USB-only start goes back to Wi-Fi hosts once its USB host has left --------------------------
