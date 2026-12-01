@@ -623,6 +623,38 @@ their description is in git (this document at d100800).
   not stay, is started again no sooner than 30 s after its last start and said once until it runs; one the keeper
   stopped itself (the restart below, its interface gone) is started again at once (round 3b, 28 Nov 2026). With no
   supplicant or no station it publishes `seen=0`, so no AP start waits for a look that cannot come.
+- **One keeper, and always one with a hotspot stored** (30 Nov 2026, after that evening's bench on ad0be08: a new
+  hotspot set up while the keeper ran beside a phone's CarPlay, and no keeper ran after it until the next boot). ocbmd's
+  restart for a new hotspot (MGMT_WIFI_LINK) waited 3 s for the keeper to stop and then started the next one; the first,
+  which acts on SIGTERM only once the command it runs ends (its 2 s tick's sleep; a look's scan, up to 10 s; a host's,
+  15 s) and then stops its supplicant, its monitor and its DHCP client (2 s each at most), still held its lock, so the
+  next said `already running` and left. That race was there from the keeper's first build (968778c, 061e30c). Now the
+  lock (`/tmp/.wifi_sta_lock`) holds the keeper's pid and, once a SIGTERM is on its way, `stopping` with that pid (the
+  keeper's trap writes it, and ocbmd before its SIGTERM). A keeper that finds a running one leaves (`already running`);
+  one that finds one stopping waits for it, 30 s at most (`the keeper before this one (pid N) is stopping: this one
+  starts once it has ended`), then takes the lock; a stale lock (its pid gone, a zombie's, or another process's by its
+  /proc command line) is taken over. ocbmd's restart marks the lock, sends SIGTERM, waits up to 30 s until that keeper
+  is gone (`the station keeper (pid N) stopped in N ms`), then starts one for the link as stored when it runs (set-ups
+  in quick succession end on the last); it never signals a pid that is not a keeper's. With a hotspot stored ocbmd also
+  looks for a running keeper every 10 s (the first look 30 s after its start or the set-up; the lock and /proc read, no
+  fork) and starts one when none runs or one is stopping (`no station keeper runs and a hotspot is set up: starting
+  one`); one gone again waits twice as long each time for the next start, 5 min at most. The keeper's stop says
+  `stopping`, then `stopped: ...` once its supplicant and DHCP client are gone. It touches only the station's interface
+  (its supplicant, its monitor, its DHCP client, that interface's address): the AP's interface and a phone's session on
+  it are never part of it, and the next keeper scans and joins on the AP's channel only while that AP runs. The seam's
+  own scan (`radio_hal.sh wifi_scan`, begun with no hotspot stored: a supplicant of its own on the station's interface,
+  its control directory `/var/run/wpa_scan`) is waited for, 30 s at most, before the keeper's supplicant starts; the scan
+  leaves the interface as it found it before that directory goes.
+  - *The phone's CarPlay that ended 16 s after that set-up* (back about 30 s later, no AP restart between): nothing of
+    the set-up's reaches the AP. The keeper's stop is the station's alone (the steps its restart after 300 s not
+    joined takes beside a running session); the move of 7508067 needs two looks that heard the hotspot (it was not
+    heard) and no phone handed the AP (one was); ocbmd moves only a session of its own with no host (a USB host's ran);
+    no keeper ran to join. INFERRED: the phone left by itself. The bench's excerpt has `AP-STA-DISCONNECTED` with no
+    `IEEE 802.11: ...` line before it, which in this hostapd is a station's own deauthentication (a disassociation, an
+    inactivity and a driver's report of a station gone each print one at INFO, as its `IEEE 802.11: associated` lines
+    show the log has; a station's deauthentication prints at debug only). Next time it is placed between the keeper's
+    `stopped` and the supervisor's `wireless session ended ... at uptime N`; the phone's own log (its Wi-Fi's reason
+    for leaving, its Personal Hotspot switched) settles it.
 - **Scans on the one radio** (ADDENDUM 9 of the hand-off plan, 24 Nov 2026, for the looks). None while joined. Not
   joined: at each supplicant start with no AP up, and no host but the adapter's own session (M2), the *first look*: the
   hotspot's last channel alone (the supplicant's own first scan too, `initial_freq_list`; a fraction of a second where
