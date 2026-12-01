@@ -843,7 +843,11 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   scan alone (no page scan, chosen so nothing can connect or bond to the code's name) by its EIR name; the code needs
   btd's armed state, so an adapter whose Bluetooth is not armed (the preload or the arm switched off, an arm that
   failed) shows none and the driver cannot confirm (the set-up then fails safe); (7) on a serializing USB driver
-  (AccIo::Direct, the truck's) a USB host's frame restarts ocbmd for one plain USB start, which ends a self-started (M2)
+  (AccIo::Direct, the truck's) a USB host's HELLO, or its frames with no HELLO that keep coming for 3 s, restarts ocbmd
+  for one plain USB start, and any other USB frame is set aside (1 Dec: three times that day a CT_STOP or a heartbeat
+  left over from before the return to Wi-Fi hosts sent the adapter straight back to USB only; not benched: the
+  rule itself, and that a Carlink session which outlived an ocbmd relaunch is served about 3 s later than before, at
+  its fourth beat); the restart ends a self-started (M2)
   session: the phone's session starts again under that host, so M2's attach is not kept for USB hosts there (the loop
   cannot write the device while a reader thread waits in acc_read; interrupting that reader is the one route, untried
   for writes). Wi-Fi hosts attach as on other units. Benched 24 Nov (ADDENDUM 7): after Wi-Fi hosts, a USB host got no

@@ -672,9 +672,16 @@ which gives it the whole time again), the box goes back to the band before by it
 `{"mode":"off","state":"off","channel":0,"ap_channel":N}`. The set-up network (below) runs on 2.4 GHz channel 6 for
 head units that see no 5 GHz network.
 
-Where the accessory driver serializes reads and writes, a USB host's first frame restarts `ocbmd` for one start that
+Where the accessory driver serializes reads and writes, a USB host's `CT_HELLO` restarts `ocbmd` for one start that
 takes USB hosts only (a USB read waits holding the lock every write needs, so no USB reader runs beside Wi-Fi hosts),
-and that start takes no Wi-Fi host: TCP 7020 is closed and MGMT_INFO's `wifi_link` says `"usb_only":true`. It goes back
+and so do USB frames with no `CT_HELLO` that keep coming, each within 2 s of the one before for 3 s: a host whose
+session outlived an `ocbmd` relaunch beats on with no `CT_HELLO`, and subscribes again at the `SEV_HOST_GONE` the
+USB-only start answers a beat with. Any other USB frame is set aside (1 Dec 2026: a `CT_STOP` or a heartbeat left
+over from before a start sent the adapter straight back to USB only, and TCP 7020 never stayed open), so a new host
+comes by its `CT_HELLO`, repeated until the `HELLO_ACK` as every host does (`wifi: a USB host's HELLO
+(nonce=0x...) N s into this start; restarting for one USB-only start`, or `wifi: USB frames that keep coming with no
+HELLO (N in S s, M set aside): a live USB host; ...`). That start takes no Wi-Fi host: TCP 7020 is closed and
+MGMT_INFO's `wifi_link` says `"usb_only":true`. It goes back
 to Wi-Fi hosts by itself (30 Nov 2026; the truck that day stayed USB only for the rest of each boot after one fall-back):
 once its USB host has said `CT_STOP` and no USB frame has come for 10 s, with no host's session up, `ocbmd` starts again
 taking Wi-Fi hosts (`wifi: USB host quiet for N s: back to Wi-Fi hosts`); likewise when no USB host speaks in the first
@@ -724,9 +731,10 @@ time, 5 s in all for the exchange, its first record within 3 s, 180 s in all fro
 alone) and `MGMT_WIFI_LINK` with a body, nothing else: anything else closes it. A set-up link never holds the box and is
 no host (no queue, sequence, instance or install record of a host's changes). The window ends after one set-up, at its
 10 minutes (a session in progress then finishes within its own 180 s: no new client, the set-up network up until that
-session ends), at a USB host's first frame, or after 5 sessions in it that showed a code and set nothing up (then until
-the next power-up). `OCBM_WIFI_RESET` on a stick is the one way a used adapter offers it again: it removes the link and
-the `host_seen` record and leaves `/etc/ocbm/wifi_setup_once` for the next start.
+session ends), at a USB host's first frame (where the driver serializes reads and writes, its `CT_HELLO` or its frames
+that keep coming, as above: a heartbeat or a `CT_STOP` alone ends nothing), or after 5 sessions in it that showed a code
+and set nothing up (then until the next power-up). `OCBM_WIFI_RESET` on a stick is the one way a used adapter offers it
+again: it removes the link and the `host_seen` record and leaves `/etc/ocbm/wifi_setup_once` for the next start.
 
 The set-up code (ADDENDUM 5 of the hand-off plan, 24 Nov 2026; not benched): 4 decimal digits, zero-padded, of the first
 4 bytes of SHA-256(`"OCBS v1 code"` | host_pub | box_pub) read as a big-endian u32, modulo 10000

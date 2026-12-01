@@ -436,8 +436,11 @@ next trial starts single-threaded (the truck's retry, 2 Nov 21:17: HELLO_ACK in 
 removes `/etc/ocbm` whole, the flag with it. With the Wi-Fi link set up, such a unit reads the device on one thread
 that never writes it (`start_acc_reader`); that read, parked from ocbmd's start, went unanswered after Wi-Fi hosts on
 24 Nov (no end, no bytes), so the loop now ends it every 10 s with a signal and the thread opens the device again, as
-the single loop got a fresh read at each respawn; a failed read is followed by a fresh open a second later. A USB host's
-first frame there restarts ocbmd for one start on the single loop, USB only; that start goes back to Wi-Fi hosts 10 s
+the single loop got a fresh read at each respawn; a failed read is followed by a fresh open a second later (the first
+frame header after it is logged, its channel and sequence number). A USB host's `CT_HELLO` there, or its frames with no
+`CT_HELLO` that keep coming for 3 s (a heartbeat that outlived an ocbmd relaunch), restarts ocbmd for one start on the
+single loop, USB only, and any other USB frame is set aside (1 Dec 2026: a frame left over from before a start sent it
+straight back to USB only); that start goes back to Wi-Fi hosts 10 s
 after its USB host's `CT_STOP` with no USB frame since (30 Nov 2026, docs/carplay/01_OCBM_PROTOCOL.md "The Wi-Fi link"),
 to a start that pages no phone by itself (no M2 session there: `/tmp/ocbmd_back_after_stop`), and since its loop's own
 read may wait for the host on a module like the dev adapter's, a SIGALRM (no-op handler, no SA_RESTART), set only while
