@@ -28,8 +28,9 @@
 //!   each within `ocbm_link::HANDSHAKE_TIMEOUT`, so a stranger on the network costs only itself;
 //! - an authenticated connection becomes a [`Link`]: a reader and a writer thread and two pipes, shaped like the USB
 //!   relay's, so the poll loop reads and writes it as it does the accessory. The reader ends the link after
-//!   `ocbm_link::DEAD_AFTER` (3 s) with nothing received; the writer sends a keepalive after
-//!   `ocbm_link::KEEPALIVE_AFTER` (1 s) with nothing to send, and ends the link when one write has been stuck 3 s;
+//!   `ocbm_link::DEAD_AFTER` (6 s since 1 Dec 2026, was 3 s) with nothing received; the writer sends a keepalive after
+//!   `ocbm_link::KEEPALIVE_AFTER` (1 s) with nothing to send, and ends the link when one write has been stuck 6 s (the
+//!   same constant), so a head unit's own Wi-Fi scan, up to 5.6 s of nothing either way, ends no link;
 //! - ONE HOST AT A TIME (main.rs `Daemon::admit`): the first host whose HELLO the box takes holds it, over USB or
 //!   Wi-Fi, until it leaves (CT_STOP, its link ends, or [`HOLD_SILENCE`] without a frame). A Wi-Fi host refused
 //!   meanwhile has its connection closed at once, before any OCBM byte. USB ALWAYS WINS: a USB host's frame takes the
@@ -1293,7 +1294,10 @@ impl Drop for Link {
 
 /// Start a link's two threads. The reader ends it after `DEAD_AFTER` with nothing received, a failed record, or EOF;
 /// the writer sends a keepalive after `KEEPALIVE_AFTER` with nothing to send, and ends it on a write stuck
-/// `DEAD_AFTER` or the loop closing its end.
+/// `DEAD_AFTER` or the loop closing its end. Both are the socket's own timeouts: a read waits `DEAD_AFTER` for a byte,
+/// and a send that moved nothing in `DEAD_AFTER` fails (one that moved part of a record returns, and the rest's send
+/// waits afresh: a record caught by a stall that never ends fails 6 to 12 s in, where the reader's rule has ended a
+/// silent host's link 6 s after its last byte already).
 pub fn start_link(a: Authed) -> std::io::Result<Link> {
     let Authed { id, peer, stream, session } = a;
     let _ = stream.set_nodelay(true);
@@ -2418,9 +2422,131 @@ mod tests {
 
         // The host has been silent since its frame (no keepalive): the box drops it DEAD_AFTER after that, and the
         // loop's end reads EOF.
-        assert!(eof_within(&mut link.from_host, 5), "a silent host's link should end");
+        let dead = ocbm_link::DEAD_AFTER;
+        assert!(eof_within(&mut link.from_host, dead.as_secs() + 2), "a silent host's link should end");
         let took = last_sent.elapsed();
-        assert!(took >= Duration::from_millis(2900) && took <= Duration::from_millis(4000), "ended {took:?} after the host's last record");
+        assert!(took >= dead - Duration::from_millis(100) && took <= dead + Duration::from_secs(1), "ended {took:?} after the host's last record");
+        shared.stop.store(true, Ordering::Release);
+    }
+
+    /// Two links from one listener on loopback, each with its host's socket and session; the listener's stop flag.
+    fn two_links(key: u8) -> (Arc<Shared>, [(TcpStream, Session, Link); 2]) {
+        let key = LinkKey([key; 32]);
+        let shared = Shared::new(Some(key.clone()));
+        let l = start_listener(shared.clone(), Bind::Fixed(loopback0())).unwrap();
+        let open = |nonce: u8| {
+            let mut h = TcpStream::connect(l.fixed.unwrap()).unwrap();
+            h.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let sess = host_handshake(&mut h, &key, [nonce; 32]).unwrap();
+            // The listener takes the next handshake from this address once this one is over, before its link comes.
+            let link = start_link(l.rx.recv_timeout(Duration::from_secs(3)).expect("the authenticated link")).unwrap();
+            (h, sess, link)
+        };
+        let links = [open(1), open(2)];
+        (shared, links)
+    }
+
+    /// The dead rule's figure (6 s since 1 Dec 2026, as Carlink's): a head unit's own Wi-Fi scan held a link silent up
+    /// to 4.6 s on the benches, 5.6 s counted from a keepalive a second before it. Two links, their hosts' last records
+    /// at once: A's host sends again 5.6 s on, and the box takes that record and keeps A; B's host sends nothing more,
+    /// and the box ends B 6 s after its last record, not sooner.
+    #[test]
+    fn a_silence_of_5_6_s_keeps_a_link_and_one_of_6_s_ends_it() {
+        let (shared, [(mut ha, mut sa, mut a), (mut hb, mut sb, mut b)]) = two_links(9);
+        ha.write_all(&sa.tx.seal(b"A")).unwrap();
+        let a_sent = Instant::now();
+        hb.write_all(&sb.tx.seal(b"B")).unwrap();
+        let b_sent = Instant::now();
+        assert_eq!((read_for(&mut a.from_host, 1, 3), read_for(&mut b.from_host, 1, 3)), (b"A".to_vec(), b"B".to_vec()));
+        std::thread::sleep(Duration::from_millis(5_600).saturating_sub(a_sent.elapsed()));
+        ha.write_all(&sa.tx.seal(b"after 5.6 s")).unwrap();
+        assert_eq!(read_for(&mut a.from_host, 11, 1), b"after 5.6 s", "A outlived 5.6 s of silence");
+        assert!(eof_within(&mut b.from_host, 3), "B's silence went on: its link ends");
+        let took = b_sent.elapsed();
+        let dead = ocbm_link::DEAD_AFTER;
+        assert!(took >= dead - Duration::from_millis(100) && took <= dead + Duration::from_secs(1), "B ended {took:?} after its last record");
+        let mut x = [0u8; 8];
+        assert!(matches!(a.from_host.read(&mut x), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "A goes on");
+        assert_eq!(a.stats.box_shut.load(Ordering::SeqCst), 0, "nothing of the box's ended A");
+        shared.stop.store(true, Ordering::Release);
+    }
+
+    /// The box's output for `l`'s host pushed until its writer is stuck (the host reads nothing, so its socket fills):
+    /// the bytes pushed, and `crate::mono_ms()` when the stuck write began.
+    fn fill_until_stuck(l: &mut Link) -> (usize, u64) {
+        let chunk = [0x5au8; 16 * 1024];
+        let (mut pushed, end) = (0, Instant::now() + Duration::from_secs(5));
+        loop {
+            assert!(Instant::now() < end, "the writer never got stuck ({pushed} B pushed)");
+            match l.to_host.as_mut().unwrap().write(&chunk) {
+                Ok(n) => pushed += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // The pipe full, and one write under way for 300 ms: stuck.
+                    let w = l.stats.write_since_ms.load(Ordering::Relaxed);
+                    if w != 0 && crate::mono_ms().saturating_sub(w) >= 300 {
+                        return (pushed, w);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("the link's output: {e}"),
+            }
+        }
+    }
+
+    /// The write side has the same figure (a send that moves nothing for 6 s fails): a host whose radio is away while
+    /// the box sends, then back within 5.6 s, keeps its link. Two links whose hosts keep alive (so the read rule never
+    /// comes first) and read nothing while the box's output fills their sockets: C's host reads again 5.6 s into its
+    /// stuck write and gets every byte, and C goes on; D's never reads, and its writer ends D, never before 6 s. On the
+    /// Mac's loopback about 12.3 s after the stuck write began: its first send moved part of the record before the
+    /// socket filled, and returned that part 6 s on; the rest's send waited its own 6 s (start_link).
+    #[test]
+    fn a_write_stuck_5_6_s_keeps_a_link_and_one_stuck_on_ends_it_after_6_s() {
+        let (shared, [(mut hc, mut sc, mut c), (mut hd, mut sd, mut d)]) = two_links(10);
+        let (pushed, c_stuck) = fill_until_stuck(&mut c);
+        let (_, d_stuck) = fill_until_stuck(&mut d);
+        let mut kept = Instant::now() - Duration::from_secs(1);
+        let mut keep_alive = |hc: &mut TcpStream, sc: &mut Session, hd: &mut TcpStream, sd: &mut Session| {
+            if kept.elapsed() >= Duration::from_millis(500) {
+                kept = Instant::now();
+                let _ = hc.write_all(&sc.tx.keepalive());
+                let _ = hd.write_all(&sd.tx.keepalive()); // fails once D has ended
+            }
+        };
+        while crate::mono_ms() < c_stuck + 5_600 {
+            keep_alive(&mut hc, &mut sc, &mut hd, &mut sd);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(c.stats.box_shut.load(Ordering::SeqCst), 0, "C's write stuck 5.6 s: still waiting");
+        // C's host reads again: every byte the box had for it, in order, and C goes on.
+        hc.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let (mut got, mut b, end) = (0, vec![0u8; 64 * 1024], Instant::now() + Duration::from_secs(5));
+        while got < pushed && Instant::now() < end {
+            keep_alive(&mut hc, &mut sc, &mut hd, &mut sd);
+            if let Ok(n @ 1..) = hc.read(&mut b) {
+                sc.rx.push(&b[..n]);
+                while let Some(p) = sc.rx.next().unwrap() {
+                    assert!(p.iter().all(|&x| x == 0x5a));
+                    got += p.len();
+                }
+            }
+        }
+        assert_eq!(got, pushed, "C's host got every byte");
+        // D's writer ends D: never before 6 s into its stuck write.
+        let mut x = [0u8; 8];
+        let (mut ended, end) = (None, Instant::now() + Duration::from_secs(16));
+        while ended.is_none() && Instant::now() < end {
+            keep_alive(&mut hc, &mut sc, &mut hd, &mut sd);
+            match d.from_host.read(&mut x) {
+                Ok(0) => ended = Some(crate::mono_ms()),
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        let took = ended.expect("D's link ended") - d_stuck;
+        assert!((5_900..=15_000).contains(&took), "D ended {took} ms into its stuck write");
+        assert_eq!(d.stats.box_shut.load(Ordering::SeqCst), SHUT_BY_WRITER, "D's writer ended it");
+        hc.write_all(&sc.tx.seal(b"C goes on")).unwrap();
+        assert_eq!(read_for(&mut c.from_host, 9, 2), b"C goes on");
+        assert_eq!(c.stats.box_shut.load(Ordering::SeqCst), 0, "nothing of the box's ended C");
         shared.stop.store(true, Ordering::Release);
     }
 

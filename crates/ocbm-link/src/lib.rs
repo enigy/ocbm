@@ -67,8 +67,12 @@ pub const REPLY_LEN: usize = HELLO_LEN + 32;
 pub const PROOF_LEN: usize = 32;
 /// A side that has sent nothing for this long sends an empty record.
 pub const KEEPALIVE_AFTER: Duration = Duration::from_secs(1);
-/// A side that has received nothing, not even a keepalive, for this long ends the link.
-pub const DEAD_AFTER: Duration = Duration::from_secs(3);
+/// A side that has received nothing, not even a keepalive, for this long ends the link (the box: also a write stuck
+/// this long). 6 s since 1 Dec 2026, was 3 s (the owner's decision; Carlink's own rule is the same, WifiBulkTransport's
+/// `deadMs`): a head unit's own Wi-Fi scan takes its radio off the link's channel, and on the 30 Nov and 1 Dec benches
+/// nothing got through for 3.4 to 4.6 s after the box's last record, 5.6 s with that record a keepalive's second
+/// earlier. A side that is really gone is noticed 5 to 6 s after it went.
+pub const DEAD_AFTER: Duration = Duration::from_secs(6);
 /// The box gives a connection this long to finish the handshake (both directions' reads and writes).
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -700,6 +704,16 @@ mod tests {
     const KAT_H2B_KEEPALIVE_CTR1: &str = "000000101d776e024c61ad6502aacb8d5ec4212d";
     const KAT_B2H: &str = "d723f96563fcb333c34f86768c5fd20e3d1abfde199e74fd77865de21deb562e";
     const KAT_B2H_RECORD: &str = "000000147917df2d4400fb351fce0de900778d87878bd4ec";
+
+    /// The link's waits are Carlink's (WifiBulkTransport.Timing: keepaliveMs 1000, deadMs 6000; its test pins the same):
+    /// a keepalive after a second of nothing, and a dead rule past the longest silence a head unit's own Wi-Fi scan made
+    /// on the benches (4.6 s after the box's last record) with that record a keepalive's second earlier.
+    #[test]
+    fn the_dead_rule_outlasts_a_head_unit_s_scan_and_is_carlink_s() {
+        const LONGEST_SCAN_SILENCE: Duration = Duration::from_millis(4_600);
+        assert_eq!((KEEPALIVE_AFTER, DEAD_AFTER), (Duration::from_secs(1), Duration::from_secs(6)));
+        assert!(DEAD_AFTER > LONGEST_SCAN_SILENCE + KEEPALIVE_AFTER, "a 5.6 s silence must not end a link");
+    }
 
     #[test]
     fn box_id_is_pinned() {

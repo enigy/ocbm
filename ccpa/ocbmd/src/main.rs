@@ -4598,7 +4598,7 @@ impl Daemon {
         // A set-up link has TO_LINK from its exchange's end, all told (the driver compares the set-up code before its
         // MGMT_WIFI_LINK), whatever the window's state or the set-up network's; its first record within
         // FIRST_RECORD_WITHIN, and once that record opened its code goes on the adapter's Bluetooth.
-        const _: () = assert!(setup::TO_LINK.as_secs() == 180 && setup::FIRST_RECORD_WITHIN.as_secs() == 3, "the lines below");
+        const _: () = assert!(setup::TO_LINK.as_secs() == 180 && setup::FIRST_RECORD_WITHIN.as_secs() == 6, "the lines below");
         let mut opened = None;
         for l in self.wifi.links.iter().filter(|l| l.setup && !l.is_closed()) {
             let age = now.saturating_duration_since(l.since);
@@ -4610,7 +4610,7 @@ impl Daemon {
                 }
                 continue;
             } else if age >= setup::FIRST_RECORD_WITHIN {
-                "no record in 3 s"
+                "no record in 6 s"
             } else {
                 continue;
             };
@@ -9977,21 +9977,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
     }
 
-    /// A set-up link whose first record has not opened 3 s after its exchange is closed (bytes but no record: no
+    /// A set-up link whose first record has not opened 6 s after its exchange is closed (bytes but no record: no
     /// Carlink, which keeps alive after 1 s), no code shown and no failure counted; one that opened keeps its 180 s.
+    /// 6 s, the link's dead rule's figure (3 s before 1 Dec 2026): 5.6 s with no record keeps it.
     #[test]
-    fn a_set_up_link_with_no_record_in_three_seconds_is_closed_and_shows_nothing() {
+    fn a_set_up_link_with_no_record_in_six_seconds_is_closed_and_shows_nothing() {
         let _c = setup::code_file_lock();
         let mut d = td();
         d.setup.phase = setup::Phase::Offered(Instant::now() + setup::WINDOW);
         let (_out, mut host) = setup_session(&mut d, 1 << 44);
         let t = d.wifi.links[0].since;
-        d.wifi_tick(t + setup::FIRST_RECORD_WITHIN - Duration::from_millis(100), false);
+        assert_eq!(setup::FIRST_RECORD_WITHIN, Duration::from_secs(6));
+        d.wifi_tick(t + Duration::from_millis(5_600), false);
         host.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
         let mut b = [0u8; 16];
-        assert!(matches!(host.read(&mut b), Err(_)), "still open within its 3 s");
+        assert!(matches!(host.read(&mut b), Err(_)), "still open 5.6 s on");
+        d.wifi_tick(t + setup::FIRST_RECORD_WITHIN - Duration::from_millis(100), false);
+        assert!(matches!(host.read(&mut b), Err(_)), "still open within its 6 s");
         d.wifi_tick(t + setup::FIRST_RECORD_WITHIN, false);
-        assert!(closed(&mut host), "no record in 3 s: closed");
+        assert!(closed(&mut host), "no record in 6 s: closed");
         assert_eq!(d.setup.code_for, None);
         d.link_lost(0);
         assert_eq!((d.setup.failed, code_up()), (0, None), "it never showed a code");

@@ -3,13 +3,14 @@
 //! client isolation, 2.4 GHz channel 6 for head units that see no 5 GHz: `radio_hal.sh setup_ap_on`), and listens on
 //! 192.168.43.1:7021 for the OCBS v1 exchange
 //! (`ocbm_link::setup_box_handshake`: P-256 ECDH, then OCBW records). One client at a time: the handshake within 5 s in
-//! all, its first record within 3 s, then 180 s in all to MGMT_WIFI_LINK (the driver compares the set-up code first,
-//! below). Over that session the box takes CT_HELLO and MGMT_WIFI_LINK and nothing else, answered on the set-up link
-//! itself (main.rs `Daemon::setup_frame`): no info, no clock, no console, no file push, since trust is first-come. A
-//! set-up link never holds the box and never counts as a host. The window ends after one set-up, at its 10 minutes (a
-//! session in progress then may finish within its own 180 s: no new client, the set-up network up until it ends), at a
-//! USB host's first frame, or after [`FAILED_LIMIT`] sessions that showed a code and set nothing up (then for this
-//! power-up); the set-up network goes, and the CarPlay AP's start stops it first in any case.
+//! all, its first record within 6 s (the link's dead rule's figure; 3 s before 1 Dec 2026), then 180 s in all to
+//! MGMT_WIFI_LINK (the driver compares the set-up code first, below). Over that session the box takes CT_HELLO and
+//! MGMT_WIFI_LINK and nothing else, answered on the set-up link itself (main.rs `Daemon::setup_frame`): no info, no
+//! clock, no console, no file push, since trust is first-come. A set-up link never holds the box and never counts as a
+//! host. The window ends after one set-up, at its 10 minutes (a session in progress then may finish within its own
+//! 180 s: no new client, the set-up network up until it ends), at a USB host's first frame, or after [`FAILED_LIMIT`]
+//! sessions that showed a code and set nothing up (then for this power-up); the set-up network goes, and the CarPlay
+//! AP's start stops it first in any case.
 //!
 //! THE SET-UP CODE (ADDENDUM 5). It lets the driver see that Carlink is talking to THEIR adapter (not a neighbour's
 //! adapter in its own set-up window, not a stale network); it is no proof against an attacker in radio range who also
@@ -42,7 +43,8 @@ pub const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 pub const TO_LINK: Duration = Duration::from_secs(180);
 /// A set-up link whose first record has not opened this long after the exchange is closed (DECIDED here, notes/ocbm.md
 /// 24 Nov: not in the plan). Carlink's first keepalive comes after 1 s, and the dead rule counts bytes, not records: a
-/// peer dripping a record that never ends would otherwise hold the one place, no code shown, for TO_LINK.
+/// peer dripping a record that never ends would otherwise hold the one place, no code shown, for TO_LINK. The dead rule's
+/// own figure (6 s since 1 Dec 2026, was 3 s): a head unit's Wi-Fi scan holds that first keepalive back as it holds any.
 pub const FIRST_RECORD_WITHIN: Duration = ocbm_link::DEAD_AFTER;
 /// Set-up sessions in one window that showed a code and ended with no MGMT_WIFI_LINK stored: at this many the set-up
 /// network closes for this power-up (ADDENDUM 5's abuse limit).
