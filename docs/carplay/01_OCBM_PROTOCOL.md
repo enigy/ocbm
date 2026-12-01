@@ -625,12 +625,17 @@ rcS" gotcha. This is the incremental, always-available cousin of the `FIRMWARE_U
 
 The OCBM byte stream can also ride TCP, beside or instead of USB, behind OCBW v1 (`crates/ocbm-link`, its header is
 the spec): a pre-shared-key handshake (HMAC-SHA256 proofs, the host first), HKDF-SHA256 direction keys,
-ChaCha20-Poly1305 records, an empty record as the keepalive after 1 s of silence, and a dead link after 3 s with
-nothing received. The 32-byte link key is made by the host and handed over once with `MGMT_WIFI_LINK`, over whatever
-session it has. The box takes one host at a time over either transport (the first it takes holds the box against Wi-Fi
-hosts until it leaves or is silent for 10 s; a USB host's frame always takes it at once, from a Wi-Fi holder too, and no
-USB frame is ever dropped; where the accessory driver serializes reads and writes, USB is read on a thread whose read is
-issued afresh every 10 s and after any failed read, ADDENDUM 7), and with no link set up behaves as 2.7.1. Two modes:
+ChaCha20-Poly1305 records, an empty record as the keepalive after 1 s of silence, and a dead link after 6 s with nothing
+received; the box also ends a link when a send to the host has moved nothing for 6 s. 6 s since 1 Dec 2026, was 3 s (the
+owner's decision; Carlink's own rule is the same 6 s): a head unit's own Wi-Fi scan takes its radio off the link's
+channel, and on the 30 Nov and 1 Dec benches nothing got through for 3.4 to 4.6 s after the box's last record (5.6 s
+with that record a keepalive's second earlier), so a link that is really gone is noticed 5 to 6 s after it went
+(`ocbm_link::DEAD_AFTER`). The 32-byte link key is made by the host and handed over once with `MGMT_WIFI_LINK`, over
+whatever session it has. The box takes one host at a time over either transport (the first it takes holds the box
+against Wi-Fi hosts until it leaves or is silent for 10 s; a USB host's frame always takes it at once, from a Wi-Fi
+holder too, and no USB frame is ever dropped; where the accessory driver serializes reads and writes, USB is read on a
+thread whose read is issued afresh every 10 s and after any failed read, ADDENDUM 7), and with no link set up behaves as
+2.7.1. Two modes:
 
 The hotspot mode (24 Nov 2026; retired 27 Nov, restored 28 Nov): the adapter joins the phone's Personal Hotspot as a
 Wi-Fi client, the head unit on the same hotspot. Set up with `MGMT_WIFI_LINK` version 1,
@@ -726,15 +731,16 @@ on it, no bonded phone, no kept host config, no update record) offers, 20 s afte
 and for 10 minutes, a set-up network `CarLink-Setup-xxxx` (public WPA2 passphrase `carlinksetup`, client isolation)
 and, on 192.168.43.1:7021, OCBS v1 (`crates/ocbm-link`): each side's P-256 point (65 B uncompressed) behind
 `"OCBS" 0x01`, the host first; HKDF-SHA256 over the ECDH X with both points as salt; then OCBW records. One client at a
-time, 5 s in all for the exchange, its first record within 3 s, 180 s in all from the exchange's end to
-`MGMT_WIFI_LINK`, whatever the window's state. The session carries `CT_HELLO` (answered `HELLO_ACK` with `CAP_WIFI_LINK`
-alone) and `MGMT_WIFI_LINK` with a body, nothing else: anything else closes it. A set-up link never holds the box and is
-no host (no queue, sequence, instance or install record of a host's changes). The window ends after one set-up, at its
-10 minutes (a session in progress then finishes within its own 180 s: no new client, the set-up network up until that
-session ends), at a USB host's first frame (where the driver serializes reads and writes, its `CT_HELLO` or its frames
-that keep coming, as above: a heartbeat or a `CT_STOP` alone ends nothing), or after 5 sessions in it that showed a code
-and set nothing up (then until the next power-up). `OCBM_WIFI_RESET` on a stick is the one way a used adapter offers it
-again: it removes the link and the `host_seen` record and leaves `/etc/ocbm/wifi_setup_once` for the next start.
+time, 5 s in all for the exchange, its first record within 6 s (the dead link's figure; 3 s before 1 Dec 2026), 180 s in
+all from the exchange's end to `MGMT_WIFI_LINK`, whatever the window's state. The session carries `CT_HELLO` (answered
+`HELLO_ACK` with `CAP_WIFI_LINK` alone) and `MGMT_WIFI_LINK` with a body, nothing else: anything else closes it. A
+set-up link never holds the box and is no host (no queue, sequence, instance or install record of a host's changes). The
+window ends after one set-up, at its 10 minutes (a session in progress then finishes within its own 180 s: no new
+client, the set-up network up until that session ends), at a USB host's first frame (where the driver serializes reads
+and writes, its `CT_HELLO` or its frames that keep coming, as above: a heartbeat or a `CT_STOP` alone ends nothing), or
+after 5 sessions in it that showed a code and set nothing up (then until the next power-up). `OCBM_WIFI_RESET` on a
+stick is the one way a used adapter offers it again: it removes the link and the `host_seen` record and leaves
+`/etc/ocbm/wifi_setup_once` for the next start.
 
 The set-up code (ADDENDUM 5 of the hand-off plan, 24 Nov 2026; not benched): 4 decimal digits, zero-padded, of the first
 4 bytes of SHA-256(`"OCBS v1 code"` | host_pub | box_pub) read as a big-endian u32, modulo 10000
@@ -880,8 +886,8 @@ The radio during a FRESH. One radio: the scan takes it off the AP's channel (and
 scans, and nothing here sets how long it stays (wpa_supplicant's SCAN takes no dwell time; the driver's is its own, not
 measured). So a phone's CarPlay on the adapter's AP stalls, picture and audio, for up to the scan's seconds (whether a
 phone ever drops its session over it is not known), and a Wi-Fi link riding this radio (mode `ap`'s AP, or the hotspot
-the station is joined to) closes if 3 s pass with nothing received: Carlink connects again and asks LAST. Hence the
-rules above: no FRESH in a CarPlay start, never two at once, and a scan under 10 s old reused.
+the station is joined to) closes if 6 s pass with nothing received (3 s before 1 Dec 2026): Carlink connects again and
+asks LAST. Hence the rules above: no FRESH in a CarPlay start, never two at once, and a scan under 10 s old reused.
 
 The 2.4 GHz energy detect (ADDENDUM 29): with a link set up, the scan's own supplicant starts after `ocbmd edmac`, as the
 keeper's does; an adapter with no link keeps the firmware's default (docs/wireless/01_BT_AND_RADIO.md, "REGULATORY":

@@ -860,7 +860,16 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   coming back within those 180 s gets a cold start (the phone paged at its SUBSCRIBE), not an attach; not benched: the
   return and that start on either unit, and that the SIGALRM that ends the loop's own read of the device at the 10 s
   mark is taken by the truck's module (its quiet restart after a USB set-up on 30 Nov, inferred from Carlink's log,
-  suggests its loop did not wait in that read). The
+  suggests its loop did not wait in that read); (8) the dead-link rule is 6 s since 1 Dec (was 3 s; the owner's
+  decision, Carlink `0169e95` the same): nothing received for 6 s, or a send to the host that moved nothing for 6 s,
+  ends a link (a stall that never ends fails a record's write 6 to 12 s in: a send that moved part of it returns, and
+  the rest's send waits afresh), so a head unit's own Wi-Fi scan (3.4 to 4.6 s with nothing through on the 30 Nov and
+  1 Dec benches) should end none from either side; not benched. A host that is really gone now holds the box against
+  Wi-Fi hosts until 5 to 6 s after it went (was 2 to 3 s; USB hosts as before, not held off by it), and a link that does
+  end leaves its host 3 to 4 s of the 10 s heartbeat grace to attach again (was 6 to 7 s). Audio is never read-gated:
+  what a stall queues (about 0.2 MB of AAC in 6 s, under the 1 MiB OUT_QUEUE_CAP) now arrives late where the dead link
+  used to clear it, and Carlink's media lane plays it at its own pace (a 2 MiB pipe), so whether music then runs a stall
+  behind until it pauses is for the bench. The
   update package needs room
   for the supplicant again (round 1: 3,880 KB of a final adapter's 3,900; round 2, without it: 3,447; this round's
   figure in the hand-off notes; 30 Nov, MGMT_WIFI_SCAN: 3,900 exactly, and the owner raised the planning estimate to

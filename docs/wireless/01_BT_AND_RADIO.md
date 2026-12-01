@@ -1076,9 +1076,9 @@ Nothing of it runs at boot or at a session's start, only when a host asks.
   wpa_supplicant's SCAN takes no dwell time and the driver's is its own (moal's `scan_chan_gap` parameter, "time gap
   between two scans ... when connected to AP", is the stock file's default: not read). A phone's CarPlay on the AP
   stalls, picture and audio, for up to the scan's seconds, and a Wi-Fi link over this radio (mode `ap`'s AP, or the
-  hotspot the station holds) may close after 3 s with nothing received (Carlink connects again). Whether a phone ever
-  leaves its session over it: not known. Bounded: one scan at a time, none within 10 s of the last one's end (that
-  list answers), none in a CarPlay start.
+  hotspot the station holds) may close after 6 s with nothing received (3 s before 1 Dec 2026; Carlink connects again).
+  Whether a phone ever leaves its session over it: not known. Bounded: one scan at a time, none within 10 s of the last
+  one's end (that list answers), none in a CarPlay start.
 - **Energy detect** (the section above): with a link set up the scan's own supplicant is started after `ocbmd edmac`, as
   the keeper's is; with no link the firmware's default stays (the regulatory rule). The 25 Nov benches' scans at 2.4 GHz
   worked with it on (the station's directed scans found the hidden hotspot on channel 6).
