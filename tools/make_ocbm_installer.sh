@@ -7,14 +7,15 @@
 #   tools/make_ocbm_installer.sh --sources   # print SOURCE|PATH-ON-BOX for each payload file
 #
 # Stages tmp/once.sh + tmp/finish.sh (Stage A, ccpa/installer/) and tmp/ocbm/: the box binaries and
-# scripts (tools/ocbm_installer_test.sh pins the set), the Stage B/C scripts, prune.list, identity.list
-# and NOTICE.fdk-aac (Fraunhofer's licence for the libfdk-aac carplayd links, verbatim; not placed), and with the
-# supplicant NOTICE.wpa_supplicant (ccpa/wpa_supplicant/wpa_supplicant.NOTICE: wpa_supplicant's BSD licence and libnl's
-# LGPL-2.1, their texts verbatim, with where the source is and how to rebuild with a modified libnl; not placed).
-# Writes tmp/ocbm/VERSION, BUDGET (flash the payload needs on JFFS2) and SHA256SUMS, then wraps the tree with
-# make_update_img.sh. Build the box binaries first (build.sh).
+# scripts (tools/ocbm_installer_test.sh pins the set), the Stage B/C scripts, prune.list, identity.list,
+# NOTICE.fdk-aac (Fraunhofer's licence for the libfdk-aac carplayd links, verbatim; not placed) and NOTICE.musl
+# (ccpa/musl/musl.NOTICE: musl's COPYRIGHT verbatim, the MIT licence of the C library zig links into every program;
+# not placed), and with the supplicant NOTICE.wpa_supplicant (ccpa/wpa_supplicant/wpa_supplicant.NOTICE: wpa_supplicant's
+# BSD licence and libnl's LGPL-2.1, their texts verbatim, with where the source is and how to rebuild with a modified
+# libnl; not placed). Writes tmp/ocbm/VERSION, BUDGET (flash the payload needs on JFFS2) and SHA256SUMS, then wraps the
+# tree with make_update_img.sh. Build the box binaries first (build.sh).
 #
-# Overrides for tools/ocbm_installer_test.sh: BIN_DIR, IRS_BIN, INSTALLER_DIR, WPA_INSTALL_DIR, WPA_NOTICE.
+# Overrides for tools/ocbm_installer_test.sh: BIN_DIR, IRS_BIN, INSTALLER_DIR, WPA_INSTALL_DIR, WPA_NOTICE, MUSL_NOTICE.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${BIN_DIR:-$REPO/target/armv7-unknown-linux-musleabihf/release}"
@@ -24,6 +25,8 @@ INSTALLER_DIR="${INSTALLER_DIR:-$REPO/ccpa/installer}"
 # notice, which travels with it as libfdk-aac's does with carplayd.
 WPA_INSTALL_DIR="${WPA_INSTALL_DIR:-$REPO/scratchpad/wpa/install}"
 WPA_NOTICE="${WPA_NOTICE:-$REPO/ccpa/wpa_supplicant/wpa_supplicant.NOTICE}"
+# musl's notice: zig links its copy of musl, the C library, into every program in the payload (2 Dec 2026).
+MUSL_NOTICE="${MUSL_NOTICE:-$REPO/ccpa/musl/musl.NOTICE}"
 
 die() { printf 'make_ocbm_installer: %s\n' "$*" >&2; exit 1; }
 
@@ -57,6 +60,7 @@ missing=""
 while IFS='|' read -r src dst; do [ -s "$src" ] || missing="$missing\n  $src"; done < <(payload)
 for f in once.sh finish.sh prune.list identity.list; do [ -s "$INSTALLER_DIR/$f" ] || missing="$missing\n  $INSTALLER_DIR/$f"; done
 [ -s "$REPO/ccpa/carplayd/fdk-aac.NOTICE" ] || missing="$missing\n  $REPO/ccpa/carplayd/fdk-aac.NOTICE"
+[ -s "$MUSL_NOTICE" ] || missing="$missing\n  $MUSL_NOTICE"
 if [ -x "$WPA_INSTALL_DIR/ocbm-wpa_supplicant" ]; then [ -s "$WPA_NOTICE" ] || missing="$missing\n  $WPA_NOTICE"; fi
 [ -z "$missing" ] || die "missing inputs:$(printf "$missing")
   (box binaries: run build.sh; ocbm_dispatch/selftest/revert/finish.sh are Stage B/C, milestones M3-M4)"
@@ -73,6 +77,7 @@ install -m 755 "$INSTALLER_DIR/once.sh" "$stage/tmp/once.sh"
 install -m 755 "$INSTALLER_DIR/finish.sh" "$stage/tmp/finish.sh"
 install -m 644 "$INSTALLER_DIR/prune.list" "$INSTALLER_DIR/identity.list" "$P/"
 install -m 644 "$REPO/ccpa/carplayd/fdk-aac.NOTICE" "$P/NOTICE.fdk-aac"   # carplayd links libfdk-aac: its licence travels with it
+install -m 644 "$MUSL_NOTICE" "$P/NOTICE.musl"   # and every program links musl (zig's copy): its MIT licence travels with them
 if [ -x "$WPA_INSTALL_DIR/ocbm-wpa_supplicant" ]; then   # likewise wpa_supplicant (BSD) and the libnl it links (LGPL-2.1)
   install -m 644 "$WPA_NOTICE" "$P/NOTICE.wpa_supplicant"
 else

@@ -44,6 +44,15 @@ mkdir -p "$T/img"; tar -xzf "$T/u.tgz" -C "$T/img"
 check '( cd "$T/img/tmp/ocbm" && sha256sum -c SHA256SUMS >/dev/null 2>&1 )' "the payload manifest verifies"
 check 'grep -q "^need_kb=[0-9]" "$T/img/tmp/ocbm/BUDGET"' "BUDGET carries need_kb"
 check 'cmp -s "$REPO/ccpa/carplayd/fdk-aac.NOTICE" "$T/img/tmp/ocbm/NOTICE.fdk-aac"' "the image carries libfdk-aac's NOTICE verbatim"
+# musl, which zig links into every program (2 Dec 2026): its notice in every image, beside the payload as the others are.
+check 'cmp -s "$REPO/ccpa/musl/musl.NOTICE" "$T/img/tmp/ocbm/NOTICE.musl"' "the image carries musl's notice verbatim"
+check '! find "$T/img/tmp/ocbm/usr" "$T/img/tmp/ocbm/script" "$T/img/tmp/ocbm/etc" -name "NOTICE*" | grep -q .' \
+  "  beside the payload and never in it (not placed: nothing on flash, nothing in BUDGET)"
+mn="$REPO/ccpa/musl/musl.NOTICE"
+check 'grep -qF "musl as a whole is licensed under the following standard MIT license:" "$mn" && grep -qF "Copyright © 2005-2020 Rich Felker, et al." "$mn" && grep -qF "Permission is hereby granted, free of charge, to any person obtaining" "$mn" && grep -qF "The above copyright notice and this permission notice shall be" "$mn" && grep -qF "contibutors listed above" "$mn" && grep -qx "=== end of musl COPYRIGHT ===" "$mn"' \
+  "  which holds musl's COPYRIGHT whole: its copyright line, the MIT licence and its other notices"
+check '! BIN_DIR="$T/bin" IRS_BIN="$T/irs" INSTALLER_DIR="$T/inst" MUSL_NOTICE="$T/no_such_notice" bash "$HERE/make_ocbm_installer.sh" "$T/out4" >/dev/null 2>&1' \
+  "  the builder refuses an image without musl's notice"
 check '[ ! -e "$T/img/tmp/ocbm/NOTICE.wpa_supplicant" ] && [ ! -e "$T/img/tmp/ocbm/NOTICE.libnl" ]' \
   "  with no supplicant in it, no supplicant notice"
 if grep -q '^# OCBM_STAGE_C_PLACEHOLDER' "$REPO/ccpa/installer/ocbm_finish.sh"; then

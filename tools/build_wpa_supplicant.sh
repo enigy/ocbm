@@ -53,6 +53,14 @@ command -v zig >/dev/null 2>&1 || die "no zig (the cross C compiler build.sh use
 zv=$(zig version 2>/dev/null) || die "zig is on PATH but does not run"
 [ "$zv" = "$ZIG_VERSION" ] || die "zig $zv is not $ZIG_VERSION, the zig the shipped program was built with: refusing to build" \
   "(another zig makes a program of its own; to use one anyway, set ZIG_VERSION in $0)"
+# zig links its own copy of musl into the program, as into every program in the image, which carries musl's COPYRIGHT as
+# NOTICE.musl (ccpa/musl/musl.NOTICE, word for word as zig 0.17.0 has it). Checked against this zig's copy, so a zig
+# whose musl differs cannot ship under the old text.
+MUSL_NOTICE=$REPO/ccpa/musl/musl.NOTICE
+MUSL_COPYRIGHT="$(zig env | sed -n 's/.*lib_dir[" :=]*"\([^"]*\)".*/\1/p')/libc/musl/COPYRIGHT"
+python3 -I -c 'import sys; n = open(sys.argv[1], "rb").read(); sys.exit(open(sys.argv[2], "rb").read() not in n)' \
+  "$MUSL_NOTICE" "$MUSL_COPYRIGHT" 2>/dev/null \
+  || die "$MUSL_NOTICE does not hold $MUSL_COPYRIGHT word for word: bring it up to date first"
 verify "$WPA_TGZ" "$WPA_SHA256"
 verify "$NL_TGZ" "$NL_SHA256"
 

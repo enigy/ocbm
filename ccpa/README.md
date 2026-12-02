@@ -72,8 +72,13 @@ The radio/link glue lives in the vendor crates under `../crates/vendor/`.
 `/usr/sbin/ocbm-wpa_supplicant` (wpa_supplicant 2.11 with libnl 3.12.0, unmodified, which
 `../tools/build_wpa_supplicant.sh` builds from their release archives with zig 0.17.0, the archives and the zig both
 pinned there): wpa_supplicant's BSD licence and libnl's LGPL-2.1 verbatim, where the sources are and how to rebuild
-with a modified libnl. The installer image carries it beside
-the program as `NOTICE.wpa_supplicant` ([`../NOTICE.md`](../NOTICE.md)).
+with a modified libnl. The installer image carries it beside the program as `NOTICE.wpa_supplicant`
+([`../NOTICE.md`](../NOTICE.md)).
+
+`musl/` holds no source either: its `musl.NOTICE` is the notice of musl, the C library zig links into every program
+above and into `iap_role_switch` and the supplicant: musl's COPYRIGHT (its MIT licence) word for word as zig 0.17.0
+carries it. The installer image carries it beside the payload as `NOTICE.musl` ([`../NOTICE.md`](../NOTICE.md)).
+
 See [`../docs/carplay/01_OCBM_PROTOCOL.md`](../docs/carplay/01_OCBM_PROTOCOL.md) and [`../docs/ops/04_OPEN_ITEMS.md`](../docs/ops/04_OPEN_ITEMS.md).
 Build: **`./build.sh`** from the repo root. Do not invoke `cargo zigbuild` bare — Homebrew's `rustc`
 shadows rustup's and has no `armv7-unknown-linux-musleabihf` std, and carplayd's eld-codec needs the

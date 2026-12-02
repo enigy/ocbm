@@ -1227,6 +1227,15 @@ The macOS host app (`host/MacHost`) left the tree in OCBM 1.0.5; its items are a
   of both steps over USB and from a stick (two passes) on an adapter on 2.7.0 or older, with the free flash before and
   after each step.
 
+- **Licence notices: two known gaps, kept for 3.0.0 (the owner's decision, 2 Dec 2026).** (1) `ocbm-wpa_supplicant`
+  shows wpa_supplicant's own copyright line (`-v`, its usage) and not libnl's, where the LGPL-2.1 (section 6) asks a work
+  that displays copyright notices as it runs to include the library's among them, with a pointer to the licence.
+  (2) The update package (`make_ocbm_update.sh`) carries no notice file: the notices travel in the installer image
+  (`tmp/ocbm/NOTICE.*`, beside the payload, never placed) and in each release's notes, while 3.0.0's package places
+  `ocbm-wpa_supplicant`. Done for 3.0.0, the same day: the image's `NOTICE.musl` (`ccpa/musl/musl.NOTICE`, the C library
+  zig links into every program), beside `NOTICE.fdk-aac` and `NOTICE.wpa_supplicant`, and the supplicant's compiler
+  pinned for its rebuild with a modified libnl (zig 0.17.0, `tools/build_wpa_supplicant.sh`).
+
 ---
 
 ### Closed by decision — do NOT re-plan these

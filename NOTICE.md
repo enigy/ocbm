@@ -27,6 +27,22 @@ Fraunhofer's own licence, which this dedication does not and cannot waive:
 - each OCBM release from 1.0.5 on carries the library's source as it was built (a `git archive`
   of tag `v2.0.3`) as a release asset.
 
+**musl** (the C standard library) — zig, the cross compiler and linker the adapter's programs
+are built with (`zig cc`; `cargo-zigbuild` links the Rust programs with it), links its own copy
+of musl statically into each of them: `ocbmd`, `btd`, `carplayd`, `iap2d`, `iap_role_switch` and
+`ocbm-wpa_supplicant`. zig 0.17.0, which built `ocbmd`, `btd`, `carplayd` and
+`ocbm-wpa_supplicant` as 3.0.0 ships them, carries musl 1.2.5 (Rust's own
+`armv7-unknown-linux-musleabihf` target carries a musl 1.2.5 too; the build links zig's). musl's
+source is in zig (`lib/libc/musl`), not here. It is its authors' software under the standard MIT
+licence, which this dedication does not and cannot waive:
+
+- the licence is musl's `COPYRIGHT` (its copyright notice, the MIT licence and the notices of
+  the works musl includes), held verbatim, as zig 0.17.0 carries it, by
+  [`ccpa/musl/musl.NOTICE`](ccpa/musl/musl.NOTICE); `tools/build_wpa_supplicant.sh` refuses to
+  build while the notice does not hold its zig's `COPYRIGHT` word for word;
+- every installer image from 3.0.0 on carries the same file as `tmp/ocbm/NOTICE.musl` (not
+  placed on the adapter's flash), and each release's notes from 3.0.0 on repeat it.
+
 ## Built from unmodified source, not vendored
 
 **wpa_supplicant 2.11 with libnl 3.12.0** — the Wi-Fi link's station, `ocbm-wpa_supplicant`
