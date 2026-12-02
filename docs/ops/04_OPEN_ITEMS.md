@@ -815,10 +815,12 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   (docs/wireless/01_BT_AND_RADIO.md, "The IW416's 2.4 GHz energy detect"). Benched by hand on the dev adapter (a bench
   tool, three boots): the 2.4 GHz AP on the air, a client join with DHCP and no ping loss. Not yet: the shipped carrier
   on the box, the truck's unit, a phone or a head unit on the 2.4 GHz AP, CarPlay over it, more than 8 minutes; and one
-  hard reset, unexplained, about 75 s after NXP's ETSI values were sent by hand (not repeated). **REGULATORY, the
-  owner's decision before any release:** energy detect is a regulatory requirement in ETSI countries; this build turns
-  it off, on both bands until the driver loads again, whenever a Wi-Fi link is set up (adapters with no link keep the
-  firmware's default); NXP's own ETSI values silence this board as the default does; (2) the hotspot mode (round 1's
+  hard reset, unexplained, about 75 s after NXP's ETSI values were sent by hand (not repeated). **REGULATORY, CLOSED
+  1 Dec 2026, the owner's decision: shipped as is.** OCBM serves vehicles in the United States only, with no regional
+  variants. Energy detect is a regulatory requirement in ETSI countries; this build turns it off, on both bands until
+  the driver loads again, whenever a Wi-Fi link is set up (adapters with no link keep the firmware's default); NXP's own
+  ETSI values silence this board as the default does. The README and the 3.0.0 release notes say so in one sentence
+  each; (2) the hotspot mode (round 1's
   code, its bench levers dropped), with the fix: the station's join at 2.4 GHz (the owner's truck runs its hotspot
   there), the AP following the station's channel (ADDENDUM 6: never a radar channel, 20 MHz at 2.4 GHz, one channel
   shared by the phone's CarPlay, the station and the head unit), the adapter's own session waiting for the station's

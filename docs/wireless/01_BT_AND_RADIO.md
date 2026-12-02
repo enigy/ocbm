@@ -1049,9 +1049,10 @@ their description is in git (this document at d100800).
   sends it before every supplicant start (it scans 2.4 GHz). The set-up network (M3) runs on an adapter with no link and
   so goes without it: silent at 2.4 GHz on the IW416 (the owner's decision, below). The vendor's own `wlan_on.sh` path
   (the `owned` backend, not this unit's) is not covered.
-- **REGULATORY (the owner's decision before any release):** energy detect is a regulatory requirement in ETSI
-  countries (the EU and those that follow its harmonised standards), and this build turns it off, on both bands until
-  the driver loads again, whenever a Wi-Fi link is set up. Adapters with no link keep the firmware's default.
+- **REGULATORY (decided 1 Dec 2026, the owner: shipped as is):** OCBM serves vehicles in the United States only, with
+  no regional variants. Energy detect is a regulatory requirement in ETSI countries (the EU and those that follow its
+  harmonised standards), and this build turns it off, on both bands until the driver loads again, whenever a Wi-Fi link
+  is set up. Adapters with no link keep the firmware's default.
 
 ## The station's scan for the host: MGMT_WIFI_SCAN (30 Nov 2026; not benched)
 

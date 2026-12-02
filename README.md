@@ -156,6 +156,9 @@ In the hotspot mode the adapter joins the iPhone's Personal Hotspot as a client 
 The adapter has **one radio**, so its station and the access point the phone's CarPlay uses share one channel: each AP
 start takes the hotspot's channel where the station has joined or just heard it.
 
+OCBM is made for vehicles in the United States: its 2.4 GHz change, made whenever a Wi-Fi link is set up, turns off the
+radio's energy detect, which European rules require.
+
 **The hotspot on another channel while CarPlay streams** (it was off when CarPlay started on the AP's own channel, 5 GHz
 36 in the factory `hostapd.conf`, and then appears on 2.4 GHz; or it changes band mid-drive): by design no AP is moved
 under a phone's session, which would drop CarPlay for a few seconds. The Wi-Fi link stays down for that session, Carlink

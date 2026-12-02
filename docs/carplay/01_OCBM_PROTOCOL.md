@@ -712,8 +712,9 @@ sends none.
 board, so nothing was sent at 2.4 GHz, AP or station; with a link set up the box turns it off before the first 2.4 GHz
 use of each driver load (`ocbmd edmac`; docs/wireless/01_BT_AND_RADIO.md, "The IW416's 2.4 GHz energy detect"). Nothing
 of it is on the wire. Energy detect is a regulatory requirement in ETSI countries: this build turns it off whenever a
-Wi-Fi link is set up, and the owner decides about that before any release. (A round-2 box, 27 Nov, answered every v1
-with `MGMT_ACK` status 2 and removed a hotspot's link file at its start; status 2 is no longer sent.)
+Wi-Fi link is set up, shipped as is by the owner's decision of 1 Dec 2026 (OCBM serves vehicles in the United States
+only, with no regional variants). (A round-2 box, 27 Nov, answered every v1 with `MGMT_ACK` status 2 and removed a
+hotspot's link file at its start; status 2 is no longer sent.)
 
 With a link set up the adapter also starts its CarPlay session at power-up with no host, video parked, and a host
 attaches to it at SUBSCRIBE (M2; not at the start after a USB host's `CT_STOP` on a serializing driver, above). At that

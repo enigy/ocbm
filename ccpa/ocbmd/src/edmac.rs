@@ -28,10 +28,10 @@
 //! went through (an interface's ifindex is new at each load), under an flock, so the AP layer and the keeper never send
 //! it twice for one load, and a driver loaded again gets it again.
 //!
-//! REGULATORY (the owner's decision before any release): energy detect is a regulatory requirement in ETSI countries
-//! (the EU and those that follow its harmonised standards), and this command turns it off, on both bands, whenever a
-//! Wi-Fi link is set up. NXP's own ETSI values (1/8/1/8, txq lock 0x001e00ff) silence this board just as the default
-//! does (the bench's E7).
+//! REGULATORY (decided 1 Dec 2026, the owner: shipped as is; OCBM serves US vehicles only, no regional variants):
+//! energy detect is a regulatory requirement in ETSI countries (the EU and those that follow its harmonised standards),
+//! and this command turns it off, on both bands, whenever a Wi-Fi link is set up. NXP's own ETSI values (1/8/1/8, txq
+//! lock 0x001e00ff) silence this board just as the default does (the bench's E7).
 
 use std::io::{Read, Seek, Write};
 
