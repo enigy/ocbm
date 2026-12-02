@@ -11,8 +11,10 @@ export LC_ALL=C
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 T="$(mktemp -d "${TMPDIR:-/tmp}/ocbm_installer_test.XXXXXX")"
-# Hermetic: a supplicant this host built (tools/build_wpa_supplicant.sh) stays out of the payloads built here.
-export WPA_INSTALL_DIR="$T/no_such_wpa_install"
+# Hermetic: a supplicant this host built (tools/build_wpa_supplicant.sh) stays out of the payloads built here, which are
+# bench builds without one, asked for by name (the release review's R3: any other build refuses without it). The
+# supplicant's own checks below set the variable empty, and their own WPA_INSTALL_DIR.
+export WPA_INSTALL_DIR="$T/no_such_wpa_install" OCBM_BENCH_WITHOUT_SUPPLICANT=1
 trap 'rm -rf "$T"' EXIT
 fails=0
 ok()   { echo "  ok   $*"; }
@@ -84,17 +86,21 @@ usr/sbin/btd
 usr/sbin/carplayd
 usr/sbin/iap2d
 usr/sbin/ocbmd"
-# The supplicant is in the payload only where tools/build_wpa_supplicant.sh built it: both cases pinned, not this host's.
+# The supplicant is in every payload but a bench build's that asks for none by name (OCBM_BENCH_WITHOUT_SUPPLICANT=1,
+# as this test's images): both cases pinned, not this host's.
 mkdir -p "$T/nowpa" "$T/wpa"
 have="$(WPA_INSTALL_DIR="$T/nowpa" bash "$HERE/make_ocbm_installer.sh" --list | grep -vE '^script/(ocbm_(dispatch|selftest|revert|finish|update|restore)|stock_restore_box)\.sh$' | LC_ALL=C sort -u)"
-check '[ "$want" = "$have" ]' "the payload is the pinned file set"
+check '[ "$want" = "$have" ]' "the payload is the pinned file set (a bench build without the supplicant)"
+have="$(OCBM_BENCH_WITHOUT_SUPPLICANT= WPA_INSTALL_DIR="$T/nowpa" bash "$HERE/make_ocbm_installer.sh" --list | grep -vE '^script/(ocbm_(dispatch|selftest|revert|finish|update|restore)|stock_restore_box)\.sh$' | LC_ALL=C sort -u)"
+check '[ "$(printf "%s\nusr/sbin/ocbm-wpa_supplicant\n" "$want" | LC_ALL=C sort -u)" = "$have" ]' \
+  "  and any other build's: the same set and the supplicant, named whether it is built or not"
 # A wpa_cli beside it (an older build of the script made one): not shipped, `ocbmd wpa` speaks to the supplicant.
 printf 'x' > "$T/wpa/ocbm-wpa_supplicant"; printf 'x' > "$T/wpa/ocbm-wpa_cli"; chmod +x "$T/wpa/ocbm-wpa_supplicant" "$T/wpa/ocbm-wpa_cli"
-have_wpa="$(WPA_INSTALL_DIR="$T/wpa" bash "$HERE/make_ocbm_installer.sh" --list | grep -E 'wpa' | LC_ALL=C sort -u | tr '\n' ' ')"
+have_wpa="$(OCBM_BENCH_WITHOUT_SUPPLICANT= WPA_INSTALL_DIR="$T/wpa" bash "$HERE/make_ocbm_installer.sh" --list | grep -E 'wpa' | LC_ALL=C sort -u | tr '\n' ' ')"
 check '[ "$have_wpa" = "usr/sbin/ocbm-wpa_supplicant " ]' "a built supplicant joins the payload under OCBM's own name, and no wpa_cli does"
 check 'grep -qx "usr/sbin/ocbm-wpa_cli" "$REPO/ccpa/installer/retired.list"' "  one a bench package placed is retired"
 # Its notice travels with it, as libfdk-aac's does: the repository's, verbatim, and the image refused without one.
-BIN_DIR="$T/bin" IRS_BIN="$T/irs" INSTALLER_DIR="$T/inst" WPA_INSTALL_DIR="$T/wpa" \
+OCBM_BENCH_WITHOUT_SUPPLICANT= BIN_DIR="$T/bin" IRS_BIN="$T/irs" INSTALLER_DIR="$T/inst" WPA_INSTALL_DIR="$T/wpa" \
   bash "$HERE/make_ocbm_installer.sh" "$T/outw" > "$T/buildw.log" 2>&1
 bash "$HERE/make_update_img.sh" unpack "$T/outw/A15W_Update.img" "$T/uw.tgz"
 mkdir -p "$T/imgw"; tar -xzf "$T/uw.tgz" -C "$T/imgw"
@@ -109,8 +115,17 @@ check 'grep -qF "Redistribution and use in source and binary forms" "$wn" && gre
 zig_pin="$(sed -n 's/^ZIG_VERSION=\([0-9][0-9.]*\)$/\1/p' "$HERE/build_wpa_supplicant.sh")"
 check '[ -n "$zig_pin" ] && grep -qF "zig $zig_pin as the cross compiler" "$wn" && ! grep -E "zig [0-9]+\.[0-9]+\.[0-9]+" "$wn" | grep -vqF "zig $zig_pin"' \
   "  and names the zig tools/build_wpa_supplicant.sh pins ($zig_pin) for that rebuild"
-check '! BIN_DIR="$T/bin" IRS_BIN="$T/irs" INSTALLER_DIR="$T/inst" WPA_INSTALL_DIR="$T/wpa" WPA_NOTICE="$T/no_such_notice" bash "$HERE/make_ocbm_installer.sh" "$T/out3" >/dev/null 2>&1' \
+check '! OCBM_BENCH_WITHOUT_SUPPLICANT= BIN_DIR="$T/bin" IRS_BIN="$T/irs" INSTALLER_DIR="$T/inst" WPA_INSTALL_DIR="$T/wpa" WPA_NOTICE="$T/no_such_notice" bash "$HERE/make_ocbm_installer.sh" "$T/out3" >/dev/null 2>&1' \
   "  the builder refuses a supplicant without its notice"
+# No release without the station program (the release review's R3, 2 Dec 2026): a build where
+# tools/build_wpa_supplicant.sh had not run left it out with one stderr line, and a release built so would have shipped
+# a hotspot mode that never joins, its published sums past fixing.
+check '! OCBM_BENCH_WITHOUT_SUPPLICANT= BIN_DIR="$T/bin" IRS_BIN="$T/irs" INSTALLER_DIR="$T/inst" WPA_INSTALL_DIR="$T/nowpa" bash "$HERE/make_ocbm_installer.sh" "$T/out6" > "$T/build6.log" 2>&1 && grep -q "tools/build_wpa_supplicant.sh" "$T/build6.log" && grep -q "OCBM_BENCH_WITHOUT_SUPPLICANT=1" "$T/build6.log" && [ ! -e "$T/out6/A15W_Update.img" ]' \
+  "no supplicant built: the builder refuses, naming the script that builds it and the bench build's switch; no image"
+check '! OCBM_BENCH_WITHOUT_SUPPLICANT=yes BIN_DIR="$T/bin" IRS_BIN="$T/irs" INSTALLER_DIR="$T/inst" WPA_INSTALL_DIR="$T/nowpa" bash "$HERE/make_ocbm_installer.sh" "$T/out7" >/dev/null 2>&1 && [ ! -e "$T/out7/A15W_Update.img" ]' \
+  "  the switch is 1 or nothing (yes: refused all the same)"
+check 'grep -q "OCBM_BENCH_WITHOUT_SUPPLICANT=1: NO ocbm-wpa_supplicant in this image. A bench build only, NEVER a release" "$T/build.log" && [ ! -e "$T/img/tmp/ocbm/usr/sbin/ocbm-wpa_supplicant" ] && ! grep -q "ocbm-wpa_supplicant" "$T/img/tmp/ocbm/SHA256SUMS"' \
+  "a bench build without it, asked for by name (this test's images): built, nothing of it in the payload, said loudly"
 check '! bash "$HERE/make_ocbm_installer.sh" --list | grep -qx "usr/sbin/wpa_supplicant"' \
   "never usr/sbin/wpa_supplicant: the vendor's dispatcher reads it as STA mode on every unit"
 mkdir -p "$T/noinst"; cp "$REPO/ccpa/installer/"* "$T/noinst/"; rm -f "$T/noinst/ocbm_dispatch.sh"

@@ -14,8 +14,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 INST="$REPO/ccpa/installer"
 T="$(mktemp -d "${TMPDIR:-/tmp}/ocbm_update_test.XXXXXX")"
-# Hermetic: a supplicant this host built (tools/build_wpa_supplicant.sh) stays out of the payloads built here.
-export WPA_INSTALL_DIR="$T/no_such_wpa_install"
+# Hermetic: a supplicant this host built (tools/build_wpa_supplicant.sh) stays out of the payloads built here, which are
+# bench builds without one, asked for by name (the release review's R3: any other build refuses without it). The
+# supplicant's own checks at the end set the variable empty, and their own WPA_INSTALL_DIR.
+export WPA_INSTALL_DIR="$T/no_such_wpa_install" OCBM_BENCH_WITHOUT_SUPPLICANT=1
 reap() { pkill -f "$T/" 2>/dev/null; sleep 0.2; }
 trap 'reap; if [ -n "${KEEP:-}" ]; then echo "scratch kept: $T"; else rm -rf "$T"; fi' EXIT
 fails=0
@@ -734,6 +736,38 @@ if head_rev=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null) && [ -n "$head_
 else
   echo "  (skipped: no git history here to name a release's commit by)"
 fi
+
+# The release review's R3 (2 Dec 2026): a release built where tools/build_wpa_supplicant.sh had not run shipped without
+# ocbm-wpa_supplicant, silently, its published sums then past fixing. Without OCBM_BENCH_WITHOUT_SUPPLICANT=1 the build
+# refuses with no supplicant built, and refuses a payload list that does not name it, whatever said so.
+echo "== make_ocbm_update.sh: the station program in every package but a bench build's that asks for none by name"
+echo 1.3.0 > "$b/inst/VERSION"; printf 'final_kb=3900\ntrial_kb=1252\n' > "$b/inst/update_budget"
+mkdir -p "$b/wpa" "$b/nowpa" "$b/out5" "$b/out6" "$b/out7"
+printf 'supplicant v1\n' > "$b/wpa/ocbm-wpa_supplicant"; chmod 755 "$b/wpa/ocbm-wpa_supplicant"
+pk3="$b/out7/ocbm-update-1.3.0.tgz"
+unpack3() { rm -rf "$b/x"; mkdir -p "$b/x" && (cd "$b/x" && gzip -dc "$1" | tar -xf -); }
+R3PUB="1.0.0 1.0.5 1.1.0"
+out=$(OCBM_BENCH_WITHOUT_SUPPLICANT= WPA_INSTALL_DIR="$b/nowpa" PUBLISHED="$R3PUB" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out5" 2>&1); rc=$?
+check '[ $rc != 0 ] && echo "$out" | grep -q "tools/build_wpa_supplicant.sh" && echo "$out" | grep -q "OCBM_BENCH_WITHOUT_SUPPLICANT=1" && [ -z "$(ls -A "$b/out5")" ]' \
+  "no supplicant built and no bench switch: refused, naming the script that builds it and the switch; no package"
+out=$(OCBM_BENCH_WITHOUT_SUPPLICANT=yes WPA_INSTALL_DIR="$b/nowpa" PUBLISHED="$R3PUB" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out5" 2>&1); rc=$?
+check '[ $rc != 0 ] && [ -z "$(ls -A "$b/out5")" ]' "  the switch is 1 or nothing (yes: refused all the same)"
+out=$(OCBM_BENCH_WITHOUT_SUPPLICANT= WPA_INSTALL_DIR="$b/wpa" PUBLISHED="$R3PUB" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out7" 2>&1); rc=$?
+unpack3 "$pk3"
+check '[ $rc = 0 ] && grep -q "  usr/sbin/ocbm-wpa_supplicant$" "$b/x/SHA256SUMS" && cmp -s "$b/x/files/usr/sbin/ocbm-wpa_supplicant" "$b/wpa/ocbm-wpa_supplicant" && ! echo "$out" | grep -q NEVER' \
+  "with it built: in the package's payload list and in files/ (new since 1.1.0), nothing said"
+# A payload list that drops it (a change to make_ocbm_installer.sh's list), the program built: refused by the update
+# packer's own check of the list it publishes.
+printf '#!/bin/sh\n"%s" "$@" | grep -v "|usr/sbin/ocbm-wpa_supplicant$"\n' "$REPO/tools/make_ocbm_installer.sh" > "$b/sources_nowpa.sh"
+chmod 755 "$b/sources_nowpa.sh"
+out=$(MAKE_INSTALLER="$b/sources_nowpa.sh" OCBM_BENCH_WITHOUT_SUPPLICANT= WPA_INSTALL_DIR="$b/wpa" PUBLISHED="$R3PUB" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out6" 2>&1); rc=$?
+check '[ $rc != 0 ] && echo "$out" | grep -q "the payload list has no usr/sbin/ocbm-wpa_supplicant" && [ -z "$(ls -A "$b/out6")" ]' \
+  "a payload list without it, the program built: refused by its own check; no package"
+rm -f "$pk3" "$pk3.sha256"
+out=$(OCBM_BENCH_WITHOUT_SUPPLICANT=1 WPA_INSTALL_DIR="$b/nowpa" PUBLISHED="$R3PUB" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out7" 2>&1); rc=$?
+unpack3 "$pk3"
+check '[ $rc = 0 ] && ! grep -q "ocbm-wpa_supplicant" "$b/x/SHA256SUMS" && echo "$out" | grep -q "OCBM_BENCH_WITHOUT_SUPPLICANT=1: NO ocbm-wpa_supplicant in this package. A bench build only, NEVER a release"' \
+  "a bench build asking for none by name: built without it, and says so loudly"
 
 echo
 [ "$fails" = 0 ] && { echo "ocbm_update_test: all passed"; exit 0; }

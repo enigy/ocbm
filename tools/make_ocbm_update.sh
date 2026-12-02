@@ -33,11 +33,15 @@
 # trial adapters by finishing their install first (Remove stock firmware), which frees the room.
 #
 # Build the box binaries first (build.sh), as for tools/make_ocbm_installer.sh, whose payload list
-# this uses (--sources). Test hooks (tools/ocbm_update_test.sh): BIN_DIR IRS_BIN INSTALLER_DIR BUDGET
+# this uses (--sources), and the supplicant (tools/build_wpa_supplicant.sh): a package without
+# ocbm-wpa_supplicant is a bench build's alone, asked for by name, OCBM_BENCH_WITHOUT_SUPPLICANT=1, NEVER a release's
+# (the release review's R3, 2 Dec 2026), and the build checks that the payload list it publishes names it. Test hooks
+# (tools/ocbm_update_test.sh): BIN_DIR IRS_BIN INSTALLER_DIR BUDGET MAKE_INSTALLER (the payload list's script)
 # PUBLISHED (the published versions, in place of the tags; X.Y.Z@COMMIT also names the commit X.Y.Z was released at).
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALLER_DIR="${INSTALLER_DIR:-$REPO/ccpa/installer}"
+MAKE_INSTALLER="${MAKE_INSTALLER:-$REPO/tools/make_ocbm_installer.sh}"
 BUDGET="${BUDGET:-$INSTALLER_DIR/update_budget}"
 RESERVE_KB=384
 export INSTALLER_DIR
@@ -125,17 +129,24 @@ trial_kb=$(sed -n 's/^trial_kb=//p' "$BUDGET" 2>/dev/null)
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/all" "$stage/pkg/files"
-sources="$("$REPO/tools/make_ocbm_installer.sh" --sources)" || die "tools/make_ocbm_installer.sh --sources failed"
+sources="$("$MAKE_INSTALLER" --sources)" || die "tools/make_ocbm_installer.sh --sources failed"
 missing=""
 while IFS='|' read -r src dst; do
   [ -s "$src" ] || { missing="$missing $src"; continue; }
   mkdir -p "$stage/all/$(dirname "$dst")"
   cp "$src" "$stage/all/$dst" && chmod 755 "$stage/all/$dst"
 done <<< "$sources"
-[ -z "$missing" ] || die "missing inputs:$missing (box binaries: run build.sh)"
+[ -z "$missing" ] || die "missing inputs:$missing (box binaries: run build.sh; the supplicant: tools/build_wpa_supplicant.sh, or for a bench build without it OCBM_BENCH_WITHOUT_SUPPLICANT=1)"
 
 ( cd "$stage/all" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do sha "$f"; done ) \
   | awk '{print $1 "  " $2}' > "$stage/pkg/SHA256SUMS"
+# The station program in the payload list this package publishes, whatever the list's script said (R3, above).
+if [ "${OCBM_BENCH_WITHOUT_SUPPLICANT:-}" = 1 ]; then
+  echo "make_ocbm_update: OCBM_BENCH_WITHOUT_SUPPLICANT=1: NO ocbm-wpa_supplicant in this package. A bench build only, NEVER a release: the hotspot mode cannot join a hotspot from it" >&2
+else
+  grep -q '  usr/sbin/ocbm-wpa_supplicant$' "$stage/pkg/SHA256SUMS" \
+    || die "the payload list has no usr/sbin/ocbm-wpa_supplicant (tools/make_ocbm_installer.sh --sources): every release carries it; a bench build without it only by name, OCBM_BENCH_WITHOUT_SUPPLICANT=1"
+fi
 changed=0
 need_kb=$RESERVE_KB
 while read -r sum rel; do

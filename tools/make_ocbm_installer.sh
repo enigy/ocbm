@@ -19,6 +19,11 @@
 #
 # Overrides for tools/ocbm_installer_test.sh: BIN_DIR, IRS_BIN, INSTALLER_DIR, WPA_INSTALL_DIR, WPA_NOTICE, MUSL_NOTICE,
 # RUST_NOTICE.
+#
+# The supplicant is in every payload (--list and --sources name it whether built or not), and the build refuses when
+# tools/build_wpa_supplicant.sh has not built it, but for a bench build that asks for none by name:
+#
+#   OCBM_BENCH_WITHOUT_SUPPLICANT=1 tools/make_ocbm_installer.sh ...   # NEVER a release: the hotspot mode cannot join
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${BIN_DIR:-$REPO/target/armv7-unknown-linux-musleabihf/release}"
@@ -28,6 +33,11 @@ INSTALLER_DIR="${INSTALLER_DIR:-$REPO/ccpa/installer}"
 # notice, which travels with it as libfdk-aac's does with carplayd.
 WPA_INSTALL_DIR="${WPA_INSTALL_DIR:-$REPO/scratchpad/wpa/install}"
 WPA_NOTICE="${WPA_NOTICE:-$REPO/ccpa/wpa_supplicant/wpa_supplicant.NOTICE}"
+# A payload without the supplicant is a bench build's alone, asked for by name (the release review's R3, 2 Dec 2026):
+# the image and the update package took it only where the gitignored $WPA_INSTALL_DIR held it, so a release built from a
+# checkout where tools/build_wpa_supplicant.sh had not run shipped without the station program, with one line on stderr
+# (the hotspot mode then never joins), and its published sums could not be put right without another release.
+no_supplicant() { [ "${OCBM_BENCH_WITHOUT_SUPPLICANT:-}" = 1 ]; }
 # musl's notice: zig links its copy of musl, the C library, into every program in the payload (2 Dec 2026).
 MUSL_NOTICE="${MUSL_NOTICE:-$REPO/ccpa/musl/musl.NOTICE}"
 # The Rust programs' notice: the crates, the standard library and zig's runtime ocbmd, btd and carplayd link (2 Dec 2026).
@@ -42,15 +52,14 @@ payload() {  # SOURCE|PATH-ON-BOX: the programs and boot scripts, then Stage B/C
   echo "$REPO/ccpa/rootfs/script/ocbm_boot.sh|script/ocbm_boot.sh"
   echo "$REPO/tools/run_ocbmd.sh|script/run_ocbmd.sh"
   for s in radio_detect radio_hal radio_ap_up; do echo "$REPO/ccpa/rootfs/script/$s.sh|script/$s.sh"; done
-  # The Wi-Fi link's station keeper and its DHCP hook: inert until /etc/ocbm/wifi_link names a hotspot. Its supplicant
-  # when tools/build_wpa_supplicant.sh has built it, as usr/sbin/ocbm-wpa_supplicant: never usr/sbin/wpa_supplicant,
-  # which the vendor's dispatcher reads as "STA mode" and then loads the IW416's driver in another mode on every unit.
-  # No wpa_cli: the keeper speaks to the supplicant with `ocbmd wpa` (24 Nov 2026; one an older build left in
-  # $WPA_INSTALL_DIR is not shipped, and retired.list takes one a bench package placed).
+  # The Wi-Fi link's station keeper and its DHCP hook: inert until /etc/ocbm/wifi_link names a hotspot. Its supplicant,
+  # which tools/build_wpa_supplicant.sh builds, as usr/sbin/ocbm-wpa_supplicant (but for a bench build without it, by
+  # name: above): never usr/sbin/wpa_supplicant, which the vendor's dispatcher reads as "STA mode" and then loads the
+  # IW416's driver in another mode on every unit. No wpa_cli: the keeper speaks to the supplicant with `ocbmd wpa`
+  # (24 Nov 2026; one an older build left in $WPA_INSTALL_DIR is not shipped, and retired.list takes one a bench package
+  # placed).
   for s in wifi_sta wifi_sta_dhcp; do echo "$REPO/ccpa/rootfs/script/$s.sh|script/$s.sh"; done
-  if [ -x "$WPA_INSTALL_DIR/ocbm-wpa_supplicant" ]; then
-    echo "$WPA_INSTALL_DIR/ocbm-wpa_supplicant|usr/sbin/ocbm-wpa_supplicant"
-  fi
+  no_supplicant || echo "$WPA_INSTALL_DIR/ocbm-wpa_supplicant|usr/sbin/ocbm-wpa_supplicant"
   for s in session_supervisor projection_up phone_reset run_supervisor; do echo "$REPO/tools/$s.sh|script/$s.sh"; done
   for s in ocbm_dispatch ocbm_selftest ocbm_revert ocbm_finish ocbm_update ocbm_restore; do echo "$INSTALLER_DIR/$s.sh|script/$s.sh"; done
   echo "$REPO/tools/stock_restore_box.sh|script/stock_restore_box.sh"   # ocbm_restore.sh's engine: back to stock from a stick
@@ -61,13 +70,18 @@ if [ "${1:-}" = --list ]; then payload | cut -d'|' -f2; exit 0; fi
 if [ "${1:-}" = --sources ]; then payload; exit 0; fi
 OUT="${1:-$HOME/.cache/carlink-artifacts/ocbm_installer}"
 
+if no_supplicant; then
+  echo "make_ocbm_installer: OCBM_BENCH_WITHOUT_SUPPLICANT=1: NO ocbm-wpa_supplicant in this image. A bench build only, NEVER a release: the hotspot mode cannot join a hotspot from it" >&2
+elif [ ! -s "$WPA_INSTALL_DIR/ocbm-wpa_supplicant" ]; then
+  die "no supplicant at $WPA_INSTALL_DIR/ocbm-wpa_supplicant: build it with tools/build_wpa_supplicant.sh (every release carries it; a bench build without it only by name, OCBM_BENCH_WITHOUT_SUPPLICANT=1)"
+fi
 missing=""
 while IFS='|' read -r src dst; do [ -s "$src" ] || missing="$missing\n  $src"; done < <(payload)
 for f in once.sh finish.sh prune.list identity.list; do [ -s "$INSTALLER_DIR/$f" ] || missing="$missing\n  $INSTALLER_DIR/$f"; done
 [ -s "$REPO/ccpa/carplayd/fdk-aac.NOTICE" ] || missing="$missing\n  $REPO/ccpa/carplayd/fdk-aac.NOTICE"
 [ -s "$MUSL_NOTICE" ] || missing="$missing\n  $MUSL_NOTICE"
 [ -s "$RUST_NOTICE" ] || missing="$missing\n  $RUST_NOTICE"
-if [ -x "$WPA_INSTALL_DIR/ocbm-wpa_supplicant" ]; then [ -s "$WPA_NOTICE" ] || missing="$missing\n  $WPA_NOTICE"; fi
+no_supplicant || [ -s "$WPA_NOTICE" ] || missing="$missing\n  $WPA_NOTICE"
 [ -z "$missing" ] || die "missing inputs:$(printf "$missing")
   (box binaries: run build.sh; ocbm_dispatch/selftest/revert/finish.sh are Stage B/C, milestones M3-M4)"
 grep -q '^# OCBM_DISPATCH' "$INSTALLER_DIR/ocbm_dispatch.sh" || die "ocbm_dispatch.sh lacks its '# OCBM_DISPATCH' line"
@@ -85,10 +99,8 @@ install -m 644 "$INSTALLER_DIR/prune.list" "$INSTALLER_DIR/identity.list" "$P/"
 install -m 644 "$REPO/ccpa/carplayd/fdk-aac.NOTICE" "$P/NOTICE.fdk-aac"   # carplayd links libfdk-aac: its licence travels with it
 install -m 644 "$MUSL_NOTICE" "$P/NOTICE.musl"   # and every program links musl (zig's copy): its MIT licence travels with them
 install -m 644 "$RUST_NOTICE" "$P/NOTICE.rust"   # and the Rust programs their crates, std and zig's runtime: their licences too
-if [ -x "$WPA_INSTALL_DIR/ocbm-wpa_supplicant" ]; then   # likewise wpa_supplicant (BSD) and the libnl it links (LGPL-2.1)
+if ! no_supplicant; then   # likewise wpa_supplicant (BSD) and the libnl it links (LGPL-2.1)
   install -m 644 "$WPA_NOTICE" "$P/NOTICE.wpa_supplicant"
-else
-  echo "make_ocbm_installer: no supplicant in $WPA_INSTALL_DIR (tools/build_wpa_supplicant.sh): the Wi-Fi link's station cannot join a hotspot from this image" >&2
 fi
 while IFS='|' read -r src dst; do
   mkdir -p "$P/$(dirname "$dst")"

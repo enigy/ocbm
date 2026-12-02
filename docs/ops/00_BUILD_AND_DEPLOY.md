@@ -91,6 +91,12 @@ beside them (`2.7.1 ocbm 7012dcf`).
 
     tools/make_ocbm_update.sh --from <2.7.1's SHA256SUMS> [OUT_DIR]
 
+Build the supplicant first (`tools/build_wpa_supplicant.sh`, into the gitignored `scratchpad/wpa/install`): both packers
+refuse a payload without `ocbm-wpa_supplicant` (the release review's R3, 2 Dec 2026: before, a checkout where it had
+not been built left it out with one stderr line, and a release built there would have shipped a hotspot mode that never
+joins), and the update packer checks the payload list it publishes for it. A bench build without it asks for that by
+name, `OCBM_BENCH_WITHOUT_SUPPLICANT=1`, and each packer then says loudly that it is no release.
+
 It carries only what changed since 2.7.1, its FROM_MIN is 2.7.1, its `need_kb` is a 2.7.1 adapter's figure, and the build
 says "adapters on older OCBM update to 2.7.1 first". An adapter on 2.7.0 or older takes the published v2.7.1 package
 first (step 1; it updates from 1.0.1), then 3.0.0's (step 2). Each step is an update of its own, with its own trial,
