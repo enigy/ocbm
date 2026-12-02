@@ -198,11 +198,14 @@ build on 2 Dec at the fixes' head, with the same programs (all six byte-identica
   and the update's first trial start from 2.7.1 each write /etc/ocbm/wifi_setup_off, no set-up network
   (`[ocbmd] setup: no set-up network (/etc/ocbm/wifi_setup_off)`), and OCBM_WIFI_RESET from a writable stick and from
   one mounted read-only (one line, no repeats).
-- [ ] The owner's decision on the installer image's room on a stock adapter (installer-3.0.0.md, Known limits): once.sh
-  counts the extras it removes at 0.7 of their size, and on the one stock adapter measured that count (about 3,470 KB
-  in all) falls short of the 3,641 KB the image needs (BUDGET 3,257 plus the 384 spare), though the room really there
-  after the removal (3,760 KB) fits. A dry build's own once.sh, run at that adapter's figures (1,680 KB free, its prune
-  at 2,560 KB by du), refuses it, the benched payload's image (3,255) as well: a stock install of 3.0.0 is unbenched.
+- [ ] The installer image's room on a stock adapter (installer-3.0.0.md, Known limits). At 0.7 once.sh's count of the
+  extras it removes refused the one stock adapter measured (about 3,470 KB in all against the 3,641 KB the image needs,
+  BUDGET 3,257 plus the 384 spare), though the room really there after the removal (3,760 KB) fits. The owner's
+  decision of 2 Dec: count them at 0.8 (wifi-link ada0a33; that adapter freed 0.81 of their 2,560 KB by du), and bench
+  a full stock conversion with the 3.0.0 image on the real adapter before release. A dry build's own once.sh at that
+  adapter's figures (1,680 KB free, its prune 2,560 KB by du) now passes the check ("~2048 KB more", 3,728 KB in all),
+  where 9aa6504's refused it. Owed: that bench, its "flash:" line and the room after the prune, and the trial's free
+  flash (estimated about 600 KB; installer-3.0.0.md says so) put into the texts from the bench.
 - [x] The docs that called the 2.4 GHz energy detect "the owner's decision before any release" record the 1 Dec decision
   (shipped as is, US vehicles only, no regional variants): wifi-link 45c6284, with one sentence in its README; both OCBM
   release texts here say it in one sentence too.
