@@ -89,6 +89,10 @@ check '[ ! -e "$T/imgw/tmp/ocbm/NOTICE.libnl" ] && ! find "$T/imgw/tmp/ocbm/usr"
 wn="$REPO/ccpa/wpa_supplicant/wpa_supplicant.NOTICE"
 check 'grep -qF "Redistribution and use in source and binary forms" "$wn" && grep -qF "2. Redistributions in binary form must reproduce" "$wn" && grep -qF "GNU LESSER GENERAL PUBLIC LICENSE" "$wn" && grep -qF "Version 2.1, February 1999" "$wn" && grep -qF "END OF TERMS AND CONDITIONS" "$wn" && grep -qF "libnl-3.12.0.tar.gz" "$wn" && grep -qF "NL_SHA256" "$wn"' \
   "  which holds the BSD terms, the LGPL-2.1 whole, libnl's source and how to rebuild with a modified one"
+# The rebuild names the zig the build pins (2 Dec 2026): the script refuses another, so the two must agree.
+zig_pin="$(sed -n 's/^ZIG_VERSION=\([0-9][0-9.]*\)$/\1/p' "$HERE/build_wpa_supplicant.sh")"
+check '[ -n "$zig_pin" ] && grep -qF "zig $zig_pin as the cross compiler" "$wn" && ! grep -E "zig [0-9]+\.[0-9]+\.[0-9]+" "$wn" | grep -vqF "zig $zig_pin"' \
+  "  and names the zig tools/build_wpa_supplicant.sh pins ($zig_pin) for that rebuild"
 check '! BIN_DIR="$T/bin" IRS_BIN="$T/irs" INSTALLER_DIR="$T/inst" WPA_INSTALL_DIR="$T/wpa" WPA_NOTICE="$T/no_such_notice" bash "$HERE/make_ocbm_installer.sh" "$T/out3" >/dev/null 2>&1' \
   "  the builder refuses a supplicant without its notice"
 check '! bash "$HERE/make_ocbm_installer.sh" --list | grep -qx "usr/sbin/wpa_supplicant"' \

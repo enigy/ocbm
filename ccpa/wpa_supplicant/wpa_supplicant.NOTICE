@@ -100,13 +100,13 @@ ocbm-wpa_supplicant:
   (SHA-256 fc51ca7196f1a3f5fdf6ffd3864b50f4f9c02333be28be4eeca057e103c0dd18);
 - wpa_supplicant 2.11, the program that uses it: https://w1.fi/releases/wpa_supplicant-2.11.tar.gz (in 1, above);
 - how the two are configured, built and linked: tools/build_wpa_supplicant.sh in enigy/ocbm, at the commit the
-  release names (an installer image's VERSION file names it too).
+  release names (an installer image's VERSION file names it too), with zig 0.17.0 as the cross compiler.
 
 To rebuild ocbm-wpa_supplicant with a modified libnl: in a checkout of enigy/ocbm at that commit, put the two archives
 in scratchpad/wpa/dl, your libnl in place of libnl-3.12.0.tar.gz under the same name; set NL_SHA256 in
 tools/build_wpa_supplicant.sh to your archive's SHA-256 (the script builds only from the archives it pins); and run
-tools/build_wpa_supplicant.sh, which needs zig as the cross compiler. It writes
-scratchpad/wpa/install/ocbm-wpa_supplicant.
+tools/build_wpa_supplicant.sh with zig 0.17.0 as the cross compiler, the zig the program was built with (the script
+pins it as it pins the archives, and refuses another). It writes scratchpad/wpa/install/ocbm-wpa_supplicant.
 
 === libnl-3.12.0/COPYING ===
 

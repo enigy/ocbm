@@ -606,9 +606,11 @@ their description is in git (this document at d100800).
   interface for another control directory), and `ocbmd wpa sta0 events 60` (below). OCBM's own is built by
   `tools/build_wpa_supplicant.sh` (wpa_supplicant 2.11 and libnl 3.12.0, static, nl80211 with WEXT as the fallback,
   WPA2-PSK only) from release archives a checkout fetches once into `scratchpad/wpa/dl`, each checked against a SHA-256
-  pinned in the script, and the image places it when built. Its notice, `ccpa/wpa_supplicant/wpa_supplicant.NOTICE`
+  pinned in the script, with zig 0.17.0, pinned there too (2 Dec 2026: the zig that built the shipped program; the
+  script refuses another, so a rebuild with a modified libnl is built as the shipped one was), and the image places it
+  when built. Its notice, `ccpa/wpa_supplicant/wpa_supplicant.NOTICE`
   (wpa_supplicant's BSD licence and libnl's LGPL-2.1 verbatim, the build checking both against the archives; where the
-  sources are and how to rebuild with a modified libnl), rides in the image beside the payload as
+  sources are and how to rebuild with a modified libnl, with zig 0.17.0), rides in the image beside the payload as
   `NOTICE.wpa_supplicant`, never placed on flash (NOTICE.md); each release that ships the program attaches both archives.
 - **WPA3-only hotspots are not supported in this version** (WPA2 and WPA2/WPA3 mixed are): the box receives the
   hotspot key as its PBKDF2 hash, which serves WPA2-PSK only, and the supplicant is built without SAE.

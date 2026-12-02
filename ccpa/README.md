@@ -70,8 +70,9 @@ The radio/link glue lives in the vendor crates under `../crates/vendor/`.
 
 `wpa_supplicant/` holds no source: its `wpa_supplicant.NOTICE` is the notice of the Wi-Fi link's station,
 `/usr/sbin/ocbm-wpa_supplicant` (wpa_supplicant 2.11 with libnl 3.12.0, unmodified, which
-`../tools/build_wpa_supplicant.sh` builds from their release archives): wpa_supplicant's BSD licence and libnl's
-LGPL-2.1 verbatim, where the sources are and how to rebuild with a modified libnl. The installer image carries it beside
+`../tools/build_wpa_supplicant.sh` builds from their release archives with zig 0.17.0, the archives and the zig both
+pinned there): wpa_supplicant's BSD licence and libnl's LGPL-2.1 verbatim, where the sources are and how to rebuild
+with a modified libnl. The installer image carries it beside
 the program as `NOTICE.wpa_supplicant` ([`../NOTICE.md`](../NOTICE.md)).
 See [`../docs/carplay/01_OCBM_PROTOCOL.md`](../docs/carplay/01_OCBM_PROTOCOL.md) and [`../docs/ops/04_OPEN_ITEMS.md`](../docs/ops/04_OPEN_ITEMS.md).
 Build: **`./build.sh`** from the repo root. Do not invoke `cargo zigbuild` bare — Homebrew's `rustc`

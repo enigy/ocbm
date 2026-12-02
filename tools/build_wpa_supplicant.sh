@@ -20,6 +20,10 @@
 # modified archive's), are in ccpa/wpa_supplicant/wpa_supplicant.NOTICE, which the image carries; each release that
 # ships the program attaches both archives.
 #
+# THE COMPILER IS PINNED AS THE SOURCES ARE (2 Dec 2026, the owner's decision): zig 0.17.0, the zig that built the
+# shipped program, below. Another zig can make another program, so a rebuild with a modified libnl would not be the
+# shipped build with only libnl changed: the script refuses any other version.
+#
 # Recipe read from the outside pull request's tools/build_wpa_supplicant.sh (enigy/ocbm#2), written anew: why nl80211
 # and not WEXT alone (WEXT does not pass a beacon's RSNXE up from the scan, and the 4-way handshake then fails against
 # a WPA3-capable access point with "RSNXE mismatch ... msg 3/4", that request's bench of 11 Nov), and why only libnl-3
@@ -33,6 +37,10 @@ WPA_TGZ=wpa_supplicant-2.11.tar.gz
 WPA_SHA256=912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a
 NL_TGZ=libnl-3.12.0.tar.gz
 NL_SHA256=fc51ca7196f1a3f5fdf6ffd3864b50f4f9c02333be28be4eeca057e103c0dd18
+# Pinned 2 Dec 2026: the zig the shipped ocbm-wpa_supplicant (545,712 B, SHA-256 1e964621...) was built with on 24 Nov.
+# That build's own zig cache records it (builtin.zig's zig_version_string, "0.17.0"), the program's .comment section names
+# the clang and LLD that this zig runs (22.1.8), and a build at the pin on 2 Dec came out byte for byte the shipped one.
+ZIG_VERSION=0.17.0
 
 die() { echo "build_wpa_supplicant: $*" >&2; exit 1; }
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
@@ -42,6 +50,9 @@ verify() {  # $1 archive name, $2 pinned SHA-256
   [ "$(sha256 "$W/dl/$1")" = "$2" ] || die "$1 does not match its pinned SHA-256: refusing to unpack it"
 }
 command -v zig >/dev/null 2>&1 || die "no zig (the cross C compiler build.sh uses)"
+zv=$(zig version 2>/dev/null) || die "zig is on PATH but does not run"
+[ "$zv" = "$ZIG_VERSION" ] || die "zig $zv is not $ZIG_VERSION, the zig the shipped program was built with: refusing to build" \
+  "(another zig makes a program of its own; to use one anyway, set ZIG_VERSION in $0)"
 verify "$WPA_TGZ" "$WPA_SHA256"
 verify "$NL_TGZ" "$NL_SHA256"
 
@@ -95,4 +106,4 @@ EOF
     make -j8 wpa_supplicant >/dev/null )
 
 install -m 755 "$WPA_SRC/wpa_supplicant/wpa_supplicant" "$W/install/ocbm-wpa_supplicant"
-echo "built  $W/install/ocbm-wpa_supplicant ($(wc -c < "$W/install/ocbm-wpa_supplicant") bytes)"
+echo "built  $W/install/ocbm-wpa_supplicant ($(wc -c < "$W/install/ocbm-wpa_supplicant") bytes, zig $zv)"
