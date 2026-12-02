@@ -1,5 +1,7 @@
 OCBM 3.0.0 installer image (A15W_Update.img): converts a stock Carlinkit CPC200-CCPA (A15W, firmware 2025.10.15.1127) to OCBM 3.0.0 from a USB stick, or from Carlink 4.00. Built from enigy/ocbm <COMMIT> ("3.0.0 ocbm <COMMIT>"), with 2.0.0's builds of the unchanged iap2d and iap_role_switch; its files match the update package on release v3.0.0, which says what changed since 2.7.1.
 
+OCBM is made for vehicles in the United States: its 2.4 GHz change, made whenever a Wi-Fi link is set up, turns off the radio's energy detect, which European rules require.
+
 ## Install OCBM from a USB stick (a stock adapter)
 
 The adapter must be a Carlinkit CPC200-CCPA (A15W) on the stock 2025.10.15.1127 firmware.

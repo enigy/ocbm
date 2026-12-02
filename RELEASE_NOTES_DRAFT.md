@@ -11,9 +11,10 @@ have their release texts in `releases/` only.
   7012dcf), then the two-step text named 3.0.0 (4ab1c30), the macOS CI's list (d1a18c2) and the version (30aa391,
   ccpa/installer/VERSION and MIGRATING.md's label), then the supplicant's notice (62b18a2:
   ccpa/wpa_supplicant/wpa_supplicant.NOTICE, wpa_supplicant's BSD terms and libnl's LGPL-2.1, the image's
-  NOTICE.wpa_supplicant beside the payload, not placed). The benched build is 8a8c92d; nothing after it changes a
-  program or a payload script. Opt-in: with no Wi-Fi link set up nothing of the link runs (its AP on `sta0`, as in
-  2.7.1), but for the exceptions under Upgrade notes.
+  NOTICE.wpa_supplicant beside the payload, not placed) and the 2.4 GHz decision recorded (45c6284: the docs, the README
+  and ocbmd's edmac.rs comment, its lines kept). The benched build is 8a8c92d; nothing after it changes a program or a
+  payload script. Opt-in: with no Wi-Fi link set up nothing of the link runs (its AP on `sta0`, as in 2.7.1), but for
+  the exceptions under Upgrade notes.
   - the link (ff18b22, 968778c, 442234f, 08fc814, 0f14b3e, bcf0233, 9427e12, 269f1f7, 0ab8448): OCBW v1 on TCP 7020
     (`crates/ocbm-link`: HMAC-SHA256 proofs, HKDF-SHA256, ChaCha20-Poly1305 records), `_ocbm._tcp` over mDNS, one host
     at a time over USB or Wi-Fi, a USB frame first; the dead-link rule 6 s, as Carlink's (0ab8448, was 3 s);
@@ -139,8 +140,9 @@ the payload sums of the benched 8a8c92d image, file for file.
   them (tools/build_wpa_supplicant.sh refuses to build otherwise), and NOTICE.md names wpa_supplicant and libnl. At
   publishing: the image holds tmp/ocbm/NOTICE.wpa_supplicant, and both source archives are attached to both releases, as
   listed above.
-- [ ] The docs that still call the 2.4 GHz energy detect "the owner's decision before any release" record the 1 Dec scope
-  (US vehicles only).
+- [x] The docs that called the 2.4 GHz energy detect "the owner's decision before any release" record the 1 Dec decision
+  (shipped as is, US vehicles only, no regional variants): wifi-link 45c6284, with one sentence in its README; both OCBM
+  release texts here say it in one sentence too.
 - [ ] [400] pins v2.7.1's package (FROM_MIN 1.0.1, need_kb 3349), v3.0.0's (FROM_MIN 2.7.1, need_kb <NEED_KB>) and
   installer-3.0.0's image; check_pins.py; the Mac's gate.
 - [ ] Scott OKs the release texts and gives the go. The Mac merges both PRs (OCBM wifi-link, "OCBM 3.0.0: ...", and
