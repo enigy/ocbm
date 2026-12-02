@@ -727,8 +727,19 @@ takes them as the phone's, and one it already had changes nothing. ocbmd `src/wi
 `src/edmac.rs`, and the Wi-Fi link section of docs/wireless/01_BT_AND_RADIO.md, have the rest; the hand-off notes of
 24-28 Nov hold the contract with Carlink.
 
-First set-up with no USB (M3, `src/setup.rs`, not benched): an adapter NEVER USED (no link, no host's HELLO ever taken
-on it, no bonded phone, no kept host config, no update record) offers, 20 s after ocbmd's start if no host has spoken
+First set-up with no USB (M3, `src/setup.rs`, not benched): **OFF in OCBM 3.0.0** (the release review's R1, 2 Dec 2026,
+with the owner's decision that day that the first Wi-Fi set-up needs USB). As built it was on by default and an open
+door: first-come trust over an exchange nothing authenticates (the set-up code below is no proof against a stranger), so
+anyone in radio range of a never-used adapter could store a link key of their own and then hold the box (the console,
+file pushes, updates). So every OCBM start writes `/etc/ocbm/wifi_setup_off` before ocbmd starts
+(`ccpa/installer/ocbm_dispatch.sh` `setup_lock`: a fresh install's first start, an update's first trial start, every
+start after), which `setup::wanted()` reads first, so ocbmd offers nothing; `radio_hal.sh setup_ap_on` refuses at its
+gate while that file is there, and where it is not unless the bench switch `/etc/ocbm/bench_wifi_setup_off` reads `off`
+(the developer's way back on, never offered to owners: docs/ops/02_TESTING.md, "The set-up network (M3)"). A go-back to
+stock and the stock restore remove the file with the link's (stock reads none of them); OCBM's first start after an
+install writes it again, and an update's rollback leaves it. What follows is the network as built, for that bench and a
+later release. An adapter NEVER USED (no link, no host's HELLO ever taken on it, no bonded phone, no kept host config,
+no update record) offers, 20 s after ocbmd's start if no host has spoken
 and for 10 minutes, a set-up network `CarLink-Setup-xxxx` (public WPA2 passphrase `carlinksetup`, client isolation)
 and, on 192.168.43.1:7021, OCBS v1 (`crates/ocbm-link`): each side's P-256 point (65 B uncompressed) behind
 `"OCBS" 0x01`, the host first; HKDF-SHA256 over the ECDH X with both points as salt; then OCBW records. One client at a
@@ -739,13 +750,15 @@ set-up link never holds the box and is no host (no queue, sequence, instance or 
 window ends after one set-up, at its 10 minutes (a session in progress then finishes within its own 180 s: no new
 client, the set-up network up until that session ends), at a USB host's first frame (where the driver serializes reads
 and writes, its `CT_HELLO` or its frames that keep coming, as above: a heartbeat or a `CT_STOP` alone ends nothing), or
-after 5 sessions in it that showed a code and set nothing up (then until the next power-up). `OCBM_WIFI_RESET` on a
-stick is the one way a used adapter offers it again: it removes the link and the `host_seen` record and leaves
-`/etc/ocbm/wifi_setup_once` for the next start. On the NXP IW416, the radio OCBM ships on, it cannot work today: the
-set-up network runs on 2.4 GHz channel 6 with no link set up, so without the energy-detect fix (above), and that radio
-then sends nothing at 2.4 GHz, not a beacon (docs/wireless/01_BT_AND_RADIO.md, "The IW416's 2.4 GHz energy detect"; M3
-itself never benched). Such an adapter's first set-up goes over USB. Carlink's Settings still offer "Set up over the
-adapter's Wi-Fi" with no session (the owner's call); its README says the first set-up needs USB.
+after 5 sessions in it that showed a code and set nothing up (then until the next power-up). Before 3.0.0
+`OCBM_WIFI_RESET` on a stick also offered it again on a used adapter (it removed the `host_seen` record and left
+`/etc/ocbm/wifi_setup_once`); since 3.0.0 it removes the link alone (and a leave an earlier build wrote), and on the
+bench the leave is written by hand. On the NXP IW416, the radio OCBM ships on, it could not have worked anyway, and
+was silent only by that accident: the set-up network runs on 2.4 GHz channel 6 with no link set up, so without the
+energy-detect fix (above), and that radio then sends nothing at 2.4 GHz, not a beacon (docs/wireless/01_BT_AND_RADIO.md,
+"The IW416's 2.4 GHz energy detect"; M3 itself never benched); a Realtek RTL8822CS unit, which the installer also
+accepts (0xc822), would have put it on the air. Every first set-up goes over USB: Carlink 4.00 hides its "Set up over
+the adapter's Wi-Fi" row (`SETUP_NETWORK_OFFERED = false`), and its README says the first set-up needs USB.
 
 The set-up code (ADDENDUM 5 of the hand-off plan, 24 Nov 2026; not benched): 4 decimal digits, zero-padded, of the first
 4 bytes of SHA-256(`"OCBS v1 code"` | host_pub | box_pub) read as a big-endian u32, modulo 10000

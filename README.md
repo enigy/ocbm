@@ -156,7 +156,9 @@ Carlink can also reach the adapter over Wi-Fi (OCBM over TCP, [`docs/carplay/01_
 In the hotspot mode the adapter joins the iPhone's Personal Hotspot as a client (the station keeper,
 `/script/wifi_sta.sh`) and so does the head unit, on the band set on the iPhone (Maximize Compatibility on: 2.4 GHz).
 The adapter has **one radio**, so its station and the access point the phone's CarPlay uses share one channel: each AP
-start takes the hotspot's channel where the station has joined or just heard it.
+start takes the hotspot's channel where the station has joined or just heard it. Other devices on the hotspot can reach
+the adapter's CarPlay receiver too, so share the hotspot's password only with people you trust (a known limit of 3.0.0,
+in its release notes).
 
 OCBM is made for vehicles in the United States: its 2.4 GHz change, made whenever a Wi-Fi link is set up, turns off the
 radio's energy detect, which European rules require.

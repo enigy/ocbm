@@ -832,15 +832,21 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   376 KB of an update's room; (3) mode `ap`: CarPlay and a head unit together on the uAP at 2.4 GHz channel 6 HT20 (the
   video over one channel twice), the AP up from power-up and between sessions (its draw, a phone that stays on it after
   its session), the head unit's join with the password Carlink shows, a band change while a phone projects, and the
-  set-up network on channel 6, which (no link on its adapter) runs without the 2.4 GHz fix: silent at 2.4 GHz on the
-  IW416 until the owner decides otherwise; (4) the band's trial (27 Nov: a band changed while a mode-ap link exists goes
+  set-up network on channel 6 (off in 3.0.0, (6)), which (no link on its adapter) runs without the 2.4 GHz fix: silent
+  at 2.4 GHz on the IW416; (4) the band's trial (27 Nov: a band changed while a mode-ap link exists goes
   back to the band before after 180 s with no Wi-Fi host on the new one): whether 180 s covers a head unit's rejoin and
   Carlink's next link, the AP's move once no phone's CarPlay session uses it, and a change made over USB (kept only once
   Carlink links over Wi-Fi in the time, a USB holder keeping Wi-Fi hosts out); (5) M2's self-started session: the
   phone's audio goes nowhere while no host is attached (60 s / 180 s holds); (6) M3 (the set-up network) is built, not
-  benched, and cannot work on the IW416 today: with no link it runs without the 2.4 GHz fix, silent at 2.4 GHz ((3)
-  above), so a first set-up there needs USB, while Carlink's Settings still offer "Set up over the adapter's Wi-Fi" with
-  no session (the owner's call; Carlink's README says the first set-up needs USB). Also open: whether the stock hostapd
+  benched, and OFF in 3.0.0. **DECIDED 2 Dec 2026 (the release review's R1, and the owner's decision that day that the
+  first Wi-Fi set-up needs USB):** it was on by default on a never-used adapter and an open door (first-come trust over
+  an exchange nothing authenticates: anyone in radio range could store a link key and then hold the box), silent on the
+  IW416 only because the 2.4 GHz fix needs a link ((3) above), while an RTL8822CS unit, which the installer accepts,
+  would have put it on the air. Every OCBM start now writes `/etc/ocbm/wifi_setup_off` (ocbm_dispatch.sh `setup_lock`),
+  `radio_hal.sh setup_ap_on` refuses without the bench switch, `OCBM_WIFI_RESET` removes the link alone, and Carlink
+  4.00 hides its set-up row (docs/carplay/01_OCBM_PROTOCOL.md, "The Wi-Fi link"; the bench's way back on in
+  docs/ops/02_TESTING.md). Before it may be offered again: an authenticated exchange, the 2.4 GHz fix with no link, a
+  bench. Open with it, for that day: whether the stock hostapd
   takes `ap_isolate=1` (it refuses an unknown key, and then no set-up network is
   offered), and what the set-up AP raised 20 s into a boot with no host yet costs a head unit that connects later; its
   set-up code (24 Nov, ADDENDUM 5) is built, not benched: UNMEASURED whether a phone's Bluetooth list (and the car's)
@@ -881,7 +887,23 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   `audio catch-up:` line each. Not benched. The 1 Dec bench also saw an outage of about 3.5 s reach Carlink as more
   than 6 s of silence (closed by its dead rule; the box's rtt 34-45 ms, retrans 0/7 just before), most likely the box's
   TCP backing its retransmissions off (with that RTT about 0.24, 0.72, 1.7, 3.6, 7.4 s after the first loss; inferred,
-  not measured). The
+  not measured); (9) NOT FIXED FOR 3.0.0 (the release review, 2 Dec 2026): an update pushed over the Wi-Fi link is not
+  rolled back when the new version's Wi-Fi side is dead. The trial's self-test (`ocbm_selftest.sh`: the gadget, the
+  node, ocbmd, the radio descriptor) and the dispatcher's `answer_watch` (ocbm_dispatch.sh: a host's HELLO and its
+  answer, `/tmp/ocbmd_heard` and `/tmp/ocbmd_answered`, then btd) look only at what a USB host also shows, and a start
+  that hears no host keeps the trial open. So such a version waits in its trial until a USB session reaches it, whose
+  answer then commits it, its Wi-Fi still dead; with no USB path (no bridge) it stays in its trial. 3.0.0's own update
+  comes from 2.7.1 over USB and is unaffected, and its release text says so; the fix (a trial that came over Wi-Fi
+  waiting for a Wi-Fi host, or rolled back without one) can ship with the next package; (10) in the Hotspot mode
+  carplayd's receiver is reachable from every device on the hotspot (the release review, 2 Dec 2026). It listens on
+  `[::]:5000`, every interface (`run_pairing_server`, ccpa/carplayd/src/main.rs, about line 1656; its fixed setup code
+  3939, its pair records on flash), and its mDNS `_airplay._tcp` advert goes out on every interface
+  (`enable_interface(IfKind::All)`, ccpa/carplayd/src/discovery.rs, about line 767), and the hotspot's other clients
+  share the station's subnet: another device there could keep CarPlay from starting, or pair itself with the adapter.
+  **DECIDED 2 Dec 2026, the owner: it ships in 3.0.0 as a known limit** (both release texts say so under Known limits,
+  and the README in one sentence), **and the fix comes in a later version**: the receiver's listener and its mDNS advert
+  limited to the adapter's own Wi-Fi interface (the AP's). It is a carplayd change, so that version's package carries
+  carplayd (2.7.1's until then) and needs a bench of its own. The
   update package needs room
   for the supplicant again (round 1: 3,880 KB of a final adapter's 3,900; round 2, without it: 3,447; this round's
   figure in the hand-off notes; 30 Nov, MGMT_WIFI_SCAN: 3,900 exactly, and the owner raised the planning estimate to
