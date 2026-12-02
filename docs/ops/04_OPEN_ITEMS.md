@@ -903,7 +903,25 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   **DECIDED 2 Dec 2026, the owner: it ships in 3.0.0 as a known limit** (both release texts say so under Known limits,
   and the README in one sentence), **and the fix comes in a later version**: the receiver's listener and its mDNS advert
   limited to the adapter's own Wi-Fi interface (the AP's). It is a carplayd change, so that version's package carries
-  carplayd (2.7.1's until then) and needs a bench of its own. The
+  carplayd (2.7.1's until then) and needs a bench of its own; (11) the truck's misses of 2 Dec 2026 (a phone on no
+  Wi-Fi network went to the channel where it last used the AP's name, not the one the 0x5703 named, and timed out
+  there; the phone's own log) and what answers them, built that day and tested in the suites only
+  (docs/wireless/01_BT_AND_RADIO.md, "The AP's name follows its channel", "How the phone learns the channel", "The
+  hotspot mode's fallback"): the AP that follows the hotspot named for its channel (`CarLink-xxxx-Ch6`; the plain name
+  with no link, on the AP's own channel and in mode `ap`, the owner's decision), no 0x5703 before the AP is enabled on
+  the channel it names (btd asks the seam's rescue itself), and the fallback (no join 35 s after a 0x5703 that named
+  the link's channel: the link given up for the boot, the AP back as with no link, the phone paged at once; a host's
+  CT_STOP, a new link set-up or a reboot tries the link again). Owed at the bench: the truck's case at 2.4 GHz with the
+  phone on no Wi-Fi network (it should join `-Ch6` in time); the reply's wait on a cold boot (no later picture when the
+  AP is up first; its lines when not); the fallback end to end (its lines, CarPlay on the AP on 36 with Carlink on USB
+  through the bridge, Reset connection bringing the link back), for which a phone that does not join is needed and no
+  switch-free way to make one is known yet; on the truck's serializing USB driver, whether Carlink's USB HELLO after a
+  fallback ends a CarPlay session already up on the AP on 36 (the USB-only restart's presence edge, (7)); whether iOS
+  keeps one known network per name, so one per channel the hotspot has used; and a phone whose memory of the plain
+  name is on another channel than 36 (earlier builds ran the plain name on the hotspot's channels, and mode `ap` runs
+  it on 6 at 2.4 GHz), which may miss the fallback's AP too while on no network (no watch then, so no loop: it fails
+  as before). The Adapter's Wi-Fi mode keeps its plain name on both bands (the owner's decision, 2 Dec); naming its
+  2.4 GHz AP `-Ch6` as well is a proposal, not built, since Carlink shows that name and the head unit joins by it. The
   update package needs room
   for the supplicant again (round 1: 3,880 KB of a final adapter's 3,900; round 2, without it: 3,447; this round's
   figure in the hand-off notes; 30 Nov, MGMT_WIFI_SCAN: 3,900 exactly, and the owner raised the planning estimate to

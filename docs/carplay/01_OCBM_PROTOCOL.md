@@ -655,8 +655,14 @@ which it remembers from each join and each time it hears the hotspot by name. In
 finds and joins your hotspot while its name is hidden by asking for it by name, which the phone answers; the remembered
 address only lets it recognise the hotspot's beacons, which carry no name, and a hotspot that comes back under another
 address is found by name all the same (its hotspot screen open or not), the adapter then remembering the new address.
-Setting the Wi-Fi link up again forgets the old address. `/script/wifi_sta.sh` (the station keeper) and ocbmd `src/wifi.rs`, `src/wpa.rs` have
-the rest.
+Setting the Wi-Fi link up again forgets the old address. Since 2 Dec 2026 the AP that follows the hotspot onto another
+channel than its own is named for that channel (`CarLink-xxxx-Ch6`, the same passphrase; the plain name everywhere
+else), and a phone that does not join it within 35 s of its 0x5703 has the adapter give the link up until its next
+start: the station stops, the AP comes back as with no link and the phone is paged again, so a host linked over the
+hotspot loses its link and goes to USB by its own rules. MGMT_INFO then reads `"state":"joining"`, `"channel":0` and
+the AP's own `ap_channel`; a host's `CT_STOP` or a new `MGMT_WIFI_LINK` tries the link again
+(docs/wireless/01_BT_AND_RADIO.md, "The hotspot mode's fallback"). `/script/wifi_sta.sh` (the station keeper) and
+ocbmd `src/wifi.rs`, `src/wpa.rs` have the rest.
 
 Mode `ap` (ADDENDUM 24 of the hand-off plan, 27 Nov 2026): the head unit joins the ADAPTER'S OWN access point, the one
 the phone's CarPlay uses; no hotspot, no station, no supplicant. Set up with `MGMT_WIFI_LINK` version 2,

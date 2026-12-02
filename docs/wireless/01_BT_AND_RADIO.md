@@ -34,11 +34,12 @@ is never examined. Those four sites now call `radio_hal.sh` (`session_supervisor
 `wifi_ap_on` and `bt_on` inside `wireless_up`, `wifi_ap_off` at both `wireless_down` teardown
 branches); the old paths survive only in comments recording why they changed. Since 13 Nov 2026 `wifi_ap_on`
 runs in the background beside `bt_on` (Bluetooth is the critical path), and `btd` starts once `bt_on` is done. Its
-0x5703 reply reads the AP's SSID and passphrase, so a 0x5702 that arrives while `wifi_ap_on` still holds the wlan lock
-waits for it, up to 5 s (`wifi_handoff::wait_for_ap`); past that btd stays silent and the phone asks again. Since 16 Nov
-2026 `radio_ap_up.sh` holds that lock until hostapd's own `AP-ENABLED` (2 s at most past the AP serving, then a
-hostapd still running counts), not a fixed second after the AP serves: the reply waits for an AP that is up, never
-for a timer. From the armed state (below) the AP's bring-up is a launch from its configuration written ahead. They share only the WLAN driver load, which
+0x5703 reply reads the AP's SSID, passphrase and channel, so a 0x5702 that arrives while `wifi_ap_on` still holds the
+wlan lock waits for it, up to 5 s (`wifi_handoff::wait_for_ap`); past that btd stays silent and the phone asks again.
+Since 16 Nov 2026 `radio_ap_up.sh` holds that lock until hostapd's own `AP-ENABLED` (2 s at most past the AP serving,
+then a hostapd still running counts), not a fixed second after the AP serves: the reply waits for an AP that is up,
+never for a timer. Since 2 Dec 2026 it also waits, past the lock, for the AP enabled on the channel it names, and asks
+for the AP itself when none is up or coming (the hotspot section's "How the phone learns the channel", below). From the armed state (below) the AP's bring-up is a launch from its configuration written ahead. They share only the WLAN driver load, which
 `wlan_driver_up` serialises under its own lock, and `radio_detect.sh` writes its descriptor through a
 per-caller temporary file. `caps()` detects once per boot and reuses a descriptor that found wireless; since 20 Nov
 2026 it takes the descriptor kept on flash instead while its key holds, and the driver tarball is unpacked once a boot
@@ -894,9 +895,26 @@ their description is in git (this document at d100800).
   (`radio_hal.sh` `sta_channel`) hands the AP layer the channel the station is associated on, from the keeper's
   `/tmp/wifi_link_state` (no fork), and `radio_ap_up.sh` (`ap_follow`) starts hostapd there from a per-session
   configuration, `/tmp/hostapd_session.conf` (tmpfs, 0600): `hostapd.conf` with that `channel=`, its band's `hw_mode`
-  and the HT40 side of its 40 MHz pair, any VHT centre left out. `hostapd.conf` on flash is never written for it; the
-  per-session file goes at the AP's teardown and at the next start. btd's 0x5703 (the channel the phone is told) and
-  MGMT_INFO's `ap_channel` read it while it is there, `hostapd.conf` otherwise. With no link nothing of this runs.
+  and the HT40 side of its 40 MHz pair, any VHT centre left out, and the AP's name for that channel (next item).
+  `hostapd.conf` on flash is never written for it; the per-session file goes at the AP's teardown and at the next start.
+  btd's 0x5703 (the channel and the name the phone is told) and MGMT_INFO's `ap_channel` read it while it is there,
+  `hostapd.conf` otherwise. With no link nothing of this runs.
+  - **The AP's name follows its channel** (the owner's decision of 2 Dec 2026, after the truck's misses that day). The
+    phone's own log showed why the phone missed the AP: an iPhone joined to no Wi-Fi network when CarPlay asks for the
+    AP goes to the channel where it last used a network of that name, whatever channel the 0x5703 names, and times out
+    there (its wait is 30 s); its memory goes by the network's name. So the per-session file names the AP for its
+    channel: `hostapd.conf`'s own name and `-Ch<channel>` (`CarLink-0a1b-Ch6`, `CarLink-0a1b-Ch149`), the same
+    passphrase, and nothing else changed (`radio_ap_up.sh` `ap_session`, its third word `ch`, STA mode's only). One
+    name, one channel, in this mode and with no link: the plain name only on the AP's own channel (no per-session
+    file there, R3's case below too). Mode `ap` on 2.4 GHz still runs the plain name on channel 6 (below), so a phone
+    that used it there may look for the plain name on 6. 802.11 allows 32 bytes: a longer base is cut, by bytes and
+    never the suffix, back to a printable ASCII byte, so no piece of a character is left (`CarLink-xxxx` is 12 bytes,
+    so no cut in practice). The follow line ends `; its name ends -Ch6)` and the `AP up:` line names the AP as it runs
+    (`ssid=`, read back from the file the AP runs from). The 0x5703 reads the name from that same file, once that AP is
+    enabled ("How the phone learns the channel", below). Unchanged: the AP with no link, the AP of mode `ap` (its band's
+    file keeps the plain name, byte for byte; the ACK of MGMT_WIFI_LINK v2 and Carlink's join of the head unit go by
+    it), the set-up network, Bluetooth's name and the mDNS name. After the fallback (below) the AP is back on its own
+    channel with its plain name.
   - **Where an AP may start:** the US domain the unit's `hostapd.conf` asks for (`country_code=US` in the factory file
     of 28 Oct and the dev adapter's of 21 Oct: 802.11n, HT40+ on 36, VHT off) without radar detection: 1-11, 36-48
     (U-NII-1), 149-165 (U-NII-3). Never 52-144 (DFS), nor any other. HT40 on its pair's side: 36/40, 44/48, 149/153,
@@ -934,21 +952,26 @@ their description is in git (this document at d100800).
     supervisor's next bring-up at 30.4 s). The rule since:
     - *The bring-up's channel* (`sta_channel`; no fork, no wait): the station joined, its channel; else the channel the
       keeper's last look heard the hotspot on (its state's `seen=<channel> <uptime>`, within 120 s), said `STA mode: the
-      AP takes the hotspot's channel 6, heard by the station's last look, not joined yet (hw_mode=g, 20 MHz)`; else the
-      AP's own. The adapter's own session keeps its head start (the look waited for, a join under way, the hold).
+      AP takes the hotspot's channel 6, heard by the station's last look, not joined yet (hw_mode=g, 20 MHz; its name
+      ends -Ch6)`; else the AP's own. The adapter's own session keeps its head start (the look waited for, a join under
+      way, the hold).
     - *Joined since the seam looked* (radio_ap_up.sh `sta_now`, just before the launch): not joined and not heard, the
       AP layer asks the supplicant once, unless the keeper's last look heard nothing within 60 s (the normal path with
       no hotspot forks nothing); joined since, its channel; a join under way (authenticating to the key handshake),
       waited for, `JOIN_NOW` 1 s at most: a join takes about 150 ms from `authenticating` to `connected` (the truck's
       `connected (+149 ms)`, the 28 Nov bench's +120 ms), and the truck's 29 Nov boot joined 0.2 s after the seam
       looked. Said `STA mode: the AP follows the station to channel 6, joined since the seam looked (waited 100 ms for
-      its join; hw_mode=g, 20 MHz)`. Still under way at the bound: the AP's own channel, and R3 below.
+      its join; hw_mode=g, 20 MHz; its name ends -Ch6)`. Still under way at the bound: the AP's own channel, and R3
+      below.
     - *A join during hostapd's start* (R3): hostapd gone in its start-up in STA mode and the station joined meanwhile on
       another channel an AP may use (the keeper's state, else one STATUS of the supplicant): the AP layer starts it once
-      more at once on the station's channel, under the same wlan lock, so btd's 0x5703 (which waits for that lock) names
-      that channel: `STA mode: hostapd did not start on channel 36 - the station joined the hotspot on channel 6
-      meanwhile (one radio): the AP follows it there at once (hw_mode=g, 20 MHz)`. Never a third start. Its cost is the
-      failed start, a second or two, where the supervisor's next bring-up took about 18 s.
+      more at once on the station's channel, under the same wlan lock, so btd's 0x5703 (which waits for the AP enabled)
+      names that channel and its name: `STA mode: hostapd did not start on channel 36 - the station joined the hotspot
+      on channel 6 meanwhile (one radio): the AP follows it there at once (hw_mode=g, 20 MHz; its name ends -Ch6)`. The
+      station joined meanwhile on the AP's own channel (the AP had followed it elsewhere): the AP takes its own
+      configuration and plain name at once (`... meanwhile, the AP's own (one radio): the AP takes it at once, with its
+      own configuration and name`), as a follow onto its own channel does. Never a third start. Its cost is the failed
+      start, a second or two, where the supervisor's next bring-up took about 18 s.
     - *No pause over a join:* the keeper's CarPlay-start pause (and the miss guard's) asks the supplicant once more
       before its DISCONNECT and leaves a join under way, or one made since the pass read the state, for every host's
       session (before, the adapter's own only). The truck's boot of 29 Nov: joined at 8.31 s, cut at 8.45 s by a pause
@@ -985,29 +1008,105 @@ their description is in git (this document at d100800).
   `/tmp/wlan.log` alone, which the next bring-up emptied, and nothing raised the AP later: ocbmd's AP keeper is mode
   `ap`'s. Now `ap_running`, radio_ap_up.sh's `ap_serving` and the supervisor's `wireless_stack_up` ask for hostapd by
   its own name (`pidof`, `pgrep -x`); each bring-up says its outcome in the box log (the seam, above); and the AP has a
-  safety net. At each handoff (the transport flag's rising edge: btd's claim after its 0x5703, whose 0x5702 waited out
-  any bring-up holding the wlan lock) the supervisor looks once (`ap_rescue_look`: one `pgrep`). With no hostapd, no
-  bring-up whose holder lives holding the lock, and btd running (a flag a crashed session left asks nothing), it asks
-  `radio_hal.sh wifi_ap_rescue`, which looks again under the lock (mode `ap`: nothing, 3, ocbmd's keeper raises that
-  AP; an AP up: nothing, 2), brings the AP up as `wifi_ap_on` does, and says so: `[radio_hal] [up N] wifi_ap_rescue:
-  the phone has the AP's configuration, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up`,
-  then its outcome line. A normal start never gets that far: its hostapd runs at the look. Not covered: an AP that dies
-  within a session whose transport flag stays (no new handoff, no new look).
+  safety net, `radio_hal.sh wifi_ap_rescue`, asked from two places. btd asks it itself, before its 0x5703, when a
+  phone's 0x5702 finds no AP up and none coming up (since 2 Dec 2026: "How the phone learns the channel", below). And
+  at each handoff (the transport flag's rising edge: btd's claim after its 0x5703) the supervisor looks once
+  (`ap_rescue_look`: one `pgrep`); with no hostapd, no bring-up whose holder lives holding the lock, and btd running (a
+  flag a crashed session left asks nothing), it asks the rescue too. The rescue looks again under the lock (mode `ap`:
+  nothing, 3, ocbmd's keeper raises that AP; an AP up: nothing, 2), brings the AP up as `wifi_ap_on` does, and says
+  so: `[radio_hal] [up N] wifi_ap_rescue: a phone asks for the AP's configuration or has it, and no hostapd runs and no
+  bring-up holds the wlan lock - bringing the AP up`, then its outcome line. A normal start never gets that far: its
+  hostapd runs at the look. Not covered: an AP that dies within a session whose transport flag stays (no new handoff,
+  no new look).
   - *The rescue's channel* (30 Nov 2026; bench_wifi15's C: after `wifi_ap_off` it took hostapd.conf's 36 beside the
     station joined on 6 and failed twice): `wifi_ap_on`'s rule, the station joined (or the hotspot heard) its channel,
     else the channel the phone was told (btd's `ap_conf_path`: the session's configuration while one is there, else
     hostapd.conf's), where the radio is free. When the two differ the line says so: `... - bringing the AP up on channel
     6, where the station is (it was told 36; one radio)`.
-  - *How the phone learns the channel, and when the two can differ.* btd answers the phone's 0x5702 with the 0x5703
-    (AccessoryWiFiConfigurationInformation, channel included) once no bring-up holds the wlan lock, 5 s at most
-    (`wifi_handoff::wait_for_ap`), from the session's configuration while it is there, else hostapd.conf. A bring-up
-    writes the session's configuration before it launches hostapd and R3 rewrites it under the lock, so the phone is
-    told the channel the AP runs on whenever that bring-up raised it. They can differ only when the bring-up failed
-    outright (the phone told the channel it failed on) or held the lock past btd's 5 s, or when the station moved after
-    the 0x5703; the rescue then raises the AP where it can start, and the phone looks on the told channel first. Whether
-    iOS finds an AP of that name on another channel is not known. A guarantee needs btd: hold the 0x5703 until an AP
-    serves, asking the rescue first when none does, and read the channel after it (Rust, the 0x5702 path: a reply held
-    up to a bring-up's length; not built).
+  - *How the phone learns the channel: no 0x5703 before the AP is enabled on it* (built 2 Dec 2026; not benched).
+    btd answers the phone's 0x5702 with the 0x5703 (AccessoryWiFiConfigurationInformation: the AP's name, passphrase
+    and channel) from the session's configuration while it is there, else hostapd.conf, and only once the AP is
+    enabled on the channel that file names (`wifi_handoff::config_when_up`). Until 2 Dec it waited only for a bring-up
+    holding the wlan lock, so a start that had failed, a hostapd that had gone, an AP on another channel than its file
+    names, or a 0x5702 before any bring-up were all answered with the file's channel. Now, after that wait (5 s at most,
+    as before), btd reads the AP layer's result for its last start (`/tmp/.radio_ap_result`: `up <channel> <hostapd
+    pid> launched|running`, or `fail <channel> <why>`, emptied as each start begins), whether that hostapd lives (its
+    /proc stat), and hostapd's own last word in the box log after the AP layer's mark for that start (`[radio] hostapd
+    starting on <if>`): `AP-ENABLED`, or `AP-DISABLED` since. Up on the channel the file names and enabled: the reply
+    goes at once. Started there and not enabled yet: waited for, 5 s at most. Not up there, with no bring-up holding
+    the lock: btd asks the rescue itself (at most once in 15 s; `0x5702: the AP is not up on channel 6 (<why>) and no
+    bring-up holds the wlan lock: asked the seam's rescue (radio_hal.sh wifi_ap_rescue)`) and waits up to 10 s for its
+    AP, reading the file again at each look, so an AP the rescue raised on the station's channel is named there. Past
+    the bound btd sends nothing (`RX 0x5702 RequestAccessoryWiFiConfig -- <why>; not replying (the phone asks again)`)
+    and the phone asks again, three times in all; a wait is said in btd's log (`... -- waited N ms for the AP enabled
+    on channel 6`, `, brought up by the seam's rescue`). Where the box cannot tell, the reply goes as before: the box
+    log emptied at its cap since the start's mark (the AP layer's word stands), a hostapd running that the AP layer
+    says nothing of (`the AP layer says nothing of the hostapd that runs: replying as before`), or a bench's own
+    configuration file (`BOX_HOSTAPD_CONF`). The phone is now told the channel and name of an AP that is enabled. They
+    can still part afterwards: the station moving after the 0x5703 (nothing moves an AP a phone holds), or the AP
+    dying after it (the supervisor's look at the handoff, above).
+  - *No guard time after the AP changes channel.* A hypothesis of 2 Dec (the phone prefers a sighting of the network
+    younger than about 20 s over the 0x5703's channel) asked for a wait, after the AP left one channel, before a 0x5703
+    names another. The phone's own log then showed the truck's misses came from its memory of the network's name, not
+    from timing (the name per channel, above), and the wait was dropped unbuilt. None is needed in the other direction
+    either: the fallback below moves the AP from the link's channel back to its own 36 under its plain name, and the
+    0x5703 names 36 only once that AP is enabled there.
+- **The hotspot mode's fallback** (the owner's requirement of 2 Dec 2026, after the truck's misses; built that day, not
+  benched; btd `link_fallback.rs`, `radio_hal.sh wifi_link_fallback`, the keeper and ocbmd). A phone handed the AP on
+  the link's channel that does not join it gets CarPlay with the link given up, rather than no CarPlay.
+  - *The watch.* btd starts one when a 0x5703 names the channel of the AP that follows the station: STA mode's mark
+    `sta <channel>` in `/tmp/.radio_ap_link`, the per-session file there on the same channel, a hotspot in the link
+    file, no station on the AP since its start, and no fallback already. Said in btd's log: `[link-fallback] the 0x5703
+    named the Wi-Fi link's channel 6 (the AP that follows the station; its name ends -Ch6): a station must join it
+    within 35 s, or the link is given up for this boot`. A join is hostapd's `AP-STA-CONNECTED` in the box log, a DHCP
+    lease on the AP (`sending ACK to` in `/tmp/radio_ap_dhcp.log`) or carplayd's word that CarPlay is up, any of them
+    after the 0x5703 (`a station joined the AP N ms after the 0x5703 named the link's channel 6: no fallback`); none
+    of them tells the phone from another station. A 0x5703 again meanwhile (the phone paged again within the same
+    claim) keeps the watch's time. The watch ends with the session it began in (a wired phone taking over, a phone
+    switch: `the session ended N s into the watch on the link's channel 6 (35 s): the watch is dropped`), so a later
+    session never takes that time for a miss. An AP on its own channel (its plain name), mode `ap` and no link: no
+    watch.
+  - *The time:* 35 s from the 0x5703 (the phone's own wait is 30 s), looked at once a second by the session's wait
+    loop. The bench's `link_join_secs` (docs/ops/02_TESTING.md) sets 10-300 s, or `off` for no fallback.
+  - *The decision:* no join in time, btd writes `/tmp/wifi_link_fallback` (`channel=6 after=35`), says it in its log
+    and the box log (`[link-fallback] no station joined the AP in 35 s since the 0x5703 named the Wi-Fi link's channel 6
+    (the phone's own wait is 30 s): the hotspot link is given up for this boot. ...`), and ends the phone's Bluetooth
+    session as a lost CarPlay does (`Control::link_join_missed`: the box held for that phone, which is paged again
+    once the teardown is over), not after the 90 s watchdog.
+  - *The radio step,* in that session's teardown, before the next session starts: `radio_hal.sh wifi_link_fallback`
+    (btd waits 60 s at most; with btd itself stopping it is not run, and the next AP start reads the flag). Under the
+    wlan lock it stops the station (`sta_left_stop`: its DHCP client and supplicant by their pid files), takes the
+    link's AP down, and brings the AP up as with no link: the first interface (`sta0`), `hostapd.conf`'s own channel
+    and plain name, no mark and no per-session file. Its lines and outcome are in the box log (`wifi_link_fallback:
+    the hotspot link is given up for this boot: the AP comes back as with no link (its own channel and name)`, then
+    `wifi_link_fallback asked at up N: started, the AP serving on sta0, channel 36`). The AP up that way already: 2,
+    nothing done; no flag, or mode `ap`: 3, before any lock.
+  - *Then:* the next session's 0x5703 names the AP on 36 once it is enabled there, and starts no watch. While the flag
+    is there the seam is not in STA mode (`sta_mode`): every AP start (the supervisor's, the rescue) is the no-link AP,
+    `wifi_ap_restart` does nothing (`... fallback) - nothing restarted`), and `wifi_sta_up` answers 3. The keeper
+    stops at its next pass (`the hotspot link is given up for this boot (btd's fallback: a phone did not join the AP on
+    the link's channel): stopping`) and one started meanwhile leaves at once; ocbmd's keeper watch starts none and
+    says so once (`wifi: the hotspot link is given up for this boot (...): no station keeper until a host's CT_STOP or
+    a new link set-up`). The link file is not touched.
+  - *What ends it:* a reboot (the flag is in tmpfs); a host's `CT_STOP`, which Carlink sends for Reset connection,
+    Close app, the display going off and Reboot adapter (ocbmd removes the flag and starts a keeper: `wifi: the hotspot
+    link's fallback for this boot is over (a host's CT_STOP): ...`); a new link set-up (MGMT_WIFI_LINK, the same line
+    with `a new link set-up`). The AP follows the station again from its next start; a session running then keeps its
+    AP, since nothing moves under a phone.
+  - *It cannot loop:* while the flag is there no 0x5703 names a link's channel, so nothing arms a watch; each new try
+    needs one of the events above.
+  - *What Carlink sees* (read from Carlink's code, not benched). Linked over the hotspot, its link goes silent when the
+    station stops; both ends drop it after 6 s, and Carlink goes to USB through the bridge by its own rules (20 s for
+    the Wi-Fi link to come back first, on the link's network). MGMT_INFO's `wifi_link` keeps its shape and reads
+    `{"mode":"hotspot","state":"joining","channel":0,"ap_channel":36}` while the link is given up (the keeper's state
+    file goes with it). On a unit whose USB driver serializes reads and writes (the truck's), Carlink's USB HELLO then
+    restarts ocbmd for one USB-only start, as any switch from Wi-Fi to USB does there, and that restart's presence edge
+    ends a CarPlay session the phone may already have on the AP on 36; it comes back with the next session (not
+    benched).
+  - *Left as it was:* a phone whose memory of the plain name is on another channel (from builds before this one, when
+    the AP followed the hotspot under its plain name, or from mode `ap` on 2.4 GHz) may miss the AP on 36 too while it
+    is on no Wi-Fi network; no watch then (the flag), and the phone fails as it did before, until it has used the
+    plain name on 36 once.
 
 ## The IW416's 2.4 GHz energy detect: the Wi-Fi link's 2.4 GHz fix (ADDENDUM 29, 28 Nov 2026; benched by hand only)
 

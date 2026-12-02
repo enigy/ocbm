@@ -439,7 +439,7 @@ status_code=N`, `assoc-reject status_code=N`, `ssid-temp-disabled auth_failures=
 repeats in one `again in the last 60 s: ...` line a minute: names and codes only). radio_ap_up.sh says `STA mode, the
 adapter's own session: channel N, heard there by the station's look (waited M ms for the station)` (or `the hotspot's
 last (not heard now)`, `the station joined the hotspot there`, `the hotspot not heard and no last channel`) and `STA
-mode: the AP follows the station to channel 6 (hw_mode=g, 20 MHz)`; ocbmd, when the adapter's own session with no host
+mode: the AP follows the station to channel 6 (hw_mode=g, 20 MHz; its name ends -Ch6)`; ocbmd, when the adapter's own session with no host
 starts again on the hotspot's channel, `wifi: the hotspot is heard on channel N, the AP runs on M: ... starts again on N
 (once)`. By hand: `ocbmd wpa sta0 find 2412-2462,5180-5240,5745-5825 /etc/ocbm/wifi_link_bssid` (one frequency, or none
 for every channel; the kept address's file, or none to look by name alone) prints `seen <channel> <dBm>` per sighting,
@@ -457,6 +457,29 @@ Round 1's station bench switches (`sta_modparam`, `sta_drvpatch`, `sta_drvdbg`, 
 `sta_ap_hold`, `sta_miss_guard`) and the 2.4 GHz fault's no-flash steps are gone (27-28 Nov 2026: the fault was the
 firmware's energy detect, which no switch reached; in git, this document at d100800); an adapter may still hold
 `/etc/ocbm/bench_sta_*` files, which nothing reads.
+
+The AP's name per channel, the reply's wait and the fallback (2 Dec 2026; docs/wireless/01_BT_AND_RADIO.md, "The AP's
+name follows its channel", "How the phone learns the channel" and "The hotspot mode's fallback"). While the AP follows
+the hotspot, radio_ap_up.sh's follow line ends `; its name ends -Ch6)`, its `AP up:` line says `ssid=CarLink-xxxx-Ch6`,
+and `/tmp/hostapd_session.conf` holds that `ssid=`; with no link, on the AP's own channel and in mode `ap` the name is the
+plain one. btd's lines are in `/tmp/wl.log`: a reply that waited, `RX 0x5702 RequestAccessoryWiFiConfig -- waited N ms
+for the AP enabled on channel 6` (`, brought up by the seam's rescue` when it asked one: `0x5702: the AP is not up on
+channel 6 (...) ... asked the seam's rescue`), and one held back, `... -- <why>; not replying (the phone asks again)`.
+The fallback: `[link-fallback] the 0x5703 named the Wi-Fi link's channel 6 (...): a station must join it within 35 s, or
+the link is given up for this boot`, then `a station joined the AP N ms after ...: no fallback`, or, in btd's log and
+the box log, `no station joined the AP in 35 s since the 0x5703 named the Wi-Fi link's channel 6 ...: the hotspot link is
+given up for this boot ...`, the seam's `[radio_hal] [up N] wifi_link_fallback: ...` lines with its outcome (`... started,
+the AP serving on sta0, channel 36`), btd's `[link-fallback] radio_hal.sh wifi_link_fallback: ...` with the time it took,
+the keeper's `... given up for this boot (btd's fallback ...): stopping` and ocbmd's `wifi: the hotspot link is given up
+for this boot (...)` once. `cat /tmp/wifi_link_fallback` reads `channel=6 after=35` until a reboot, a host's `CT_STOP`
+(ocbmd: `wifi: the hotspot link's fallback for this boot is over (a host's CT_STOP) ...`) or a new link set-up; `rm
+/tmp/wifi_link_fallback` over the console does the same at the next AP start, with no keeper until ocbmd's next look
+starts one (10 s). The switch: `link_join_secs`, read as the watch starts (`/tmp/bench_link_join_secs`, then
+`/etc/ocbm/bench_link_join_secs`; `box_common::bench_override`): whole seconds 10-300 for the watch's time (default 35),
+or `off` for no fallback (the AP stays on the link's channel whatever the phone does), said in a `[link-fallback] [bench]
+link_fallback:` line at each watch; anything else is refused with a line, and 35 s stands. Provoking a miss needs a phone
+that does not join the AP: the truck's own case (a phone on no Wi-Fi network that last used the AP's name on another
+channel) is what the name per channel removes, so the bench needs another way (unknown yet, docs/ops/04_OPEN_ITEMS.md).
 
 `/tmp/bench_wifi_selfstart_off` or `/etc/ocbm/bench_wifi_selfstart_off` (set unless "off"; the owner's
 `/etc/ocbm/wifi_selfstart_off` too): no CarPlay session without a host (M2 off) on an adapter with the link set up.

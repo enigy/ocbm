@@ -173,8 +173,23 @@ attached, starts again once on the hotspot's channel. To avoid it, have the hots
 set up while CarPlay runs takes effect from the adapter's next start. Carlink shows the road a session uses on Settings ›
 About and under Adapter connection: "Connected over Wi-Fi (hotspot)" or "Connected over USB (bridge)".
 
+**The AP's name follows its channel.** When the AP follows the hotspot onto a channel other than its own, its name ends
+with that channel: `CarLink-xxxx-Ch6` on channel 6, `CarLink-xxxx-Ch149` on channel 149, with the same password. An
+iPhone that is on no Wi-Fi network when CarPlay starts goes to the channel where it last used a network of that name,
+not always the one the adapter tells it, and then times out; one name per channel leaves it nothing else to remember.
+Wi-Fi lists near the car show that name while the AP runs. With no link, on its own channel, and in the Adapter's Wi-Fi
+mode, the AP keeps its plain name, `CarLink-xxxx`.
+
+**If the phone does not join.** Once the adapter has told the phone the AP's settings on the hotspot's channel, it
+waits 35 seconds (the phone itself waits 30) for a device to join that AP. If none does, it gives the hotspot link up
+until its next start: it stops its station, brings the AP back as with no link (its own channel and name) and calls the
+phone again at once, so CarPlay comes up as it would with no link set up, with Carlink on USB (through the bridge). It
+does not try the link again by itself: the link stays stored, and Reset connection, Close app or the display going off
+in Carlink (each ends Carlink's session with the adapter), a new link set-up, or the adapter's next start tries it
+again.
+
 Detail: [`docs/wireless/01_BT_AND_RADIO.md`](docs/wireless/01_BT_AND_RADIO.md), "The Wi-Fi link's station beside the
-AP: the hotspot mode".
+AP: the hotspot mode", with "The AP's name follows its channel" and "The hotspot mode's fallback".
 
 ---
 
