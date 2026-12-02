@@ -1336,6 +1336,62 @@ case_linkgone() {
   hal wifi_ap_off
 }
 
+case_linkfallback() {
+  # ---- 2 Dec 2026: the hotspot mode's fallback (btd's link_fallback.rs asks wifi_link_fallback) ---------------------
+  # A phone handed the AP on the Wi-Fi link's channel did not join it in time: btd writes /tmp/wifi_link_fallback, ends
+  # the phone's Bluetooth session and asks this. The station stops, the AP comes back as with no link (the first
+  # interface, no channel to follow), and every later start stays so until ocbmd removes the flag. The link file stays.
+  echo "== $SH: wifi_link_fallback: the station stopped, the AP back as with no link, until the flag goes"
+  unit
+  WLAN_SECS=0.3 FW_SECS=0.3 hal preload
+  mkdir -p "$R/sys/class/net/wlan0/wireless" "$R/var/run"
+  last_ap() { grep "^ap start" "$R/calls" | tail -1; }
+  K=$(printf '11%.0s' $(seq 32)); FB="$R/tmp/wifi_link_fallback"
+  : > "$R/calls"; : > "$R/tmp/box.log"; hal wifi_link_fallback
+  check '[ "$(rc wifi_link_fallback)" = 3 ] && said wifi_link_fallback "no fallback asked" && ! called "ap start" && [ ! -s "$R/tmp/box.log" ] && [ ! -d "$R/tmp/.radio_lock_wlan" ]' \
+    "no flag: nothing done (3), before any lock, no outcome line"
+  printf 'key=%s\nmode=ap\n' "$K" > "$R/etc/ocbm/wifi_link"; echo "channel=6 after=35" > "$FB"; hal wifi_link_fallback
+  check '[ "$(rc wifi_link_fallback)" = 3 ] && said wifi_link_fallback "mode ap - nothing done" && ! called "ap start"' "mode ap: never touched (3)"
+  # The hotspot mode: the AP on wlan0 following the station onto 6, the keeper's station up (its DHCP client and
+  # supplicant, by their pid files, as wifi_sta.sh leaves them).
+  rm -f "$FB"; printf 'key=%s\nssid_hex=6e6574\npsk=\n' "$K" > "$R/etc/ocbm/wifi_link"
+  printf 'iface=sta0\nstate=joined\nchannel=6\n' > "$R/tmp/wifi_link_state"
+  hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 0 ] && last_ap | grep -q "iface=wlan0 .* follow=6$"' "the hotspot mode: the AP on wlan0, following the station onto 6"
+  echo "sta 6" > "$R/tmp/.radio_ap_link"; printf 'interface=wlan0\nchannel=6\n' > "$R/tmp/hostapd_session.conf"   # the AP layer's
+  for f in udhcpc_sta wpa_sta; do
+    sh -c 'trap "exit 0" TERM; while :; do sleep 0.1; done' "$f.pid" </dev/null >/dev/null 2>&1 &
+    echo $! > "$R/var/run/$f.pid"; cp "$R/var/run/$f.pid" "$R/state/$f.pid"   # reap() ends it whatever the verb did
+  done
+  echo "channel=6 after=35" > "$FB"; : > "$R/calls"; : > "$R/tmp/box.log"
+  hal wifi_link_fallback
+  check '[ "$(rc wifi_link_fallback)" = 0 ] && [ "$(count "ap start")" = 1 ] && last_ap | grep -q "iface=sta0 .* follow=$" && before "killall hostapd" "ap start"' \
+    "the flag there: the AP taken down, then up on the first interface (sta0) with no channel to follow"
+  check '! kill -0 "$(cat "$R/var/run/wpa_sta.pid")" 2>/dev/null && ! kill -0 "$(cat "$R/var/run/udhcpc_sta.pid")" 2>/dev/null' \
+    "  the station's supplicant and DHCP client stopped"
+  check 'grep -q "wifi_link_fallback: the hotspot link given up for this boot (btd.s fallback) and the station still up (its keeper stopping): its DHCP client and supplicant stopped first, in [0-9]* ms$" "$R/tmp/box.log" && grep -q "wifi_link_fallback: the hotspot link is given up for this boot: the AP comes back as with no link (its own channel and name)$" "$R/tmp/box.log" && grep -q "wifi_link_fallback asked at up [0-9.]*: started, the AP serving on sta0, channel 36$" "$R/tmp/box.log"' \
+    "  said in the box log: the station stopped, the decision, then the outcome on sta0, channel 36"
+  check '[ ! -e "$R/tmp/.radio_ap_link" ] && [ ! -e "$R/tmp/hostapd_session.conf" ] && grep -q "^ssid_hex=" "$R/etc/ocbm/wifi_link" && [ -e "$FB" ]' \
+    "  the link's AP's mark and session configuration gone; the link file and the flag kept"
+  check '! grep -q -e "CarLink-" -e "ssid" -e "passphrase" -e "psk" "$R/tmp/box.log"' "  never the network's name or key"
+  printf 'interface=sta0\nchannel=36\n' > "$R/etc/hostapd.conf"   # as the AP layer's configuration leaves it
+  : > "$R/calls"; : > "$R/tmp/box.log"; hal wifi_link_fallback
+  check '[ "$(rc wifi_link_fallback)" = 2 ] && ! called "ap start" && grep -q "wifi_link_fallback: the AP runs as with no link already (on sta0, its own channel and name)$" "$R/tmp/box.log"' \
+    "asked again: the AP so already, nothing done (2), said"
+  hal wifi_ap_off; : > "$R/calls"; hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 0 ] && last_ap | grep -q "iface=sta0 .* follow=$"' \
+    "every AP start while the flag is there: as with no link (the supervisor's, a rescue's)"
+  hal wifi_ap_restart
+  check '[ "$(rc wifi_ap_restart)" = 3 ] && said wifi_ap_restart "fallback) - nothing restarted" && [ "$(count "ap start")" = 1 ]' \
+    "  the keeper's restart onto the hotspot's channel: refused (3)"
+  hal wifi_sta_up
+  check '[ "$(rc wifi_sta_up)" = 3 ] && said wifi_sta_up "given up for this boot"' "  no station either (wifi_sta_up: 3)"
+  hal wifi_ap_off; rm -f "$FB"; rm -f "$R/etc/hostapd.conf"; : > "$R/calls"; hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 0 ] && last_ap | grep -q "iface=wlan0 .* follow=6$"' \
+    "the flag removed (ocbmd: a host's CT_STOP, a new link set-up): STA mode again, the AP on wlan0 following the station"
+  hal wifi_ap_off; rm -f "$R/etc/ocbm/wifi_link" "$R/tmp/wifi_link_state"
+}
+
 case_setuplock() {
   # ---- 2 Dec 2026, the release review's R1: the set-up network (M3) off in 3.0.0, and setup_ap_on its second lock ----
   # The dispatcher writes /etc/ocbm/wifi_setup_off at every start (tools/ocbm_stageb_test.sh); ocbmd then asks for
@@ -1367,7 +1423,7 @@ case_setuplock() {
 for SH in ${SHELLS:-$(distinct_shells sh dash)}; do
   command -v "$SH" >/dev/null 2>&1 || { echo "== $SH: not installed, skipped"; continue; }
   R="$T/$(basename "$SH").root"
-  for c in ${RH_ONLY:-kept order switches fallback host handover review gpio line unpack locks boot round4 fwpush follow apword rescue linkgone setuplock}; do "case_$c"; done
+  for c in ${RH_ONLY:-kept order switches fallback host handover review gpio line unpack locks boot round4 fwpush follow apword rescue linkgone linkfallback setuplock}; do "case_$c"; done
   reap
 done
 [ "$fails" -eq 0 ] && echo "radio_hal_test: all passed ($passes checks)" || { echo "radio_hal_test: $fails failed"; exit 1; }

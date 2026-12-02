@@ -521,9 +521,12 @@ fn process_one(
             //
             // Name this phone first: carplayd serves only the phone btd hands off (its phone gate), so
             // a phone a switch dropped, still on the AP, cannot take the session back.
-            crate::av::expect_phone(*SESSION_PEER.lock().unwrap_or_else(|e| e.into_inner()));
+            let peer = *SESSION_PEER.lock().unwrap_or_else(|e| e.into_inner());
+            crate::av::expect_phone(peer);
             HANDED_OFF.store(true, Ordering::Relaxed);
             crate::av::ensure_av_layer();
+            // The hotspot mode's fallback watches a 0x5703 that named the Wi-Fi link's channel (link_fallback).
+            crate::link_fallback::handed_off(cfg.channel, peer);
         }
         return !sent;
     }

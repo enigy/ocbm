@@ -4,8 +4,8 @@
 # the Rust daemons) asks for "wifi up" / "bt up" and never names a chip, a module, a firmware
 # path or an attach helper.
 #
-# VERBS   probe | status | wifi_ap_on | wifi_ap_rescue | wifi_ap_off | wifi_ap_prep | wifi_ap_restart | wifi_sta_up |
-#         wifi_scan | setup_ap_on | setup_ap_off | bt_on | bt_off | preload
+# VERBS   probe | status | wifi_ap_on | wifi_ap_rescue | wifi_link_fallback | wifi_ap_off | wifi_ap_prep |
+#         wifi_ap_restart | wifi_sta_up | wifi_scan | setup_ap_on | setup_ap_off | bt_on | bt_off | preload
 # EXIT    0 converged now   1 ran and failed   2 already converged   3 unsupported on this unit
 #
 # wifi_ap_prep (16 Nov 2026) writes the AP's configuration ahead, with no host here and nothing raised: the files
@@ -393,8 +393,15 @@ first_wif() {
 # link needs on the IW416 (its firmware's energy detect off, ADDENDUM 29) is radio_ap_up.sh's and the keeper's, just
 # before hostapd and the supplicant start (ocbmd src/edmac.rs).
 WIFI_LINK_FILE=/etc/ocbm/wifi_link
-# The shell's own test first: an adapter with no link forks nothing more than 2.7.1 on any path that asks.
-sta_mode() { [ -f "$WIFI_LINK_FILE" ] && grep -q '^ssid_hex=' "$WIFI_LINK_FILE" 2>/dev/null; }
+# The hotspot mode's fallback (2 Dec 2026; btd's crates/vendor/wireless/src/link_fallback.rs): btd's flag, there while
+# the hotspot link is given up for this boot (a phone handed the AP on the link's channel did not join it in time). No
+# STA mode then: the AP as with no link (the first interface, hostapd.conf's own channel and name) and no station
+# (sta_left_stop stops one, the keeper leaves at its next pass, ocbmd starts none). ocbmd removes it at a host's CT_STOP
+# and at a new link set-up; tmpfs, so a reboot forgets it. The link file is never touched. wifi_link_fallback, below,
+# is btd's verb for it.
+LINK_FALLBACK=/tmp/wifi_link_fallback
+# The shell's own tests first: an adapter with no link forks nothing more than 2.7.1 on any path that asks.
+sta_mode() { [ -f "$WIFI_LINK_FILE" ] && [ ! -e "$LINK_FALLBACK" ] && grep -q '^ssid_hex=' "$WIFI_LINK_FILE" 2>/dev/null; }
 # Mode ap (ADDENDUM 24, MGMT_WIFI_LINK v2): the head unit joins this adapter's own AP, which then stays up between
 # sessions, on the link's band (2.4 unless band=5); no station. The link file's mode=ap with its key, read with the
 # shell's own read: no fork. 0 in mode ap, _lband then 2.4 or 5 (else empty).
@@ -448,12 +455,14 @@ ap_iface() {
 # channel=, then the last look's seen=<channel> <uptime s>): joined, its channel; else the channel that look heard the
 # hotspot on, within SEEN_FRESH s (_fwhy=heard; 30 Nov 2026: one radio, so the AP starts where the station will join,
 # not on its own channel, where a join moments later stops it: the 29 Nov bench); else a rescue's told channel
-# (_ap_told, _fwhy=told: the radio is free there); else, or no state yet, 0; no station, or no link, "". No fork.
+# (_ap_told, _fwhy=told: the radio is free there); else, or no state yet, 0; no station, no link, or the link given up
+# for this boot (LINK_FALLBACK), "". No fork.
 WIFI_LINK_STATE=/tmp/wifi_link_state
 SEEN_FRESH=120
 sta_channel() {
   _fch=""; _fwhy=""; _sts=""; _stc=""; _stl=""
   [ -f "$WIFI_LINK_FILE" ] || return 0
+  [ -e "$LINK_FALLBACK" ] && return 0   # the fallback: the AP as with no link
   link_ap && return 0   # mode ap: no station to follow
   { read -r _sti; read -r _sts; read -r _stc; read -r _stl; } 2>/dev/null <"$WIFI_LINK_STATE"
   case $_sts in state=joined) _fch=${_stc#channel=}; return 0 ;; state=unsupported) return 0 ;; esac
@@ -1037,6 +1046,7 @@ do_setup_ap_off() {
 # beside the AP's) up. Never an AP, an address or a scan. 2: already there; 3: no station on this unit (no mapped
 # backend, no STA mode, one interface: sta_settle), which the keeper takes as final for the boot.
 do_wifi_sta_up() {
+  [ -e "$LINK_FALLBACK" ] && { log "wifi_sta_up: the hotspot link is given up for this boot (btd's fallback)"; return 3; }
   sta_mode || { log "wifi_sta_up: no hotspot in $WIFI_LINK_FILE"; return 3; }
   [ -e "$ONE_IF" ] && return 3
   _wsu=$(sta_iface 2>/dev/null) && { ifconfig "$_wsu" up 2>/dev/null; return 2; }
@@ -1085,6 +1095,7 @@ ap_runs_on() {
 # Why the CarPlay AP holds the station's interface, for the line (_ahw).
 ap_held_why() {
   if [ ! -f "$WIFI_LINK_FILE" ]; then _ahw="no link"
+  elif [ -e "$LINK_FALLBACK" ]; then _ahw="the hotspot link given up for this boot, btd's fallback"
   elif sta_mode; then _ahw="raised before the hotspot was set up"
   elif link_ap; then _ahw="raised before mode ap was set up"
   else _ahw="the link key alone, no hotspot"; fi
@@ -1112,8 +1123,10 @@ sta_left() {
 sta_left_stop() {
   _slw=""
   [ -e "$STA_DHCP_PID" ] || [ -e "$STA_WPA_PID" ] || return 1
-  # A hotspot stored (sta_mode's test by the shell's own read: STA mode's AP start forks nothing more for this).
-  if [ -f "$WIFI_LINK_FILE" ]; then
+  # A hotspot stored (sta_mode's test by the shell's own read: STA mode's AP start forks nothing more for this), unless
+  # given up for this boot (LINK_FALLBACK): its station goes as one with no hotspot stored does.
+  _slf=""; [ -e "$LINK_FALLBACK" ] && _slf=1
+  if [ -f "$WIFI_LINK_FILE" ] && [ -z "$_slf" ]; then
     while read -r _sll; do case $_sll in ssid_hex=*) return 1 ;; esac; done 2>/dev/null <"$WIFI_LINK_FILE"
   fi
   sta_left || return 1
@@ -1127,7 +1140,8 @@ sta_left_stop() {
   if _sli=$(sta_iface 2>/dev/null) && ! { ap_running && ap_runs_on && [ "$_apr_if" = "$_sli" ]; }; then
     ifconfig "$_sli" 0.0.0.0 2>/dev/null
   fi
-  up_ms; _slw="no hotspot stored and the station still up (its keeper stopping): its DHCP client and supplicant stopped first, in $((${_um:-0} - _sls)) ms"
+  _slh="no hotspot stored"; [ -n "$_slf" ] && _slh="the hotspot link given up for this boot (btd's fallback)"
+  up_ms; _slw="$_slh and the station still up (its keeper stopping): its DHCP client and supplicant stopped first, in $((${_um:-0} - _sls)) ms"
   return 0
 }
 scan_stop() {
@@ -1264,11 +1278,36 @@ AP_LINK_MARK=/tmp/.radio_ap_link
 CP_TRANSPORT=/tmp/carplay_transport
 do_wifi_ap_restart() {
   if ! link_ap; then
+    [ -e "$LINK_FALLBACK" ] && { log "wifi_ap_restart: the hotspot link is given up for this boot (btd's fallback) - nothing restarted"; return 3; }
     sta_mode || { log "wifi_ap_restart: no Wi-Fi link here - nothing restarted"; return 3; }
     _art=""; read -r _art 2>/dev/null <"$CP_TRANSPORT"
     [ "$_art" = wireless ] && { log "wifi_ap_restart: a phone has the AP's configuration - the AP is not moved under it"; return 2; }
   fi
   if ap_running; then _ap_force=1; do_wifi_ap_off; _apr=$?; _ap_force=0; [ "$_apr" = 0 ] || return 1; fi
+  do_wifi_ap_on
+}
+
+# ---- the hotspot mode's fallback (2 Dec 2026; btd's link_fallback.rs, docs/wireless/01_BT_AND_RADIO.md) ---------------
+# btd wrote LINK_FALLBACK: a phone handed the AP on the Wi-Fi link's channel (named for that channel, <name>-Ch<channel>)
+# did not join it in time; an iPhone joined to no network was seen going to the channel where it last used a network of
+# that name and timing out there (the truck, 2 Dec). btd ends the phone's Bluetooth session, and once its teardown is
+# over asks this, under the wlan lock, before its next session pages the phone. The station stops (its DHCP client and
+# supplicant, as an AP's start stops one a keeper leaves: sta_left_stop), and the AP comes back as with no link: the
+# first interface, hostapd.conf's own channel and name (sta_mode and sta_channel read the flag). 0: done; 2: the AP was
+# so already, nothing more; 3: no flag, or mode ap (never touched): link_fallback_due, before any lock; 1: the AP not
+# up (the supervisor's next start comes as with no link all the same). Its lines in the box log (btd runs it so).
+link_fallback_due() {
+  [ -e "$LINK_FALLBACK" ] || { log "wifi_link_fallback: no fallback asked ($LINK_FALLBACK) - nothing done"; return 3; }
+  link_ap && { log "wifi_link_fallback: mode ap - nothing done"; return 3; }
+  return 0
+}
+do_wifi_link_fallback() {
+  sta_left_stop && box_say "wifi_link_fallback: $_slw"
+  if ap_running && [ ! -e "$AP_LINK_MARK" ] && ap_runs_on && first_wif && [ "$_apr_if" = "$_fwi" ]; then
+    box_say "wifi_link_fallback: the AP runs as with no link already (on $_fwi, its own channel and name)"; return 2
+  fi
+  box_say "wifi_link_fallback: the hotspot link is given up for this boot: the AP comes back as with no link (its own channel and name)"
+  if ap_running; then _ap_force=1; do_wifi_ap_off; _alf=$?; _ap_force=0; [ "$_alf" = 0 ] || return 1; fi
   do_wifi_ap_on
 }
 
@@ -2304,6 +2343,8 @@ case "$VERB" in
   wifi_ap_on)  ap_verb wifi_ap_on do_wifi_ap_on; exit $? ;;
   # The AP's safety net (ap_rescue_due): the supervisor's, at a handoff with no AP up and none coming up.
   wifi_ap_rescue) ap_rescue_due || exit $?; ap_verb wifi_ap_rescue do_wifi_ap_rescue; exit $? ;;
+  # The hotspot mode's fallback (btd's, at its session's teardown): the station stopped, the AP as with no link.
+  wifi_link_fallback) link_fallback_due || exit $?; ap_verb wifi_link_fallback do_wifi_link_fallback; exit $? ;;
   wifi_ap_off) lock_take wlan || exit 1; do_wifi_ap_off; _r=$?; lock_drop wlan; exit $_r ;;
   wifi_ap_prep) lock_take wlan || exit 1; do_wifi_ap_prep; _r=$?; lock_drop wlan; exit $_r ;;
   # Mode ap (ADDENDUM 24): the AP down and up again on the link's band (ocbmd's), under the one wlan lock.
@@ -2327,5 +2368,5 @@ case "$VERB" in
   # earlier (do_preload, and the Wi-Fi side of a together attach), so each goes here only while it is still this one's.
   preload)     lock_take wlan || exit 1; lock_take bt || { lock_drop wlan; exit 1; }
                do_preload; _r=$?; trap - EXIT INT TERM HUP; lock_drop_own bt; lock_drop_own wlan; exit $_r ;;
-  *) echo "$LOGP usage: radio_hal.sh probe|status|wifi_ap_on|wifi_ap_rescue|wifi_ap_off|wifi_ap_prep|wifi_ap_restart|wifi_sta_up|wifi_scan|setup_ap_on|setup_ap_off|bt_on|bt_off|preload" >&2; exit 64 ;;
+  *) echo "$LOGP usage: radio_hal.sh probe|status|wifi_ap_on|wifi_ap_rescue|wifi_link_fallback|wifi_ap_off|wifi_ap_prep|wifi_ap_restart|wifi_sta_up|wifi_scan|setup_ap_on|setup_ap_off|bt_on|bt_off|preload" >&2; exit 64 ;;
 esac

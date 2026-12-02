@@ -798,6 +798,26 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check '! tail -n +$((n0 + 1)) "$R/calls" | grep -q "^ifconfig sta0 0.0.0.0$" && grep -q "\] stopped: its supplicant" "$R/tmp/box.log"' \
     "the station stopped from outside first (the seam): the keeper's stop leaves the interface's address alone"
 
+  # 2 Dec 2026, the hotspot mode's fallback (btd's link_fallback.rs): with its flag there the keeper keeps nothing. One
+  # started under it leaves at once (no supplicant, no lock left); one running stops by itself at its next pass, as at a
+  # link's removal. The link file is never touched.
+  R="$T/fb"; unit "$R" "sta0 wlan0" "$HASH"; echo "channel=6 after=35" > "$R/tmp/wifi_link_fallback"
+  keep "$R" "$sh"
+  check 'grep -q "the hotspot link is given up for this boot (btd.s fallback) - nothing to keep until a host.s CT_STOP or a new link set-up" "$R/tmp/box.log" && ! grep -q "^wpa_supplicant" "$R/calls" 2>/dev/null && [ ! -d "$R/tmp/.wifi_sta_lock" ]' \
+    "the link given up for this boot (btd's fallback): a keeper started then keeps nothing (no supplicant, no lock left)"
+  R="$T/fb2"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=COMPLETED\nfreq=2437\n' > "$R/wpa_status"
+  env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+    "$sh" "$KEEPER" >/dev/null 2>&1 &
+  BG=$!
+  n=0; while [ "$n" -lt 100 ] && ! grep -q "^udhcpc " "$R/calls" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  echo "channel=6 after=35" > "$R/tmp/wifi_link_fallback"
+  n=0; while [ "$n" -lt 50 ] && kill -0 "$BG" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+  check '! kill -0 "$BG" 2>/dev/null && grep -q "the hotspot link is given up for this boot (btd.s fallback: a phone did not join the AP on the link.s channel): stopping" "$R/tmp/box.log" && grep -q "\] stopped: its supplicant" "$R/tmp/box.log"' \
+    "  given up while a keeper runs: it stops by itself at its next pass, said as a stop"
+  check '[ ! -e "$R/var/run/wpa_sta.pid" ] && [ ! -e "$R/var/run/udhcpc_sta.pid" ] && [ ! -d "$R/tmp/.wifi_sta_lock" ] && [ "$(grep -c "^wpa_supplicant -B" "$R/calls")" = 1 ] && [ "$(grep -c "^udhcpc " "$R/calls")" = 1 ] && grep -q "^ssid_hex=" "$R/etc/ocbm/wifi_link"' \
+    "  its supplicant, DHCP client and lock gone, neither started again; the link file kept"
+  kill "$BG" 2>/dev/null; wait "$BG" 2>/dev/null; BG=""
+
   echo "== wifi_sta_dhcp.sh under $sh"
   B="$T/hook"; mkdir -p "$B/tmp"; : > "$B/calls"
   hook() { env STUB_R="$B" WIFI_STA_ROOT="$B" PATH="$S:$PATH" interface=sta0 ip="$2" subnet=255.255.255.240 router=172.20.10.1 "$sh" "$HOOK" "$1" 2>/dev/null; }
@@ -1010,6 +1030,16 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check '[ "$(fch)" = "[]" ]' "  no station on this unit: nothing"
   rm -f "$R/tmp/wifi_link_state"
   check '[ "$(fch)" = "[0]" ]' "  a link and no keeper state yet (the keeper starting): not on the hotspot, 0"
+  # 2 Dec 2026, the hotspot mode's fallback: btd's flag there, no STA mode (the AP on the first interface, nothing to
+  # follow) and the link's AP's teardown downs its wlan0 (the AP layer's mark); the flag gone, STA mode again.
+  printf 'iface=sta0\nstate=joined\nchannel=6\n' > "$R/tmp/wifi_link_state"; echo "channel=6 after=35" > "$R/tmp/wifi_link_fallback"
+  check '! hal "$R" "$sh" "sta_mode" && [ "$(hal "$R" "$sh" "ap_iface")" = sta0 ] && [ "$(fch)" = "[]" ]' \
+    "the link given up for this boot (btd's fallback): no STA mode, the AP on the first interface (sta0), nothing to follow"
+  : > "$R/calls"; printf 'interface=wlan0\nchannel=6\n' > "$R/etc/hostapd.conf"; echo "sta 6" > "$R/tmp/.radio_ap_link"; hal "$R" "$sh" "$off"
+  check 'grep -qx "ifconfig wlan0 down" "$R/calls" && [ ! -e "$R/tmp/.radio_ap_link" ]' "  the link's AP's teardown (its mark there): wlan0 down, the mark gone"
+  rm -f "$R/tmp/wifi_link_fallback"
+  check 'hal "$R" "$sh" "sta_mode" && [ "$(hal "$R" "$sh" "ap_iface")" = wlan0 ] && [ "$(fch)" = "[6]" ]' "  the flag gone: STA mode again (wlan0, the station's 6)"
+  rm -f "$R/tmp/wifi_link_state"
 
   rm -f "$R/etc/ocbm/wifi_link"
 done

@@ -84,8 +84,9 @@ fn station_tail(line: &str) -> Option<String> {
 }
 
 /// One file followed from where it stood when the watch began: the lines appended since; from its start again when
-/// it shrank (truncated, or emptied at its cap) or is another file now (replaced, or created since).
-struct Follow {
+/// it shrank (truncated, or emptied at its cap) or is another file now (replaced, or created since). The hotspot
+/// mode's fallback (`link_fallback`) follows the same two files from its 0x5703 on.
+pub(crate) struct Follow {
     path: String,
     off: u64,
     ino: u64,
@@ -94,14 +95,14 @@ struct Follow {
 
 impl Follow {
     /// `path` from its end now, or from its start once it exists.
-    fn new(path: &str) -> Follow {
+    pub(crate) fn new(path: &str) -> Follow {
         let (off, ino) = std::fs::metadata(path).map_or((0, 0), |m| (m.len(), m.ino()));
         Follow { path: path.to_string(), off, ino, partial: Vec::new() }
     }
 
     /// The complete lines appended since the last call, to the file's end as it is now; a line still being written
     /// waits for the next.
-    fn lines(&mut self) -> Vec<String> {
+    pub(crate) fn lines(&mut self) -> Vec<String> {
         let Ok(mut f) = std::fs::File::open(&self.path) else { return Vec::new() };
         let Ok(m) = f.metadata() else { return Vec::new() };
         if m.ino() != self.ino || m.len() < self.off {

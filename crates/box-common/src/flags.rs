@@ -27,6 +27,12 @@ pub const CARPLAY_TRANSPORT: &str = "/tmp/carplay_transport";
 pub const SETUP_CODE: &str = "/tmp/bt_setup_code";
 /// The armed btd's pid, written once it is armed (`armed.rs`): the supervisor's go and ocbmd's set-up code wake it.
 pub const BTD_ARMED: &str = "/tmp/.btd_armed";
+/// The hotspot mode's fallback (2 Dec 2026): there while the Wi-Fi link's hotspot is given up for this boot. btd writes
+/// it when a phone handed the AP on the link's channel did not join it in time (`crates/vendor/wireless`
+/// `link_fallback.rs`); radio_hal.sh then runs the AP as with no link and no station, the station keeper leaves and
+/// ocbmd starts none. ocbmd removes it at a host's CT_STOP (Reset connection among them) and at a new link set-up;
+/// tmpfs, so a reboot forgets it. The link file itself is never touched.
+pub const WIFI_LINK_FALLBACK: &str = "/tmp/wifi_link_fallback";
 
 /// The code in [`SETUP_CODE`]'s text: exactly four ASCII digits, whitespace around them ignored; anything else is none.
 pub fn setup_code(text: &str) -> Option<&str> {

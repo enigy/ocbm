@@ -64,6 +64,7 @@ WLAN_LOCK=$R/tmp/.radio_lock_wlan       # the seam's: a driver load or an AP's s
 AP_START=$R/tmp/.radio_ap_start         # radio_ap_up.sh's: hostapd starting, the station held still (its pid)
 MISSES=$R/tmp/wifi_sta_misses           # the monitor's: authentications in a row with no answer
 ONE_IF=$R/tmp/.radio_one_iface
+FALLBACK=$R/tmp/wifi_link_fallback      # btd's: the hotspot link given up for this boot (the hotspot mode's fallback)
 SYS=$R/sys
 LOCK=$R/tmp/.wifi_sta_lock
 DHCP_HOOK=${WIFI_STA_DHCP_HOOK:-$R/script/wifi_sta_dhcp.sh}
@@ -208,6 +209,11 @@ trap 'echo $$ 2>/dev/null >"$LOCK/stopping"; log "stopping"; cleanup
 ssid_hex=$(sed -n 's/^ssid_hex=//p' "$CONF" 2>/dev/null | head -1)
 psk=$(sed -n 's/^psk=//p' "$CONF" 2>/dev/null | head -1)
 case "$ssid_hex" in ''|*[!0-9a-fA-F]*) log "no hotspot in $CONF - nothing to keep"; exit 0 ;; esac
+# The hotspot mode's fallback (2 Dec 2026; btd's link_fallback.rs): the link given up for this boot (a phone handed the
+# AP on the link's channel did not join it in time; the AP runs as with no link, on this interface). Nothing to keep
+# until ocbmd removes the flag (a host's CT_STOP, a new link set-up) and starts a keeper again; checked again at the top
+# of each pass and just before a supplicant's start.
+[ -e "$FALLBACK" ] && { log "the hotspot link is given up for this boot (btd's fallback) - nothing to keep until a host's CT_STOP or a new link set-up"; exit 0; }
 
 # The hotspot this keeper keeps is still the one stored (1 Dec 2026): the link file's ssid_hex= line, by the shell's own
 # read (no fork), at the top of each pass. Gone (the link removed, mode ap set up) or another (ocbmd restarts the keeper
@@ -387,6 +393,13 @@ while :; do
     cleanup; log "stopped: its supplicant, its monitor and its DHCP client gone (the station interface only, the AP untouched)"
     trap - EXIT; exit 0
   fi
+  # The link given up for this boot (btd's fallback, FALLBACK): stopped at once in the same way; btd's verb stops the
+  # station's processes itself too (radio_hal.sh wifi_link_fallback), whichever comes first.
+  if [ -e "$FALLBACK" ]; then
+    echo $$ 2>/dev/null >"$LOCK/stopping"; log "the hotspot link is given up for this boot (btd's fallback: a phone did not join the AP on the link's channel): stopping"
+    cleanup; log "stopped: its supplicant, its monitor and its DHCP client gone (the station interface only, the AP untouched)"
+    trap - EXIT; exit 0
+  fi
   # No station on this unit (below): nothing changes before the next boot.
   [ "$none" = 1 ] && { [ -n "${WIFI_STA_ONCE:-}" ] && exit 0; sleep "$TICK"; continue; }
   now=$(up_s)
@@ -445,7 +458,7 @@ while :; do
   # The supplicant: started, and again no sooner than 30 s after its last start; one that does not start or does not
   # stay is said once, until it runs. A fresh configuration each start: the AP's channel while one runs; else every
   # channel, its first scan on the hotspot's last channel alone (initial_freq_list). Its socket waited for, 1 s at most.
-  if ! pid_of "$WPA_PID" >/dev/null && [ "$now" -ge "$wpa_next" ]; then
+  if ! pid_of "$WPA_PID" >/dev/null && [ "$now" -ge "$wpa_next" ] && [ ! -e "$FALLBACK" ]; then
     wpa_next=$((now + 30))
     if ap_up; then _af=$(freq_of "$(ap_channel)"); [ "$_af" = 0 ] && _af=""; write_conf "$_af"
     else
