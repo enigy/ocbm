@@ -371,6 +371,15 @@ wlan_iface() {
   done
   return 1
 }
+# The same interface in _fwi, with no fork (wlan_iface's basename is one): the AP's fast path asks it at each connect.
+first_wif() {
+  _fwi=""
+  for _fwi_d in /sys/class/net/*/; do
+    [ -e "$_fwi_d/wireless" ] || [ -e "$_fwi_d/phy80211" ] || continue
+    _fwi=${_fwi_d%/}; _fwi=${_fwi##*/}; return 0
+  done
+  return 1
+}
 
 # ---- the Wi-Fi link: the hotspot mode's station and mode ap (/script/wifi_sta.sh, ocbmd src/wifi.rs) ----------------
 # With a hotspot in /etc/ocbm/wifi_link (an ssid_hex= line, MGMT_WIFI_LINK v1; retired on 27 Nov 2026 and back on 28
@@ -720,11 +729,17 @@ do_wifi_ap_on() {
   # Mode ap (ADDENDUM 24): the AP stays up between sessions (ocbmd raised it, or the last session did), and the one
   # running is this one: at once, no wait under this lock, which btd's reply to the phone's 0x5702 waits on.
   link_ap && ap_running && { log "mode ap: the AP is up already (the head unit's network, $_lband GHz)"; return 2; }
+  # The station a keeper leaves running as it stops, with no hotspot stored any more: stopped first (sta_left_stop), so
+  # this AP starts on a free radio (1 Dec 2026: the bench's first start after a link removal failed while it held it).
+  sta_left_stop && box_say "the AP's start: $_slw"
   # FAST PATH (16 Nov 2026). The configuration was written ahead (wifi_ap_prep) and the WLAN driver is loaded (its
   # interface is there): straight to the owned AP layer, whose first launch is then hostapd. No descriptor read, no
-  # driver step, no configuration writes: about 0.9 s of every connect went there before hostapd started.
+  # driver step, no configuration writes: about 0.9 s of every connect went there before hostapd started. With neither a
+  # hotspot nor mode ap, only a configuration for the first interface, the AP's with no link (no fork: first_wif). 1 Dec
+  # 2026: one written for wlan0 while a link was stored was taken at the first start after the link's removal, a no-link
+  # AP on the uAP that its teardown (the first interface's, with no link) left up with the AP's address.
   if ap_prepared_iface && [ -x /script/radio_ap_up.sh ] \
-     && { ! sta_mode && [ -z "$_lband" ] || [ "$_api" = "$(ap_iface 2>/dev/null)" ]; }; then
+     && { ! sta_mode && [ -z "$_lband" ] && first_wif && [ "$_api" = "$_fwi" ] || [ "$_api" = "$(ap_iface 2>/dev/null)" ]; }; then
     log "AP configured ahead on $_api - launching it"
     sta_channel
     ONDEMAND_WIFI=1 RADIO_WLAN_IF="$_api" RADIO_AP_CHANNEL="$_fch" RADIO_AP_WHY="$_fwhy" RADIO_AP_BAND="$_lband" \
@@ -1014,18 +1029,85 @@ do_wifi_sta_up() {
   return 0
 }
 
-# MGMT_WIFI_SCAN, no hotspot (from wifi_sta.sh scan), under the wlan lock: a scan of every channel by our own
-# supplicant on the station's interface, the list (or busy|busy_ap|none|failed) to fd 3, then as it was. With no link
-# the CarPlay AP holds sta0 (moal makes no station of wlan0): 5, busy_ap, while a forced scan could run, else busy;
-# energy detect off with a link only. Exit 4: busy.
-# FORCE ($1 force; the owner's "Option B", 30 Nov 2026): there, the session's own restart (the supervisor's restart
-# flag, "scan": its teardown, then a session's start once that is over), the wlan lock held all through: the teardown
-# ends the phone's CarPlay (btd, carplayd) and waits on this lock for its AP step; this takes the AP down as that step
-# does, scans, lets the lock go; the AP then comes back with the session's start. Nothing here signals a daemon. Never
-# in a call ($2 call: ocbmd's word for the head unit's microphone stream to the phone open).
+# MGMT_WIFI_SCAN with no hotspot set up, or forced while the CarPlay AP holds the station's interface (from wifi_sta.sh
+# scan), under the wlan lock: a scan of every channel by our own supplicant on the station's interface, the list (or
+# busy|busy_ap|none|failed) to fd 3, then as it was. Energy detect off with a link only. Exit 4: busy; 5: busy_ap.
+# WHERE THE AP RUNS DECIDES, its configuration's interface= (ap_runs_on), never the link file (1 Dec 2026: the truck's
+# hotspot link removed in the app, its AP left on wlan0 for the phone's session as meant, and every scan said busy for as
+# long as that session ran). An AP serving another interface (the uAP wlan0: mode ap's, a link's AP serving its session
+# on as the link went) leaves the station's free: the scan runs beside it, as the hotspot mode's keeper scans beside its
+# AP (CarPlay pauses for the scan's seconds; nothing restarts). The CarPlay AP on the station's interface (2.7.1's no-link
+# AP on sta0, the key alone's, one raised before a hotspot or mode ap was set up: moal makes no station of the uAP wlan0,
+# and nothing on the adapter adds one): 5, busy_ap, where a forced scan could run, else none. The set-up network there:
+# busy, ocbmd ending it at a USB host's first frame. A hotspot set up with its AP elsewhere: busy, its keeper scans.
+# FORCE ($1 force; the owner's "Option B", 30 Nov 2026, in every busy_ap state since 1 Dec: Carlink's Refresh sends it on
+# any busy): there, the session's own restart (the supervisor's restart flag, "scan": its teardown, then a session's
+# start once that is over), the wlan lock held all through: the teardown ends the phone's CarPlay (btd, carplayd) and
+# waits on this lock for its AP step; this takes the AP down as that step does (mode ap's too), scans, lets the lock go;
+# the AP then comes back with the session's start, where it belongs now (the hotspot mode's on wlan0 following the
+# station, whose keeper starts its supplicant once this scan is over). Nothing here signals a daemon. Never in a call ($2
+# call: ocbmd's word for the head unit's microphone stream to the phone open).
 SCAN_T=/tmp/
 WSCAN=/var/run/wpa_scan
 WL_RESTART=/tmp/wireless_restart
+# The interface the running AP serves (_apr_if, empty when none says), from the configuration it runs: the set-up
+# network's while its mark is there, the session's where it followed the station or took mode ap's band, else
+# hostapd.conf (radio_ap_up.sh writes interface= in each). The shell's own read, no fork.
+ap_runs_on() {
+  _apr_if=""; _apr_f=/etc/hostapd.conf
+  [ -e "$AP_SESSION" ] && _apr_f=$AP_SESSION
+  [ -e "$SETUP_MARK" ] && _apr_f=$SETUP_HAPD
+  while read -r _apr_l; do case $_apr_l in interface=*) _apr_if=${_apr_l#interface=}; break ;; esac; done 2>/dev/null <"$_apr_f"
+  return 0
+}
+# Why the CarPlay AP holds the station's interface, for the line (_ahw).
+ap_held_why() {
+  if [ ! -f "$WIFI_LINK_FILE" ]; then _ahw="no link"
+  elif sta_mode; then _ahw="raised before the hotspot was set up"
+  elif link_ap; then _ahw="raised before mode ap was set up"
+  else _ahw="the link key alone, no hotspot"; fi
+}
+# The station a keeper leaves running as it stops (wifi_sta.sh: its DHCP client and supplicant, by their pid files) once
+# no hotspot is stored (the link removed, or mode ap set up: 1 Dec 2026). ocbmd's SIGTERM acts only once the keeper's
+# step under way ends (a look: 10 s), and meanwhile the station holds the one radio on the hotspot's channel: the
+# bench's first AP start after a removal failed ("ap-did-not-start on channel 36"; the rescue's, a second on, did not).
+# An AP's start and a scan stop them first: SIGTERM, 2 s at most, SIGKILL; the interface without the hotspot's address
+# (never one an AP serves). Only a pid that runs and, where /proc has its command line, names its pid file there (its
+# NULs made spaces first: BusyBox's grep -F stops at the first, argv[0]). The keeper itself goes with ocbmd's SIGTERM,
+# or at its next pass (hotspot_kept). 0: stopped, its line in _slw; 1: none (no pid file: the shell's own tests only).
+STA_DHCP_PID=/var/run/udhcpc_sta.pid
+STA_WPA_PID=/var/run/wpa_sta.pid
+sta_left() {
+  _stl_p=""
+  for _stl_f in "$STA_DHCP_PID" "$STA_WPA_PID"; do
+    _stl_x=""; read -r _stl_x 2>/dev/null <"$_stl_f"
+    pid_live "$_stl_x" || continue
+    [ -e "/proc/$_stl_x/cmdline" ] && ! tr '\0' ' ' <"/proc/$_stl_x/cmdline" 2>/dev/null | grep -qF "${_stl_f##*/}" && continue
+    _stl_p="$_stl_p $_stl_x"
+  done
+  [ -n "$_stl_p" ]
+}
+sta_left_stop() {
+  _slw=""
+  [ -e "$STA_DHCP_PID" ] || [ -e "$STA_WPA_PID" ] || return 1
+  # A hotspot stored (sta_mode's test by the shell's own read: STA mode's AP start forks nothing more for this).
+  if [ -f "$WIFI_LINK_FILE" ]; then
+    while read -r _sll; do case $_sll in ssid_hex=*) return 1 ;; esac; done 2>/dev/null <"$WIFI_LINK_FILE"
+  fi
+  sta_left || return 1
+  up_ms; _sls=${_um:-0}
+  for _slp in $_stl_p; do kill "$_slp" 2>/dev/null; done
+  _sln=0; while [ "$_sln" -lt 20 ] && ap_pids_live $_stl_p; do _sln=$((_sln + 1)); sleep 0.1; done
+  if ap_pids_live $_stl_p; then
+    for _slp in $_stl_p; do kill -9 "$_slp" 2>/dev/null; done
+    _sln=0; while [ "$_sln" -lt 5 ] && ap_pids_live $_stl_p; do _sln=$((_sln + 1)); sleep 0.1; done
+  fi
+  if _sli=$(sta_iface 2>/dev/null) && ! { ap_running && ap_runs_on && [ "$_apr_if" = "$_sli" ]; }; then
+    ifconfig "$_sli" 0.0.0.0 2>/dev/null
+  fi
+  up_ms; _slw="no hotspot stored and the station still up (its keeper stopping): its DHCP client and supplicant stopped first, in $((${_um:-0} - _sls)) ms"
+  return 0
+}
 scan_stop() {
   [ -n "${_wfw:-}" ] && rm -f "$WL_RESTART"
   _wsp=""; read -r _wsp 2>/dev/null <"${SCAN_T}wpa_scan.pid"
@@ -1038,38 +1120,63 @@ scan_stop() {
 # teardown SIGKILLs carplayd before btd; no child of this verb may name carplayd (the teardown's pkill -f would take it).
 wl_session_live() { pidof btd >/dev/null 2>&1; }
 scan_force() {
-  [ "${1:-}" = call ] && { log "wifi_scan: busy, a call (the microphone stream open): CarPlay not restarted"; return 4; }
   up_ms; _wfs=${_um:-0}; _wfw=1; echo scan 2>/dev/null >"$WL_RESTART" || { _wfw=""; return 1; }
   _n=0; while [ -e "$WL_RESTART" ] && [ "$_n" -lt 50 ]; do _n=$((_n+1)); sleep 0.1; done
   [ -e "$WL_RESTART" ] && { rm -f "$WL_RESTART"; _wfw=""; log "wifi_scan: forced: no restart taken in 5 s, nothing done"; return 4; }
   _wfw=""; _n=0; while [ "$_n" -lt 40 ] && { [ "$_n" -lt 3 ] || wl_session_live; }; do _n=$((_n+1)); sleep 0.1; done
   up_ms; _wfe=$((${_um:-0} - _wfs)); _wfd=${_um:-0}
-  do_wifi_ap_off
+  # The scan's control directory before the AP goes: a keeper waiting for this AP to leave its interface (a hotspot set up
+  # while it ran) then waits for that directory too, so the one supplicant there is the scan's (wifi_sta.sh).
+  mkdir -p "$WSCAN"
+  _ap_force=1; do_wifi_ap_off; _wfa=$?; _ap_force=0
+  return "$_wfa"
 }
 # The forced scan's line, once the lock has gone: the AP comes back with the session's start.
 scan_forced_said() {
   up_ms; log "wifi_scan: forced: the session ended in $_wfe ms, the AP down for $((${_um:-0} - _wfd)) ms, CarPlay restarting"
 }
 do_wifi_scan() {  # $1 force, $2 call (above)
-  _wsi=""; _wsf=1; _f=""; _wfd=""; _wfw=""; sta_mode && return 4; read -r _f 2>/dev/null <"${SCAN_T}.radio_lock_wlan/pid"
+  _wsi=""; _wsf=1; _f=""; _wfd=""; _wfw=""; _wsh=""; _wsa=""
+  # A hotspot set up: its keeper scans (wifi_sta.sh's entry asks it), here only while the AP holds the station's interface.
+  if sta_mode; then
+    _wsh=1
+    ap_running && ap_runs_on && _wsa=$(sta_iface 2>/dev/null) && [ "$_apr_if" = "$_wsa" ] \
+      || { log "wifi_scan: busy, a hotspot set up: its station keeper scans"; return 4; }
+  fi
+  read -r _f 2>/dev/null <"${SCAN_T}.radio_lock_wlan/pid"
   if pid_live "$_f" || ! lock_take wlan; then log "wifi_scan: busy, the wlan lock held"; return 4; fi
   trap 'scan_stop; rm -rf "${SCAN_T}.radio_lock_wlan"; exit 143' INT TERM HUP
   _wss=/usr/sbin/ocbm-wpa_supplicant
-  if ap_running && ! link_ap; then
-    { [ -f "$WIFI_LINK_FILE" ] || [ -e "$AP_LINK_MARK" ] || [ -e "$SETUP_MARK" ]; } \
-      && { log "wifi_scan: busy, an AP holds the station's interface"; return 4; }
-    caps && [ "$RADIO_BACKEND" = mapped ] && [ -x "$_wss" ] && sta_iface >/dev/null 2>&1 || return 3
-    [ "${1:-}" = force ] || { log "wifi_scan: busy, the CarPlay AP holds the station's interface (no link): a forced scan restarts CarPlay"; return 5; }
-    scan_force "${2:-}" || return
+  if ap_running; then
+    ap_runs_on; _wsa=$(sta_iface 2>/dev/null) || _wsa=""
+    if [ -n "$_wsa" ] && [ -n "$_apr_if" ] && [ "$_apr_if" != "$_wsa" ]; then
+      [ -n "$_wsh" ] && { log "wifi_scan: busy, a hotspot set up: its station keeper scans"; return 4; }
+      log "wifi_scan: the AP serves $_apr_if, not the station's $_wsa: the scan runs beside it (CarPlay pauses for it, nothing restarts)"
+    elif [ -e "$SETUP_MARK" ]; then
+      log "wifi_scan: busy, the set-up network holds the station's interface (ocbmd ends it at a USB host's first frame)"; return 4
+    else
+      caps && [ "$RADIO_BACKEND" = mapped ] && [ -x "$_wss" ] && [ -n "$_wsa" ] || return 3
+      ap_held_why
+      [ "${1:-}" = force ] || { log "wifi_scan: busy, the CarPlay AP holds the station's interface ($_ahw): a forced scan restarts CarPlay"; return 5; }
+      [ "${2:-}" = call ] && { log "wifi_scan: busy, a call (the microphone stream open): CarPlay not restarted"; return 4; }
+      log "wifi_scan: forced, the CarPlay AP holds the station's interface ($_ahw): its session restarts around the scan"
+      scan_force || { _r=$?; scan_stop; return "$_r"; }
+    fi
+  elif [ -n "$_wsh" ]; then
+    log "wifi_scan: busy, a hotspot set up: its station keeper scans"; return 4
   fi
   caps && [ "$RADIO_BACKEND" = mapped ] && [ -x "$_wss" ] || return 3
   _wsi=$(sta_iface 2>/dev/null) || { wlan_driver_up || return 1
     _n=0; while [ "$_n" -lt 100 ] && ! wlan_iface >/dev/null 2>&1; do _n=$((_n+1)); sleep 0.1; done
     sta_settle && _wsi=$(sta_iface) || return 3; }
   read -r _wsf 2>/dev/null <"/sys/class/net/$_wsi/flags"
+  # The scan's control directory first (a keeper's supplicant waits for it), then the station a keeper leaves running as
+  # it stops, with no hotspot stored: stopped (sta_left_stop), never a second supplicant beside it.
+  mkdir -p "$WSCAN"
+  [ -n "$_wsh" ] || { sta_left_stop && log "wifi_scan: $_slw"; }
   ifconfig "$_wsi" up
   [ -f "$WIFI_LINK_FILE" ] && [ -d /proc/mwlan ] && { _f=$(ocbmd edmac "$_wsi" 2>&1); [ -n "$_f" ] && log "$_f"; }
-  mkdir -p "$WSCAN"; echo "ctrl_interface=$WSCAN" >"${SCAN_T}wpa_scan.conf"; up_ms; _f=${_um:-0}
+  echo "ctrl_interface=$WSCAN" >"${SCAN_T}wpa_scan.conf"; up_ms; _f=${_um:-0}
   "$_wss" -B -P "${SCAN_T}wpa_scan.pid" -D nl80211,wext -i "$_wsi" -c "${SCAN_T}wpa_scan.conf" >/dev/null 2>&1 3>&-
   _n=0; while [ "$_n" -lt 20 ] && [ ! -e "$WSCAN/$_wsi" ]; do _n=$((_n+1)); sleep 0.1; done
   _r=failed; ocbmd wpa -p "$WSCAN" "$_wsi" fullscan && ocbmd wpa -p "$WSCAN" "$_wsi" list >&3 && _r=done

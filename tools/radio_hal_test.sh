@@ -202,7 +202,7 @@ rewrite() {  # $1 source, $2 destination: the script with its absolute paths mov
   sed -e "s#/tmp/#@R@/tmp/#g; s# /tmp\([ ;]\)# @R@/tmp\1#g; s# /tmp\$# @R@/tmp#" \
       -e "s#/proc/uptime#@R@/proc/uptime#g; s#/proc/modules#@R@/proc/modules#g" \
       -e "s#/proc/tty/ldiscs#@R@/proc/tty/ldiscs#g; s#/sys/#@R@/sys/#g; s#/script/#@R@/script/#g; s#/etc/#@R@/etc/#g" \
-      -e "s#/lib/firmware#@R@/lib/firmware#g; s#/usr/sbin/#@R@/usr/sbin/#g; s#@R@#$R#g" "$1" > "$2"
+      -e "s#/lib/firmware#@R@/lib/firmware#g; s#/usr/sbin/#@R@/usr/sbin/#g; s#/var/run/#@R@/var/run/#g; s#@R@#$R#g" "$1" > "$2"
   chmod 755 "$2"
 }
 unit() {
@@ -290,6 +290,11 @@ echo "ap start iface=${RADIO_WLAN_IF:-} hci=$h mode=${1:-} why=${RADIO_AP_WHY-} 
 [ "${1:-}" = PREP ] && exit 0
 c=${RADIO_AP_CHANNEL:-0}; [ "$c" = 0 ] && c=36
 p=$(cat "$R/state/hostapd.pid" 2>/dev/null) && kill -0 "$p" 2>/dev/null && { echo "up $c $p running" > "$R/tmp/.radio_ap_result"; exit 0; }
+# AP_STA_BLOCKS: one radio, the station still up on the hotspot's channel (a keeper's supplicant, by its pid file): its
+# hostapd exits in its start-up, as on the bench of 1 Dec 2026.
+if [ -n "${AP_STA_BLOCKS:-}" ] && s=$(cat "$R/var/run/wpa_sta.pid" 2>/dev/null) && kill -0 "$s" 2>/dev/null; then
+  echo "fail $c hostapd-exited" > "$R/tmp/.radio_ap_result"; echo "ap fail station up" >> "$R/calls"; exit 1
+fi
 if [ -n "${AP_FAIL:-}" ]; then echo "fail $c hostapd-exited" > "$R/tmp/.radio_ap_result"; echo "ap fail" >> "$R/calls"; exit 1; fi
 sh -c 'echo $$ > "$1/state/hostapd.pid"; trap "exit 0" TERM; while :; do sleep 0.1; done' sh "$R" </dev/null >/dev/null 2>&1 &
 sleep "${AP_SECS:-0.3}"
@@ -1289,11 +1294,52 @@ case_rescue() {
   hal wifi_ap_off; rm -f "$R/etc/ocbm/wifi_link" "$R/tmp/wifi_link_state" "$R/etc/hostapd.conf"
 }
 
+case_linkgone() {
+  # ---- 1 Dec 2026: the AP's first start after a link's removal, the station still up -------------------------------
+  # The bench: a hotspot's link removed while the station was joined. ocbmd's SIGTERM reaches the keeper only after its
+  # step under way, the station held the one radio on the hotspot's channel, and the next AP start, on hostapd.conf's
+  # own 36, failed ("ap-did-not-start on channel 36") until the rescue a second later. The start stops that station first
+  # now; and the configuration written ahead for wlan0 while the link was stored is not taken for a no-link AP.
+  echo "== $SH: the AP's first start after a link's removal, the keeper's station still up"
+  unit
+  WLAN_SECS=0.3 FW_SECS=0.3 hal preload
+  mkdir -p "$R/sys/class/net/wlan0/wireless" "$R/var/run"
+  last_ap() { grep "^ap start" "$R/calls" | tail -1; }
+  echo "wlan0 CarLink-a1b2 192.168.43.1 36 0" > "$R/tmp/.radio_ap_prepared"   # written ahead while the hotspot was stored
+  for f in udhcpc_sta wpa_sta; do   # the keeper's DHCP client and supplicant, by their pid files (wifi_sta.sh's)
+    sh -c 'trap "exit 0" TERM; while :; do sleep 0.1; done' "$f.pid" </dev/null >/dev/null 2>&1 &
+    echo $! > "$R/var/run/$f.pid"; cp "$R/var/run/$f.pid" "$R/state/$f.pid"   # reap() ends it whatever the verb did
+  done
+  printf 'key=%s\nssid_hex=6e6574\npsk=\n' "$(printf '11%.0s' $(seq 32))" > "$R/etc/ocbm/wifi_link"; : > "$R/tmp/box.log"
+  AP_STA_BLOCKS=1 hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 1 ] && called "ap fail station up" && kill -0 "$(cat "$R/var/run/wpa_sta.pid")" 2>/dev/null && ! grep -q "stopped first" "$R/tmp/box.log"' \
+    "a hotspot stored: its station is wanted, left running (the stand-in AP layer, one radio, fails beside it as the bench's did)"
+  hal wifi_ap_off; rm -f "$R/etc/ocbm/wifi_link"; : > "$R/calls"; : > "$R/tmp/box.log"
+  AP_STA_BLOCKS=1 hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 0 ] && ! called "ap fail" && grep -q "wifi_ap_on asked at up [0-9.]*: started, the AP serving on sta0, channel 36$" "$R/tmp/box.log" && ! grep -q FAILED "$R/tmp/box.log"' \
+    "the link removed, its station still up: the first AP start succeeds (the bench's: FAILED, ap-did-not-start on 36)"
+  check 'grep -q "^\[radio_hal\] \[up [0-9.]*\] the AP.s start: no hotspot stored and the station still up (its keeper stopping): its DHCP client and supplicant stopped first, in [0-9]* ms$" "$R/tmp/box.log"' \
+    "  the station stopped first, said in the box log"
+  check '! kill -0 "$(cat "$R/var/run/wpa_sta.pid")" 2>/dev/null && ! kill -0 "$(cat "$R/var/run/udhcpc_sta.pid")" 2>/dev/null' \
+    "  its supplicant and DHCP client gone before the AP layer ran"
+  check 'last_ap | grep -q "iface=sta0 .* follow=$" && ! said wifi_ap_on "AP configured ahead on wlan0"' \
+    "  the no-link AP on sta0, as in 2.7.1: the configuration written ahead for wlan0 not taken (it put the AP on the uAP)"
+  hal wifi_ap_off; : > "$R/calls"; : > "$R/tmp/box.log"
+  hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 0 ] && ! grep -q "stopped first" "$R/tmp/box.log"' "  the next start: nothing of the station's left, nothing said"
+  hal wifi_ap_off
+  echo "sta0 CarLink-a1b2 192.168.43.1 36 0" > "$R/tmp/.radio_ap_prepared"; : > "$R/calls"
+  hal wifi_ap_on
+  check 'said wifi_ap_on "AP configured ahead on sta0" && last_ap | grep -q "iface=sta0 "' \
+    "  a configuration written ahead for sta0 (the arm's, with no link): the fast path, as before"
+  hal wifi_ap_off
+}
+
 . "$HERE/test_shells.sh"
 for SH in ${SHELLS:-$(distinct_shells sh dash)}; do
   command -v "$SH" >/dev/null 2>&1 || { echo "== $SH: not installed, skipped"; continue; }
   R="$T/$(basename "$SH").root"
-  for c in ${RH_ONLY:-kept order switches fallback host handover review gpio line unpack locks boot round4 fwpush follow apword rescue}; do "case_$c"; done
+  for c in ${RH_ONLY:-kept order switches fallback host handover review gpio line unpack locks boot round4 fwpush follow apword rescue linkgone}; do "case_$c"; done
   reap
 done
 [ "$fails" -eq 0 ] && echo "radio_hal_test: all passed ($passes checks)" || { echo "radio_hal_test: $fails failed"; exit 1; }

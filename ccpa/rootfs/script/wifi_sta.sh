@@ -3,9 +3,9 @@
 # wifi_sta.sh - the Wi-Fi link's station keeper: keeps the station joined to the phone's hotspot, from power-up and for
 # the life of the adapter, so a host can reach ocbmd over it (ccpa/ocbmd/src/wifi.rs). Started by ocbm_boot.sh, and
 # again by ocbmd when MGMT_WIFI_LINK changes the hotspot or none runs, only while /etc/ocbm/wifi_link has an ssid_hex=
-# line. One instance (its lock holds its pid; SIGTERM stops it, its supplicant and its DHCP client; one stopping is
-# waited for: below). A keeper of its own: the hotspot may come on before power-up, at the Bluetooth connect, late or by
-# hand, whatever the session does.
+# line. One instance (its lock holds its pid; SIGTERM stops it, its supplicant and its DHCP client, and so does that
+# line gone or changed, at its next pass: hotspot_kept; one stopping is waited for: below). A keeper of its own: the
+# hotspot may come on before power-up, at the Bluetooth connect, late or by hand, whatever the session does.
 #
 # ONE RADIO (docs/wireless/01_BT_AND_RADIO.md, "The Wi-Fi link's station beside the AP", has the detail). The station
 # and the session's AP share the unit's one radio and its channel: radio_hal.sh's STA mode puts the AP on the other
@@ -80,28 +80,67 @@ AP_FREQS=2412-2462,5180-5240,5745-5825   # the channels an AP may use (ap_may_us
 log() { _lu=""; read -r _lu _li 2>/dev/null <"$R/proc/uptime"; printf '%s [up %s] %s\n' "$L" "${_lu:-?}" "$*" >> "$BOXLOG"; }
 up_s() { _us=""; read -r _us _ui 2>/dev/null <"$R/proc/uptime"; echo "${_us%.*}"; }
 
-# MGMT_WIFI_SCAN (ocbmd scan.rs): "scan fresh|force [call]|last": the list or a word. Fresh, force: busy in a CarPlay
-# start (not established; a phone's BT phase, AP handoff, or presence raised under START_QUIET ago). Hotspot: last
-# lists this keeper's supplicant; the others take the wlan lock, ask host_scan. Else radio_hal.sh.
+supplicant() {  # the path to use
+  for _tc in /usr/sbin/ocbm-wpa_supplicant /usr/sbin/wpa_supplicant /tmp/bin/wpa_supplicant; do
+    [ -x "$R$_tc" ] && { echo "$R$_tc"; return 0; }
+  done
+  return 1
+}
+
+# The station's interface: RADIO_STA_IF, else the wireless interface named sta*, only when another wireless interface
+# exists beside it (the AP's). With one interface there is no station beside the AP.
+sta_if() {
+  [ -n "${RADIO_STA_IF:-}" ] && { [ -e "$SYS/class/net/$RADIO_STA_IF" ] && echo "$RADIO_STA_IF"; return; }
+  _sti_s=""; _sti_o=""
+  for _sti_d in "$SYS"/class/net/*/; do
+    [ -e "$_sti_d/wireless" ] || [ -e "$_sti_d/phy80211" ] || continue
+    _sti_n=$(basename "$_sti_d")
+    case "$_sti_n" in sta*) [ -z "$_sti_s" ] && _sti_s=$_sti_n ;; *) _sti_o=$_sti_n ;; esac
+  done
+  [ -n "$_sti_s" ] && [ -n "$_sti_o" ] && echo "$_sti_s"
+}
+
+ap_up() { pidof hostapd >/dev/null 2>&1; }
+ap_iface_conf() { sed -n 's/^interface=//p' "$HOSTAPD_CONF" 2>/dev/null | head -1; }
+
+# MGMT_WIFI_SCAN (ocbmd scan.rs): "scan fresh|force [call]|last": the list or a word. Fresh: busy in a CarPlay start (not
+# established; a phone's BT phase, AP handoff, or presence raised under START_QUIET ago); force is not held by it (1 Dec
+# 2026, the owner's: Carlink's Refresh sends force on any busy, CarPlay interrupted rather than a busy adapter). Hotspot:
+# last lists this keeper's supplicant; the CarPlay AP on the station's interface (raised before the hotspot was set up:
+# the keeper waits for it to go) is busy_ap to fresh, and force has the seam restart CarPlay around a scan of its own
+# (radio_hal.sh); else fresh and force take the wlan lock and ask host_scan; no supplicant for a station: none. Else
+# radio_hal.sh. Each refusal is one line in the box log (a LAST's, polled each second, none).
 SCAN_ASK=$R/tmp/wifi_scan_ask; SCAN_DONE=$R/tmp/wifi_scan_done
 if [ "${1:-}" = scan ]; then
-  _sh= _sb= _st= _sp= _sa= _sd= _sw= _si= _ss= _sk= _so=0
+  _sh= _sb= _st= _sp= _sa= _sd= _sw= _si= _ss= _sk= _so=0 _sf= _sx=
+  [ "${2:-}" = force ] && _sf=force
   if [ "${2:-}" != last ]; then
     read -r _sh 2>/dev/null <"$HEALTHY"; read -r _sb 2>/dev/null <"$R/tmp/bt_phase"; read -r _sp 2>/dev/null <"$PRESENT"
     read -r _st 2>/dev/null <"$R/tmp/carplay_transport"; read -r _so 2>/dev/null <"$R/tmp/host_present_uptime"
     case "$_sh:$_sb:$_st" in 1:*) ;; *:[1-6]:*|*:wireless) _sw=1 ;; esac
     [ "$_sh" != 1 ] && [ "$_sp" = 1 ] && [ $(($(up_s) - _so / 1000)) -lt "$START_QUIET" ] && _sw=1
-    [ -n "$_sw" ] && { log "host scan: busy, CarPlay starting"; echo busy; exit 4; }
+    if [ -n "$_sw" ]; then
+      [ -n "$_sf" ] || { log "host scan: busy, CarPlay starting"; echo busy; exit 4; }
+      log "host scan: forced in a CarPlay start: not held (that start may stall for the scan, or restart with it)"
+    fi
   fi
   grep -q '^ssid_hex=' "$CONF" 2>/dev/null || { [ "${2:-}" = last ] && { echo none; exit 3; }; shift; exec sh "$HAL" wifi_scan "$@"; }
+  supplicant >/dev/null || { [ "${2:-}" = last ] || log "host scan: none, no supplicant on this adapter for a station"; echo none; exit 3; }
   { read -r _si; read -r _ss; } 2>/dev/null <"$STATE"; _si=${_si#iface=}
   [ "$_ss" = state=unsupported ] && { echo none; exit 3; }
-  [ -n "$_si" ] && [ -e "$CTRL/$_si" ] || { echo busy; exit 4; }
+  if [ "${2:-}" != last ] && ap_up && _sx=$(sta_if) && [ -n "$_sx" ] && [ "$(ap_iface_conf)" = "$_sx" ]; then
+    [ -n "$_sf" ] && { shift; exec sh "$HAL" wifi_scan "$@"; }
+    log "host scan: busy, the CarPlay AP holds the station's interface $_sx (raised before the hotspot was set up): a forced scan restarts CarPlay"
+    echo busy_ap; exit 5
+  fi
+  [ -n "$_si" ] && [ -e "$CTRL/$_si" ] || {
+    [ "${2:-}" = last ] || log "host scan: busy, the station keeper's supplicant not up (the keeper starting, or stopping)"; echo busy; exit 4; }
   if [ "${2:-}" != last ]; then
     read -r _sk 2>/dev/null <"$LOCK/pid"
-    [ -n "$_sk" ] && kill -0 "$_sk" 2>/dev/null && mkdir "$WLAN_LOCK" 2>/dev/null || { echo busy; exit 4; }
+    [ -n "$_sk" ] && kill -0 "$_sk" 2>/dev/null || { log "host scan: busy, no station keeper running (ocbmd starts one)"; echo busy; exit 4; }
+    mkdir "$WLAN_LOCK" 2>/dev/null || { log "host scan: busy, the wlan lock held"; echo busy; exit 4; }
     echo $$ > "$WLAN_LOCK/pid"; trap 'rm -rf "$WLAN_LOCK" "$SCAN_ASK"' EXIT
-    rm -f "$SCAN_DONE"; echo $$ > "$SCAN_ASK"; _sn=0
+    rm -f "$SCAN_DONE"; echo "$$${_sf:+ $_sf}" > "$SCAN_ASK"; _sn=0
     while [ "$_sn" -lt 150 ] && [ ! -e "$SCAN_DONE" ]; do _sn=$((_sn + 1)); sleep 0.2; done
     read -r _sd _sw 2>/dev/null <"$SCAN_DONE"; rm -f "$SCAN_DONE"
     [ "$_sd $_sw" = "$$ ok" ] || { [ "$_sd $_sw" = "$$ busy" ] && { echo busy; exit 4; }; echo failed; exit 1; }
@@ -115,8 +154,12 @@ fi
 # The lock holds the keeper's pid, and `stopping` that pid once a SIGTERM is on its way (the trap's below, or ocbmd's
 # as it sends one). A keeper running: this one leaves. One stopping: waited for, 30 s at most, then this one takes the
 # lock (30 Nov 2026: a new hotspot's keeper found the one before still stopping, left, and none ran after). A stale lock
-# (its pid gone, a zombie's, or another process's now: its /proc command line, where there is one) is taken over.
-is_keeper() { kill -0 "$1" 2>/dev/null && { [ ! -e "$R/proc/$1/cmdline" ] || grep -qF "${0##*/}" "$R/proc/$1/cmdline"; }; }
+# (its pid gone, a zombie's, or another process's now: its /proc command line, where there is one) is taken over. That
+# command line's NULs made spaces first (1 Dec 2026): BusyBox's grep -F stops at the first NUL, so it read argv[0] alone,
+# `sh`, and took every running keeper's lock for a stale one.
+is_keeper() {
+  kill -0 "$1" 2>/dev/null && { [ ! -e "$R/proc/$1/cmdline" ] || tr '\0' ' ' <"$R/proc/$1/cmdline" | grep -qF "${0##*/}"; }
+}
 _tw=0
 until mkdir "$LOCK" 2>/dev/null; do
   _holder=""; read -r _holder 2>/dev/null <"$LOCK/pid"
@@ -144,10 +187,14 @@ IF=""
 # The supplicant and its monitor (a new supplicant gets a new one at once); the next start at once (the 30 s between
 # starts, and their line, are for one that does not start or does not stay).
 stop_wpa() { stop_pidfile "$EV_PID"; stop_pidfile "$WPA_PID"; ev_next=0; wpa_next=0; }
+# The interface's address is its DHCP client's: cleared with that client, never where the client had gone already (an
+# AP's start or a scan with no hotspot stored stopped the station first, radio_hal.sh sta_left_stop, and an AP may serve
+# this interface by now: 1 Dec 2026), nor under an AP serving it.
 cleanup() {
+  _cdh=""; pid_of "$DHCP_PID" >/dev/null && _cdh=1
   stop_pidfile "$DHCP_PID"
   stop_wpa
-  [ -n "$IF" ] && ifconfig "$IF" 0.0.0.0 2>/dev/null
+  [ -n "$IF" ] && [ -n "$_cdh" ] && ! { ap_up && [ "$(ap_iface_conf)" = "$IF" ]; } && ifconfig "$IF" 0.0.0.0 2>/dev/null
   rm -f "$STATE" "$WPACONF" "$WPACONF.new"
   rm -rf "$LOCK"
 }
@@ -162,27 +209,19 @@ ssid_hex=$(sed -n 's/^ssid_hex=//p' "$CONF" 2>/dev/null | head -1)
 psk=$(sed -n 's/^psk=//p' "$CONF" 2>/dev/null | head -1)
 case "$ssid_hex" in ''|*[!0-9a-fA-F]*) log "no hotspot in $CONF - nothing to keep"; exit 0 ;; esac
 
-supplicant() {  # the path to use
-  for _tc in /usr/sbin/ocbm-wpa_supplicant /usr/sbin/wpa_supplicant /tmp/bin/wpa_supplicant; do
-    [ -x "$R$_tc" ] && { echo "$R$_tc"; return 0; }
-  done
-  return 1
+# The hotspot this keeper keeps is still the one stored (1 Dec 2026): the link file's ssid_hex= line, by the shell's own
+# read (no fork), at the top of each pass. Gone (the link removed, mode ap set up) or another (ocbmd restarts the keeper
+# for that): this one stops at once, as on a SIGTERM, before any step of the pass, so it never starts its supplicant or
+# DHCP client again for a hotspot no longer stored. ocbmd's SIGTERM comes half a second after the change (its apply) and
+# acts only once the step under way ends (a look's scan: 10 s); an AP's start or a scan meanwhile stops the station's
+# processes themselves (radio_hal.sh sta_left_stop).
+hotspot_kept() {
+  _hk_s=""
+  [ -f "$CONF" ] || return 1
+  while read -r _hk_l; do case $_hk_l in ssid_hex=*) _hk_s=${_hk_l#ssid_hex=}; break ;; esac; done 2>/dev/null <"$CONF"
+  [ "$_hk_s" = "$ssid_hex" ]
 }
 
-# The station's interface: RADIO_STA_IF, else the wireless interface named sta*, only when another wireless interface
-# exists beside it (the AP's). With one interface there is no station beside the AP.
-sta_if() {
-  [ -n "${RADIO_STA_IF:-}" ] && { [ -e "$SYS/class/net/$RADIO_STA_IF" ] && echo "$RADIO_STA_IF"; return; }
-  _sti_s=""; _sti_o=""
-  for _sti_d in "$SYS"/class/net/*/; do
-    [ -e "$_sti_d/wireless" ] || [ -e "$_sti_d/phy80211" ] || continue
-    _sti_n=$(basename "$_sti_d")
-    case "$_sti_n" in sta*) [ -z "$_sti_s" ] && _sti_s=$_sti_n ;; *) _sti_o=$_sti_n ;; esac
-  done
-  [ -n "$_sti_s" ] && [ -n "$_sti_o" ] && echo "$_sti_s"
-}
-
-ap_up() { pidof hostapd >/dev/null 2>&1; }
 # The AP's channel: the configuration it runs from, the session's where it followed the station (radio_ap_up.sh).
 AP_SESSION=$R/tmp/hostapd_session.conf
 ap_channel() {
@@ -190,7 +229,6 @@ ap_channel() {
   _apc=$(sed -n 's/^channel=//p' "$_apf" 2>/dev/null | head -1)
   case "$_apc" in ''|*[!0-9]*) echo 0 ;; *) echo "$_apc" ;; esac
 }
-ap_iface_conf() { sed -n 's/^interface=//p' "$HOSTAPD_CONF" 2>/dev/null | head -1; }
 # The channels an AP may start on: radio_ap_up.sh's ap_may_use (the suite holds the two equal).
 ap_may_use() { case "$1" in [1-9]|1[01]|36|40|44|48|149|153|157|161|165) return 0 ;; esac; return 1; }
 freq_of() {  # $1 channel -> MHz
@@ -323,13 +361,15 @@ edmac_off() {
   return 0
 }
 # The entry's scan of every channel, between this keeper's steps (no look, pause or join of its own meets it): busy as
-# hostapd starts or a CarPlay start holds the station, a join first (2 passes); "<number> ok|busy|failed".
+# hostapd starts or a CarPlay start holds the station (a forced one, "<number> force", is not held by the start: 1 Dec
+# 2026), a join first (2 passes); "<number> ok|busy|failed"; a busy said in one line.
 host_scan() {
-  _hn=""; read -r _hn 2>/dev/null <"$SCAN_ASK"; _ho=busy
-  if ap_starting || { [ -z "$joined_at" ] && [ "$starting" = 1 ]; }; then :
+  _hn=""; _hk=""; read -r _hn _hk 2>/dev/null <"$SCAN_ASK"; _ho=busy
+  if ap_starting; then log "host scan: busy, hostapd starting (the AP layer holds the station still)"
+  elif [ -z "$joined_at" ] && [ "$starting" = 1 ] && [ "$_hk" != force ]; then log "host scan: busy, CarPlay starting (the station paused)"
   elif in_join && [ "$scan_wait" -lt 2 ]; then scan_wait=$((scan_wait + 1)); return 0
   else _hs=$(up_s); _ho=failed; ocbmd wpa -p "$CTRL" "$IF" fullscan && _ho=ok
-    log "host scan of every channel: $_ho in $(($(up_s) - _hs)) s"; fi
+    log "host scan of every channel${_hk:+ (forced)}: $_ho in $(($(up_s) - _hs)) s"; fi
   scan_wait=0; rm -f "$SCAN_ASK"; echo "$_hn $_ho" > "$SCAN_DONE.new" && mv -f "$SCAN_DONE.new" "$SCAN_DONE"
 }
 
@@ -341,6 +381,12 @@ paused=0; ap_since=""; last_find=0; conf_freq="x"; wstate=""; last_ws=""; ws_sai
 looked=0; seen_ch=""; seen_at=0; else_ch=""; else_n=0; last_plan=""; find_down=0; sta_said=0; moved=0; mv_ap=0
 starting=0; scan_wait=0; seam_n=0
 while :; do
+  # The hotspot no longer stored (hotspot_kept): stopped at once, as on a SIGTERM (a keeper started meanwhile waits).
+  if ! hotspot_kept; then
+    echo $$ 2>/dev/null >"$LOCK/stopping"; log "the hotspot set up is no longer the one in $CONF (the link removed or changed): stopping"
+    cleanup; log "stopped: its supplicant, its monitor and its DHCP client gone (the station interface only, the AP untouched)"
+    trap - EXIT; exit 0
+  fi
   # No station on this unit (below): nothing changes before the next boot.
   [ "$none" = 1 ] && { [ -n "${WIFI_STA_ONCE:-}" ] && exit 0; sleep "$TICK"; continue; }
   now=$(up_s)
@@ -388,12 +434,14 @@ while :; do
     said_ap_on_sta=1; [ -n "${WIFI_STA_ONCE:-}" ] && exit 0; sleep "$TICK"; continue
   fi
   said_ap_on_sta=0
-  # The seam's own scan (radio_hal.sh wifi_scan, begun before a hotspot was set up) runs a supplicant of its own on this
-  # interface until its control directory goes (the interface as it found it by then): none of ours beside it, 30 s at most.
+  # The seam's own scan (radio_hal.sh wifi_scan, begun before a hotspot was set up, or forced while an AP raised before
+  # it held this interface) runs a supplicant of its own on this interface until its control directory goes (the
+  # interface as it found it by then): none of ours beside it, 30 s at most each time.
   if [ -d "$R/var/run/wpa_scan" ] && [ "$seam_n" -lt 150 ] && ! pid_of "$WPA_PID" >/dev/null; then
     [ "$seam_n" = 0 ] && log "the seam's own scan runs on $IF: the supplicant starts once it is over"
     seam_n=$((seam_n + 1)); [ -n "${WIFI_STA_ONCE:-}" ] && exit 0; sleep 0.2; continue
   fi
+  [ -d "$R/var/run/wpa_scan" ] || seam_n=0
   # The supplicant: started, and again no sooner than 30 s after its last start; one that does not start or does not
   # stay is said once, until it runs. A fresh configuration each start: the AP's channel while one runs; else every
   # channel, its first scan on the hotspot's last channel alone (initial_freq_list). Its socket waited for, 1 s at most.

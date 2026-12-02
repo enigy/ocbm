@@ -6,13 +6,15 @@
 //! time, and reads its stdout through a pipe it never waits on, on the loop's ticks ([`Scan::tick`]): the list (`ocbmd
 //! wpa ... list`: `L`, the age, the list) or a word, `busy`, `busy_ap`, `none` (no station) or `failed`. The script
 //! decides everything about the radio: busy in a CarPlay start (the keeper's own START_QUIET rule) or with the seam's
-//! wlan lock held, busy_ap with no link while the CarPlay AP runs on the station's interface. With a hotspot set up the
-//! running keeper scans between its own steps (`host_scan`), the entry holding the wlan lock, and `last` reads the
-//! keeper's supplicant without a scan; with none, `radio_hal.sh wifi_scan` scans with a supplicant of its own under the
-//! wlan lock, and `last` says `none` (LAST then answers the last FRESH's list).
+//! wlan lock held, busy_ap while the CarPlay AP runs on the station's interface (by the interface it serves, link or
+//! not: an AP on the other one is scanned beside, 1 Dec 2026). With a hotspot set up the running keeper scans between
+//! its own steps (`host_scan`), the entry holding the wlan lock, and `last` reads the keeper's supplicant without a
+//! scan; with none, `radio_hal.sh wifi_scan` scans with a supplicant of its own under the wlan lock, and `last` says
+//! `none` (LAST then answers the last FRESH's list).
 //!
-//! FORCE (the owner's "Option B", 30 Nov 2026) runs `scan force`, which is `scan fresh` except in busy_ap's state:
-//! there the script has the session restart around the scan (radio_hal.sh `scan_force`). `force call` while the head
+//! FORCE (the owner's "Option B", 30 Nov 2026; since 1 Dec Carlink sends it on any Refresh that meets a busy answer)
+//! runs `scan force`, which is `scan fresh` except that a CarPlay start's quiet does not hold it, and in busy_ap's
+//! states the script has the session restart around the scan (radio_hal.sh `scan_force`). `force call` while the head
 //! unit's microphone stream to the phone is open (a call, or Siri: [`Scan::request`]'s `call`), which the script
 //! refuses there (busy): CarPlay is never restarted under a call the adapter can see.
 //!

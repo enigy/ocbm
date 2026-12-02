@@ -393,8 +393,9 @@ pub const MGMT_WIFI_LINK: u8 = 0x0E;
 /// [name_len 1..32][name][freq u16 LE MHz][signal i8 dBm][security WIFI_SEC_*][flags WIFI_NET_*]: one per name, hidden
 /// networks left out, the strongest first; `age` = seconds since the oldest entry was heard, 0xFFFF with no list.
 /// LAST never scans; FRESH starts a scan of every channel and answers WIFI_SCAN_SCANNING, its outcome then read with
-/// LAST. FORCE is FRESH, except where FRESH ends in WIFI_SCAN_BUSY_AP (no link, the CarPlay AP on the station's
-/// interface): there it restarts CarPlay around the scan (the owner's "Option B", 30 Nov 2026; never in a call).
+/// LAST. FORCE is FRESH, except where FRESH ends in WIFI_SCAN_BUSY_AP (the CarPlay AP on the station's interface, with
+/// no link, the key alone, or a link set up while it ran): there it restarts CarPlay around the scan (the owner's
+/// "Option B", 30 Nov 2026; never in a call); and a CarPlay start's quiet does not hold it (1 Dec 2026).
 /// Only on a box with CAP_WIFI_SCAN, never on a set-up link. docs/carplay/01_OCBM_PROTOCOL.md, "MGMT_WIFI_SCAN".
 pub const MGMT_WIFI_SCAN: u8 = 0x0F;
 pub const WIFI_SCAN_LAST: u8 = 0x00;
@@ -405,7 +406,7 @@ pub const WIFI_SCAN_BUSY: u8 = 1;
 pub const WIFI_SCAN_FAILED: u8 = 2;
 pub const WIFI_SCAN_NO_RADIO: u8 = 3;
 pub const WIFI_SCAN_SCANNING: u8 = 4;
-pub const WIFI_SCAN_BUSY_AP: u8 = 5; // refused only for the no-link CarPlay AP on the station's interface: FORCE would scan
+pub const WIFI_SCAN_BUSY_AP: u8 = 5; // refused only for the CarPlay AP on the station's interface: FORCE would scan
 pub const WIFI_SCAN_MAX: usize = 32;
 pub const WIFI_SEC_OPEN: u8 = 0;
 pub const WIFI_SEC_PSK: u8 = 1; // WPA2-PSK, and the WPA/WPA2 and WPA2/WPA3 mixed modes: what the station joins
