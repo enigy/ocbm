@@ -394,6 +394,9 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   }
   SC="$F/tmp/hostapd_session.conf"
   others() { grep -v -e '^channel=' -e '^hw_mode=' -e '^ht_capab=' "$1"; }
+  # STA mode's session (2 Dec 2026, the owner's naming): its name is hostapd.conf's and -Ch<channel>; every other line
+  # as hostapd.conf has it, the passphrase too.
+  others_but_ssid() { others "$1" | grep -v '^ssid='; }
   # 5 GHz: HT40 on its pair's side; 2.4 GHz (ADDENDUM 9: the truck's hotspot, Maximize Compatibility): 20 MHz, the
   # factory file's own 2.4 GHz line ([SHORT-GI-20] alone).
   while read -r fc hm hs gi; do   # "." for none
@@ -401,8 +404,10 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
     mkf; r=$(fol "$fc"); d="HT40$hs"; [ -n "$hs" ] || d="no HT40 (20 MHz)"
     check '[ "$r" = "$fc $SC" ] && grep -qx "channel=$fc" "$SC" && grep -qx "hw_mode=$hm" "$SC" && grep -qxF "ht_capab=[SHORT-GI-20]${gi:+[SHORT-GI-40]}${hs:+[HT40$hs]}" "$SC"' \
       "the station on $fc: the AP follows, hw_mode=$hm, $d"
-    check 'cmp -s "$F/etc/hostapd.conf" "$F.ref" && [ -z "$(find "$F/etc" -type f -newer "$F.mark")" ] && [ "$(others "$SC")" = "$(others "$F.ref")" ]' \
+    check 'cmp -s "$F/etc/hostapd.conf" "$F.ref" && [ -z "$(find "$F/etc" -type f -newer "$F.mark")" ] && [ "$(others_but_ssid "$SC")" = "$(others_but_ssid "$F.ref")" ]' \
       "  hostapd.conf on flash untouched; the session's every other line as it has it, the passphrase too"
+    check '[ "$(grep -c "^ssid=" "$SC")" = 1 ] && grep -qx "ssid=CarLink-0a1b-Ch$fc" "$SC" && grep -q "its name ends -Ch$fc)" "$F/tmp/box.log"' \
+      "  its name CarLink-0a1b-Ch$fc (one ssid line), and said"
   done <<'EOF'
 149 a + 40
 153 a - 40
@@ -417,11 +422,33 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
 11 g . .
 EOF
   mkf; r=$(fol 6)
-  check 'grep -q "the AP follows the station to channel 6 (hw_mode=g, 20 MHz)" "$F/tmp/box.log"' "  a 2.4 GHz follow says 20 MHz"
+  check 'grep -q "the AP follows the station to channel 6 (hw_mode=g, 20 MHz; its name ends -Ch6)" "$F/tmp/box.log"' "  a 2.4 GHz follow says 20 MHz"
   mkf; printf 'ieee80211ac=1\nvht_capab=[SHORT-GI-80]\nvht_oper_chwidth=1\nvht_oper_centr_freq_seg0_idx=42\n' >> "$F/etc/hostapd.conf"
   r=$(fol 11)
   check '! grep -q -e "^ieee80211ac=" -e "^vht_" "$SC" && grep -qx "#ieee80211ac=1" "$SC" && grep -qx "ieee80211ac=1" "$F/etc/hostapd.conf"' \
     "  no VHT at 2.4 GHz (the flash file keeps its lines; a commented one stays commented)"
+
+  # The name per channel (2 Dec 2026): at most 32 bytes, the base cut and never the suffix; a cut that would leave part
+  # of a character drops the base's trailing non-ASCII bytes (the name the 0x5703 carries stays text).
+  named() {  # $1 hostapd.conf's ssid, $2 the station's channel: the session's ssid line
+    mkf; sed "s/^ssid=.*/ssid=$1/" "$F.ref" > "$F/etc/hostapd.conf"; r=$(fol "$2"); sed -n 's/^ssid=//p' "$SC"
+  }
+  B30="CarLink-abcdefghijklmnopqrstuv"   # 30 bytes
+  n=$(named "$B30" 149)
+  check '[ "$n" = "CarLink-abcdefghijklmnopqr-Ch149" ] && [ "${#n}" = 32 ]' "a 30-byte base on 149: cut to 26 bytes, -Ch149 whole, 32 bytes"
+  n=$(named "$B30" 6)
+  check '[ "$n" = "CarLink-abcdefghijklmnopqrst-Ch6" ] && [ "${#n}" = 32 ]' "  on 6: cut to 28 bytes, -Ch6 whole, 32 bytes"
+  n=$(named "CarLink-abcdefghijklmnopqr" 149)
+  check '[ "$n" = "CarLink-abcdefghijklmnopqr-Ch149" ]' "  a 26-byte base on 149: nothing cut (32 bytes)"
+  n=$(named "CarLink-abcdefghijklmnopqrs" 149)
+  check '[ "$n" = "CarLink-abcdefghijklmnopqr-Ch149" ]' "  a 27-byte base on 149: one byte cut"
+  E=$(printf '\303\251')   # é, two bytes in UTF-8
+  n=$(named "CarLink-x$E$E$E$E$E$E$E$E$E$E$E$E" 149)   # 9 + 24 bytes: the cut at 26 falls inside the ninth é
+  check '[ "$n" = "CarLink-x-Ch149" ]' "  a cut inside a two-byte character: the base's trailing non-ASCII bytes go, no part of one left"
+  n=$(named "CarLink-$E$E" 6)
+  check '[ "$n" = "CarLink-$E$E-Ch6" ]' "  a short name with non-ASCII characters: nothing cut, kept as it is"
+  n=$(named "CarLink-0a1b" 149)
+  check '[ "$n" = "CarLink-0a1b-Ch149" ] && grep -qx "ssid=CarLink-0a1b" "$F/etc/hostapd.conf"' "the adapter's own name (12 bytes): CarLink-0a1b-Ch149; hostapd.conf keeps its own"
 
   # ADDENDUM 9: the adapter's own session with no host (ocbmd's parked mark), the station not on the hotspot: the AP
   # waits for the station's first look (HEAD_START), then takes the channel it heard, else the hotspot's last, else its
@@ -518,7 +545,7 @@ EOF
   check '[ "$r" = "11 $SC" ] && [ ! -e "$JS/asked" ]' "the look did not hear the hotspot: no STATUS asked (the keeper holds the station itself)"
   mkf; r=$(fol 149)
   check '[ "$(ls -l "$SC" | cut -c1-10)" = "-rw-------" ] && [ ! -e "$SC.new" ]' "the session's configuration is 0600 (the AP's passphrase is in it)"
-  check 'grep -q "the AP follows the station to channel 149 (hw_mode=a, HT40+)" "$F/tmp/box.log" && grep -q "follows the station to channel 149" "$F.out"' \
+  check 'grep -q "the AP follows the station to channel 149 (hw_mode=a, HT40+; its name ends -Ch149)" "$F/tmp/box.log" && grep -q "follows the station to channel 149" "$F.out"' \
     "  and said, in the box log too"
   mkf; r=$(fol 36)
   check '[ "$r" = "36 $F/etc/hostapd.conf" ] && [ ! -e "$SC" ] && [ ! -s "$F.out" ]' \
@@ -547,13 +574,13 @@ EOF
       "$sh" -c '. "$1"; ch=36; ap_follow "$2" > "$2.out" 2>&1; echo "$ch $_hrun"' sh "$AP" "$F"
   }
   mkf; r=$(fwhy 6 heard)
-  check '[ "$r" = "6 $SC" ] && grep -qx "channel=6" "$SC" && grep -q "STA mode: the AP takes the hotspot.s channel 6, heard by the station.s last look, not joined yet (hw_mode=g, 20 MHz)" "$F/tmp/box.log"' \
+  check '[ "$r" = "6 $SC" ] && grep -qx "channel=6" "$SC" && grep -q "STA mode: the AP takes the hotspot.s channel 6, heard by the station.s last look, not joined yet (hw_mode=g, 20 MHz; its name ends -Ch6)" "$F/tmp/box.log" && grep -qx "ssid=CarLink-0a1b-Ch6" "$SC"' \
     "the station not joined, the hotspot heard on 6 (why=heard): the AP on 6, and said so"
   mkf; r=$(fwhy 100 heard)
   check '[ "$r" = "36 $F/etc/hostapd.conf" ] && grep -q "the hotspot was heard on channel 100, a radar (DFS) channel - the AP keeps its own channel 36" "$F/tmp/box.log"' \
     "  heard on a radar channel (100): the AP's own, and why"
   mkf; r=$(fwhy 149 told)
-  check '[ "$r" = "149 $SC" ] && grep -q "STA mode: the AP takes channel 149, the one the phone was told (hw_mode=a, HT40+)" "$F/tmp/box.log"' \
+  check '[ "$r" = "149 $SC" ] && grep -q "STA mode: the AP takes channel 149, the one the phone was told (hw_mode=a, HT40+; its name ends -Ch149)" "$F/tmp/box.log" && grep -qx "ssid=CarLink-0a1b-Ch149" "$SC"' \
     "a rescue's told channel (why=told): taken, and said so"
 
   # The whole start, its commands stood in for: hostapd from the session's configuration, or, refused there, its own.
@@ -563,18 +590,22 @@ EOF
   start_ap "$sh"
   check '[ "$(cat "$R.rc")" = 0 ] && [ "$(cat "$S/hostapd.confs")" = "$R/etc/hostapd.conf" ] && [ ! -e "$R/tmp/hostapd_session.conf" ] && ! grep -q "STA mode" "$R.out" "$R/tmp/box.log"' \
     "no Wi-Fi link: hostapd from hostapd.conf, as before, and not a word of STA mode"
+  check 'grep -q "AP up: ssid=CarLink-fd6c ip=192.168.43.1 ch=36 if=sta0 " "$R.out" && grep -qx "ssid=CarLink-fd6c" "$R/etc/hostapd.conf"' \
+    "  its name the box's own, CarLink-fd6c, as before"
   ended; : > "$S/hostapd.confs"
   FOLLOW=149; start_ap "$sh"; unset FOLLOW
-  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: ssid=[^ ]* ip=192.168.43.1 ch=149 if=sta0 dhcp=yes" "$R.out" && [ "$(cat "$S/hostapd.confs")" = "$R/tmp/hostapd_session.conf" ]' \
-    "the station on 149: hostapd from the session's configuration, the AP up on 149"
+  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: ssid=CarLink-fd6c-Ch149 ip=192.168.43.1 ch=149 if=sta0 dhcp=yes" "$R.out" && [ "$(cat "$S/hostapd.confs")" = "$R/tmp/hostapd_session.conf" ]' \
+    "the station on 149: hostapd from the session's configuration, the AP up on 149 as CarLink-fd6c-Ch149"
+  check 'grep -qx "ssid=CarLink-fd6c-Ch149" "$R/tmp/hostapd_session.conf" && [ "$(sed -n "s/^wpa_passphrase=//p" "$R/tmp/hostapd_session.conf")" = "$(sed -n "s/^wpa_passphrase=//p" "$R/etc/hostapd.conf")" ]' \
+    "  the session's name CarLink-fd6c-Ch149, its passphrase hostapd.conf's"
   check 'cmp -s "$R/etc/hostapd.conf" "$R.flash" && grep -qx "channel=36" "$R/etc/hostapd.conf" && grep -qx "ht_capab=\[HT40+\]" "$R/tmp/hostapd_session.conf"' \
     "  hostapd.conf on flash as it was (36); HT40+ for 149 in the session's"
   : > "$S/hostapd.confs"; FOLLOW=44; start_ap "$sh"; unset FOLLOW
-  check '[ "$(cat "$R.rc")" = 0 ] && [ ! -s "$S/hostapd.confs" ] && grep -qx "channel=149" "$R/tmp/hostapd_session.conf" && grep -q "AP up: .* ch=149 " "$R.out"' \
-    "a start while that AP runs: nothing moves (no hostapd started, its configuration kept), and it says ch=149"
+  check '[ "$(cat "$R.rc")" = 0 ] && [ ! -s "$S/hostapd.confs" ] && grep -qx "channel=149" "$R/tmp/hostapd_session.conf" && grep -q "AP up: ssid=CarLink-fd6c-Ch149 .* ch=149 " "$R.out"' \
+    "a start while that AP runs: nothing moves (no hostapd started, its configuration kept), and it says ch=149 and its name"
   ended; : > "$S/hostapd.confs"; echo 149 > "$S/refuse"
   t0=$(date +%s); FOLLOW=149; start_ap "$sh"; unset FOLLOW; t1=$(date +%s)
-  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "hostapd did not start on channel 149 - the AP takes its own channel 36" "$R.out" && grep -q "AP up: ssid=[^ ]* ip=192.168.43.1 ch=36 if=sta0 dhcp=yes" "$R.out"' \
+  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "hostapd did not start on channel 149 - the AP takes its own channel 36" "$R.out" && grep -q "AP up: ssid=CarLink-fd6c ip=192.168.43.1 ch=36 if=sta0 dhcp=yes" "$R.out"' \
     "hostapd refuses 149 (a domain with no AP there): the AP comes up on its own channel, 36, and says so"
   check '[ "$(sed -n 1p "$S/hostapd.confs")" = "$R/tmp/hostapd_session.conf" ] && [ "$(sed -n 2p "$S/hostapd.confs")" = "$R/etc/hostapd.conf" ] && [ ! -e "$R/tmp/hostapd_session.conf" ] && grep -q "hostapd did not start on channel 149" "$R/tmp/box.log"' \
     "  the session's configuration first, then hostapd.conf; the session's gone; in the box log too"
@@ -586,7 +617,7 @@ EOF
   # A start while that hostapd runs (bench_wifi15's B): none launched, said so, no "hostapd starting" line, and its
   # result for the seam "running".
   hp=$(cat "$S/hostapd.pid"); : > "$R/tmp/box.log"; FOLLOW=6; start_ap "$sh"; unset FOLLOW
-  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: .* ch=6 if=sta0 dhcp=yes (hostapd running already, pid $hp: none launched)" "$R.out" && [ "$(cat "$R/tmp/.radio_ap_result")" = "up 6 $hp running" ] && ! grep -q "hostapd starting" "$R/tmp/box.log"' \
+  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: ssid=CarLink-fd6c-Ch6 .* ch=6 if=sta0 dhcp=yes (hostapd running already, pid $hp: none launched)" "$R.out" && [ "$(cat "$R/tmp/.radio_ap_result")" = "up 6 $hp running" ] && ! grep -q "hostapd starting" "$R/tmp/box.log"' \
     "a start while hostapd runs: none launched, said so, no \"hostapd starting\" line, its result \"up 6 <pid> running\""
   ended; rm -f "$S/hostapd.confs"
   # R3 (the 29 Nov bench): the station joined the hotspot on 6 while hostapd started on the AP's own 36 (the seam found it
@@ -596,9 +627,9 @@ EOF
   : > "$S/hostapd.confs"; echo 36 > "$S/refuse"; st0; rm -f "$S/wpa_asked"
   printf "printf 'iface=sta0\\nstate=joined\\nchannel=6\\n' > '%s'\n" "$R/tmp/wifi_link_state" > "$S/onstart"
   t0=$(date +%s); FOLLOW=0; start_ap "$sh"; unset FOLLOW; t1=$(date +%s)
-  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: ssid=[^ ]* ip=192.168.43.1 ch=6 if=sta0 dhcp=yes" "$R.out" && [ "$(sed -n 1p "$S/hostapd.confs")" = "$R/etc/hostapd.conf" ] && [ "$(sed -n 2p "$S/hostapd.confs")" = "$R/tmp/hostapd_session.conf" ] && grep -qx "channel=6" "$R/tmp/hostapd_session.conf"' \
+  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: ssid=CarLink-fd6c-Ch6 ip=192.168.43.1 ch=6 if=sta0 dhcp=yes" "$R.out" && [ "$(sed -n 1p "$S/hostapd.confs")" = "$R/etc/hostapd.conf" ] && [ "$(sed -n 2p "$S/hostapd.confs")" = "$R/tmp/hostapd_session.conf" ] && grep -qx "channel=6" "$R/tmp/hostapd_session.conf"' \
     "hostapd on its own 36 gone in its start-up, the station joined on 6 meanwhile: once more, on 6 (f8cb584: failed)"
-  check 'grep -q "STA mode: hostapd did not start on channel 36 - the station joined the hotspot on channel 6 meanwhile (one radio): the AP follows it there at once (hw_mode=g, 20 MHz)" "$R/tmp/box.log" && [ "$(cat "$R/tmp/.radio_ap_result")" = "up 6 $(cat "$S/hostapd.pid") launched" ] && [ $((t1 - t0)) -le 5 ]' \
+  check 'grep -q "STA mode: hostapd did not start on channel 36 - the station joined the hotspot on channel 6 meanwhile (one radio): the AP follows it there at once (hw_mode=g, 20 MHz; its name ends -Ch6)" "$R/tmp/box.log" && [ "$(cat "$R/tmp/.radio_ap_result")" = "up 6 $(cat "$S/hostapd.pid") launched" ] && [ $((t1 - t0)) -le 5 ]' \
     "  said in the box log; its result for the seam up on 6, launched; within a few seconds"
   check '[ ! -e "$S/wpa_asked" ]' "  the decision asked the supplicant nothing (the keeper's last look, 5 s old, heard nothing)"
   ended; : > "$S/hostapd.confs"; st0
@@ -606,12 +637,23 @@ EOF
   FOLLOW=0; start_ap "$sh"; unset FOLLOW
   check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: .* ch=6 if=sta0 " "$R.out" && grep -qx "channel=6" "$R/tmp/hostapd_session.conf"' \
     "  the keeper's state not joined yet, the supplicant's STATUS joined on 2437: the same, on 6"
+  # R3 the other way (2 Dec 2026): hostapd gone on the hotspot's 149, the station joined on the AP's own 36 meanwhile:
+  # once more from hostapd.conf as it is, the box's own name (as ap_follow leaves the AP on its own channel), its mark
+  # "sta 36" and no session configuration (btd watches no such AP).
+  ended; : > "$S/hostapd.confs"; rm -f "$S/wpa_status"; echo 149 > "$S/refuse"; st0
+  printf "printf 'iface=sta0\\nstate=joined\\nchannel=36\\n' > '%s'\n" "$R/tmp/wifi_link_state" > "$S/onstart"
+  FOLLOW=149; start_ap "$sh"; unset FOLLOW
+  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: ssid=CarLink-fd6c ip=192.168.43.1 ch=36 if=sta0 dhcp=yes" "$R.out" && [ "$(sed -n 1p "$S/hostapd.confs")" = "$R/tmp/hostapd_session.conf" ] && [ "$(sed -n 2p "$S/hostapd.confs")" = "$R/etc/hostapd.conf" ] && [ ! -e "$R/tmp/hostapd_session.conf" ]' \
+    "hostapd gone on 149, the station joined on the AP's own 36 meanwhile: once more from hostapd.conf, its own name"
+  check 'grep -q "the station joined the hotspot on channel 36 meanwhile, the AP.s own (one radio): the AP takes it at once, with its own configuration and name" "$R/tmp/box.log" && [ "$(cat "$R/tmp/.radio_ap_link")" = "sta 36" ]' \
+    "  said; its mark sta 36, no session configuration"
+  rm -f "$S/refuse"
   # The truck's 29 Nov boot: no look yet (a USB host's start), the station joined after the seam looked and before the
   # launch: the AP follows it at once, no failed start. A join under way: waited for (a tenth of a second here).
   ended; : > "$S/hostapd.confs"; rm -f "$S/refuse" "$S/wpa_asked"
   printf 'iface=sta0\nstate=joining\nchannel=0\n' > "$R/tmp/wifi_link_state"; printf 'wpa_state=COMPLETED\nfreq=2437\n' > "$S/wpa_status"
   FOLLOW=0; start_ap "$sh"; unset FOLLOW
-  check '[ "$(cat "$R.rc")" = 0 ] && [ "$(cat "$S/hostapd.confs")" = "$R/tmp/hostapd_session.conf" ] && grep -q "STA mode: the AP follows the station to channel 6, joined since the seam looked (waited 0 ms for its join; hw_mode=g, 20 MHz)" "$R/tmp/box.log" && [ "$(grep -c . "$S/wpa_asked")" = 1 ]' \
+  check '[ "$(cat "$R.rc")" = 0 ] && [ "$(cat "$S/hostapd.confs")" = "$R/tmp/hostapd_session.conf" ] && grep -q "STA mode: the AP follows the station to channel 6, joined since the seam looked (waited 0 ms for its join; hw_mode=g, 20 MHz; its name ends -Ch6)" "$R/tmp/box.log" && [ "$(grep -c . "$S/wpa_asked")" = 1 ]' \
     "no look yet, joined since the seam looked: one STATUS, the AP on 6 at its first launch (f8cb584: 36, then gone)"
   ended; : > "$S/hostapd.confs"; rm -f "$S/wpa_asked" "$S/wpa_status"; printf 'AUTHENTICATING\nCOMPLETED 2462\n' > "$S/wpa_states"
   FOLLOW=0; start_ap "$sh"; unset FOLLOW
@@ -642,6 +684,7 @@ EOF
     "2.4 GHz: channel 6, hw_mode=g, 20 MHz (no HT40, no SHORT-GI-40), said in the box log too"
   check 'cmp -s "$F/etc/hostapd.conf" "$F.ref" && [ -z "$(find "$F/etc" -type f -newer "$F.mark")" ] && [ "$(others "$SC")" = "$(others "$F.ref")" ]' \
     "  hostapd.conf on flash untouched; the session's every other line as it has it, the passphrase too"
+  check 'grep -qx "ssid=CarLink-0a1b" "$SC" && ! grep -q "its name ends" "$F/tmp/box.log"' "  mode ap keeps the box's own name (no -Ch suffix: not changed in this round)"
   check '[ "$(ls -l "$SC" | cut -c1-10)" = "-rw-------" ] && [ ! -e "$SC.new" ]' "  the session's configuration is 0600 (the AP's passphrase is in it)"
   mkf; printf 'ieee80211ac=1\nvht_oper_chwidth=1\nvht_oper_centr_freq_seg0_idx=42\n' >> "$F/etc/hostapd.conf"; r=$(bnd 2.4 36)
   check '[ "$r" = "6 $SC" ] && ! grep -q -e "^ieee80211ac=" -e "^vht_" "$SC" && grep -qx "#ieee80211ac=1" "$SC" && grep -qx "ieee80211ac=1" "$F/etc/hostapd.conf"' \
@@ -669,11 +712,11 @@ EOF
     "no Wi-Fi link: hostapd from hostapd.conf, as in 2.7.1, no mark, and not a word of mode ap"
   ended; : > "$S/hostapd.confs"
   BAND=2.4; start_ap "$sh"; unset BAND
-  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: ssid=[^ ]* ip=192.168.43.1 ch=6 if=sta0 dhcp=yes" "$R.out" && [ "$(cat "$S/hostapd.confs")" = "$R/tmp/hostapd_session.conf" ] && [ "$(cat "$R/tmp/.radio_ap_link")" = "2.4 6" ]' \
+  check '[ "$(cat "$R.rc")" = 0 ] && grep -q "AP up: ssid=CarLink-fd6c ip=192.168.43.1 ch=6 if=sta0 dhcp=yes" "$R.out" && [ "$(cat "$S/hostapd.confs")" = "$R/tmp/hostapd_session.conf" ] && [ "$(cat "$R/tmp/.radio_ap_link")" = "2.4 6" ]' \
     "mode ap, 2.4 GHz: hostapd from the session's configuration on 6, and the mark \"2.4 6\" for ocbmd"
   check 'cmp -s "$R/etc/hostapd.conf" "$R.flash" && grep -qx "channel=36" "$R/etc/hostapd.conf"' "  hostapd.conf on flash as it was (36)"
   : > "$S/hostapd.confs"; BAND=5; start_ap "$sh"; unset BAND
-  check '[ "$(cat "$R.rc")" = 0 ] && [ ! -s "$S/hostapd.confs" ] && [ "$(cat "$R/tmp/.radio_ap_link")" = "2.4 6" ] && grep -q "AP up: .* ch=6 " "$R.out"' \
+  check '[ "$(cat "$R.rc")" = 0 ] && [ ! -s "$S/hostapd.confs" ] && [ "$(cat "$R/tmp/.radio_ap_link")" = "2.4 6" ] && grep -q "AP up: ssid=CarLink-fd6c .* ch=6 " "$R.out"' \
     "  a start while that AP runs: nothing moves (ocbmd restarts it for another band), the mark as it was, and it says ch=6"
   ended; : > "$S/hostapd.confs"; echo 6 > "$S/refuse"
   t0=$(date +%s); BAND=2.4; start_ap "$sh"; unset BAND; t1=$(date +%s)

@@ -763,11 +763,14 @@ mod tests {
         let session = dir.join("hostapd_session.conf");
         let s = session.to_str().unwrap();
         assert_eq!(ap_conf_path(s), "/etc/hostapd.conf", "no session configuration: the flash file");
-        let conf = "interface=wlan0\nssid=CarLink-0a1b\nwpa=3\nwpa_passphrase=a made-up key\nhw_mode=a\nchannel=149\n";
+        // The hotspot mode's AP is named for its channel (radio_ap_up.sh ap_session, 2 Dec 2026): the 0x5703 carries
+        // that name, the one hostapd runs with.
+        let conf = "interface=wlan0\nssid=CarLink-0a1b-Ch149\nwpa=3\nwpa_passphrase=a made-up key\nhw_mode=a\nchannel=149\n";
         std::fs::write(&session, conf).unwrap();
         assert_eq!(ap_conf_path(s), s, "the AP on the station's channel or mode ap's band: its session's configuration");
         let cfg = parse_hostapd_conf(&std::fs::read_to_string(&session).unwrap(), s).unwrap();
-        assert_eq!((cfg.ssid.as_str(), cfg.channel), ("CarLink-0a1b", Some(149)));
+        assert_eq!((cfg.ssid.as_str(), cfg.channel), ("CarLink-0a1b-Ch149", Some(149)));
+        assert_eq!(cfg.passphrase.as_deref(), Some("a made-up key"), "the same passphrase");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

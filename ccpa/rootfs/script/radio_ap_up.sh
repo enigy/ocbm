@@ -405,17 +405,43 @@ ap_join() {  # $1 root, $2 the station's interface
 # and HT40 side; 20 MHz and no VHT at 2.4 GHz, as the factory file's own 2.4 GHz line) when it follows, else
 # hostapd.conf, never written for it. Sets ch; _own: the AP's own. ap_session writes it for channel $2: 0 written (ch,
 # _hrun then name it; _hm, _bw what it is).
+# $3 "ch" (STA mode's, 2 Dec 2026, the owner's naming): the AP that follows the hotspot onto its channel is named for
+# that channel, hostapd.conf's own name and "-Ch<channel>" (CarLink-0a1b-Ch6, CarLink-0a1b-Ch149), with the same
+# passphrase. An iPhone joined to no network when CarPlay asks for the AP goes to the channel where it last used a
+# network of that name, whatever channel the 0x5703 names, and times out there (the truck's misses of 2 Dec, the phone's
+# own log); a name per channel leaves it no other channel to remember. The no-link AP and mode ap's keep their name.
+# At most 32 bytes (802.11's limit, and hostapd's): the base is cut, by bytes (LC_ALL=C) and never the suffix, and a cut
+# ends on a printable ASCII byte, so no part of a character is left and the name stays text the 0x5703 carries. _sx: the
+# suffix written, "" with none; _nm: the name as written (the lines below say it), read back with no fork.
 AP_SESSION=/tmp/hostapd_session.conf
+SSID_MAX=32
 ap_session() {
   _hm=a; _vd='/^vht_oper_c/d'; _sg='[SHORT-GI-40]'; ht40_side "$2"
   [ "$2" -le 14 ] && { _hm=g; _vd='/^vht_/d; /^ieee80211ac=/d'; _sg=""; _hs=""; }
   _bw="HT40$_hs"; [ -n "$_hs" ] || _bw="20 MHz"
-  if ( umask 077; sed -e "s/^channel=.*/channel=$2/; s/^hw_mode=.*/hw_mode=$_hm/; $_vd" \
-         -e "/^ht_capab=/s/\[HT40[-+]\]/${_hs:+[HT40$_hs]}/" -e "/^ht_capab=/s/\[SHORT-GI-40\]/$_sg/" \
-         "$_hrun" > "$1$AP_SESSION.new" ) && mv -f "$1$AP_SESSION.new" "$1$AP_SESSION"; then
-    ch=$2; _hrun="$1$AP_SESSION"; return 0
+  _sx=""; _nm=${NAME:-}; [ "${3:-}" = ch ] && _sx="-Ch$2"
+  if [ -n "$_sx" ]; then
+    _sm=$((SSID_MAX - ${#_sx}))
+    ( umask 077; LC_ALL=C sed -e "s/^channel=.*/channel=$2/; s/^hw_mode=.*/hw_mode=$_hm/; $_vd" \
+        -e "/^ht_capab=/s/\[HT40[-+]\]/${_hs:+[HT40$_hs]}/" -e "/^ht_capab=/s/\[SHORT-GI-40\]/$_sg/" \
+        -e '/^ssid=/{' -e "s/^\(ssid=.\{$_sm\}\)..*/\1/" -e 't ssidcut' -e "s/\$/$_sx/" -e 'b' \
+        -e ':ssidcut' -e 's/[^ -~]*$//' -e "s/\$/$_sx/" -e '}' \
+        "$_hrun" > "$1$AP_SESSION.new" )
+  else
+    ( umask 077; sed -e "s/^channel=.*/channel=$2/; s/^hw_mode=.*/hw_mode=$_hm/; $_vd" \
+        -e "/^ht_capab=/s/\[HT40[-+]\]/${_hs:+[HT40$_hs]}/" -e "/^ht_capab=/s/\[SHORT-GI-40\]/$_sg/" \
+        "$_hrun" > "$1$AP_SESSION.new" )
   fi
-  rm -f "$1$AP_SESSION.new"; return 1
+  if [ $? = 0 ] && mv -f "$1$AP_SESSION.new" "$1$AP_SESSION"; then
+    ch=$2; _hrun="$1$AP_SESSION"
+    [ -n "$_sx" ] && ssid_of "$_hrun"
+    return 0
+  fi
+  rm -f "$1$AP_SESSION.new"; _sx=""; _nm=${NAME:-}; return 1
+}
+# The ssid= line of hostapd configuration $1 into _nm, by the shell's own read (no fork); _nm unchanged with none.
+ssid_of() {
+  while IFS= read -r _snl; do case $_snl in ssid=*) _nm=${_snl#ssid=}; break ;; esac; done 2>/dev/null <"$1"
 }
 # RADIO_AP_WHY (30 Nov 2026), how the seam chose the channel when the station is not joined: "heard", the hotspot's as
 # the station's last look heard it (one radio: the AP starts there, not on its own, where a join a moment later would
@@ -442,12 +468,12 @@ ap_follow() {
     case "$_fc" in 5[2-9]|6[0-4]|1[0-3][0-9]|14[0-4]) _w="a radar (DFS) channel" ;; esac
     say "STA mode: $_fw on channel $_fc, $_w - the AP keeps its own channel $ch"; return 0
   fi
-  if ! ap_session "$1" "$_fc"; then say "STA mode: channel $_fc not written - the AP keeps its own channel $ch"; return 0; fi
+  if ! ap_session "$1" "$_fc" ch; then say "STA mode: channel $_fc not written - the AP keeps its own channel $ch"; return 0; fi
   case $_fw in
-    *heard) say "STA mode: the AP takes the hotspot's channel $_fc, heard by the station's last look, not joined yet (hw_mode=$_hm, $_bw)" ;;
-    *told) say "STA mode: the AP takes channel $_fc, the one the phone was told (hw_mode=$_hm, $_bw)" ;;
-    *joined) say "STA mode: the AP follows the station to channel $_fc, joined since the seam looked (waited $_snw ms for its join; hw_mode=$_hm, $_bw)" ;;
-    *) say "STA mode: the AP follows the station to channel $_fc (hw_mode=$_hm, $_bw)" ;;
+    *heard) say "STA mode: the AP takes the hotspot's channel $_fc, heard by the station's last look, not joined yet (hw_mode=$_hm, $_bw; its name ends $_sx)" ;;
+    *told) say "STA mode: the AP takes channel $_fc, the one the phone was told (hw_mode=$_hm, $_bw; its name ends $_sx)" ;;
+    *joined) say "STA mode: the AP follows the station to channel $_fc, joined since the seam looked (waited $_snw ms for its join; hw_mode=$_hm, $_bw; its name ends $_sx)" ;;
+    *) say "STA mode: the AP follows the station to channel $_fc (hw_mode=$_hm, $_bw; its name ends $_sx)" ;;
   esac
 }
 # The station's channel now (30 Nov 2026), the seam's word being older: the keeper's state (joined), else the
@@ -593,7 +619,7 @@ test -e "$AP_ROOT/tmp/bin/hostapd" || cp "$AP_ROOT/usr/sbin/hostapd" "$AP_ROOT/t
 # appending (O_APPEND, for bound_logs' in-place truncate); the converge step waits for it.
 # Running already is asked of pidof (one fork, where `ps | grep | grep` took three ahead of the launch); it names a
 # process by its own name, so an editor holding /etc/hostapd.conf open no longer counts as the AP. Its pids kept (_hrp).
-_launched=0; _hapd=""; _dhcpd=""; _hrun="$AP_ROOT/etc/hostapd.conf"; _own=""; _mw="STA mode"; _ae_mark=""
+_launched=0; _hapd=""; _dhcpd=""; _hrun="$AP_ROOT/etc/hostapd.conf"; _own=""; _mw="STA mode"; _ae_mark=""; _sx=""; _nm=${NAME:-}
 _hrp=$(pidof hostapd 2>/dev/null)
 if [ -z "$_hrp" ]; then
   # This start's own line, before the launch: the converge step waits for an AP-ENABLED after it (ap_enabled_seen).
@@ -613,6 +639,7 @@ if [ -z "$_hrp" ]; then
   _launched=1
 elif [ -f "$AP_ROOT$AP_SESSION" ]; then
   ch=$(sed -n 's/^channel=//p' "$AP_ROOT$AP_SESSION")   # up already, where it followed or on mode ap's band
+  ssid_of "$AP_ROOT$AP_SESSION"                          # and its name (STA mode's ends -Ch<channel>)
 fi
 
 # The AP's DHCP server, explicitly scoped. The stock script masked this behind a global udhcpd
@@ -708,13 +735,18 @@ ap_converge
 if hapd_refused; then
   _tried=$ch; _sn=0; _again=0
   [ -n "${RADIO_AP_CHANNEL:-}" ] && sta_now "$AP_ROOT"
-  if [ "$_sn" != 0 ] && [ "$_sn" != "$_tried" ] && ap_may_use "$_sn"; then
+  if [ "$_sn" != 0 ] && [ "$_sn" != "$_tried" ] && [ "$_sn" = "$_own" ]; then
+    # The station joined on the AP's own channel: hostapd.conf as it is, its own name (as ap_follow leaves it there).
+    say "STA mode: hostapd did not start on channel $_tried - the station joined the hotspot on channel $_sn meanwhile," \
+      "the AP's own (one radio): the AP takes it at once, with its own configuration and name"
+    rm -f "$AP_ROOT$AP_SESSION"; ch=$_own; _hrun="$AP_ROOT/etc/hostapd.conf"; _sx=""; _nm=${NAME:-}; _again=1
+  elif [ "$_sn" != 0 ] && [ "$_sn" != "$_tried" ] && ap_may_use "$_sn"; then
     _hrun="$AP_ROOT/etc/hostapd.conf"
-    ap_session "$AP_ROOT" "$_sn" && { _again=1; say "STA mode: hostapd did not start on channel $_tried - the station" \
-      "joined the hotspot on channel $_sn meanwhile (one radio): the AP follows it there at once (hw_mode=$_hm, $_bw)"; }
+    ap_session "$AP_ROOT" "$_sn" ch && { _again=1; say "STA mode: hostapd did not start on channel $_tried - the station" \
+      "joined the hotspot on channel $_sn meanwhile (one radio): the AP follows it there at once (hw_mode=$_hm, $_bw; its name ends $_sx)"; }
   elif [ "$_hrun" = "$AP_ROOT$AP_SESSION" ]; then
     say "$_mw: hostapd did not start on channel $ch - the AP takes its own channel $_own"
-    rm -f "$_hrun"; ch=$_own; _hrun="$AP_ROOT/etc/hostapd.conf"; _again=1
+    rm -f "$_hrun"; ch=$_own; _hrun="$AP_ROOT/etc/hostapd.conf"; _sx=""; _nm=${NAME:-}; _again=1
   fi
   if [ "$_again" = 1 ]; then
     [ -n "$_ae_mark" ] && echo "$_ae_mark" 2>/dev/null >> "$AP_BOXLOG"
@@ -728,7 +760,7 @@ fi
 # re-checking only hostapd here would let a missing address or a dead DHCP server report as up.
 if ! ap_serving || hapd_gone; then
   _why=not-serving
-  echo "$L AP did not converge (ssid=$NAME ch=$ch if=$IF):"
+  echo "$L AP did not converge (ssid=$_nm ch=$ch if=$IF):"
   hapd_gone && { echo "$L   hostapd exited during its start-up"; _why=hostapd-exited; }
   pidof hostapd >/dev/null 2>&1 \
     || echo "$L   hostapd is not running"
@@ -750,11 +782,11 @@ if [ "$_launched" = 1 ]; then
   elif [ -n "${RADIO_AP_CHANNEL:-}" ]; then echo "sta $ch" 2>/dev/null >"$AP_ROOT$AP_LINK"; fi
 fi
 if [ -n "$_ae_ms" ]; then
-  echo "$L AP up: ssid=$NAME ip=$WLANIP ch=$ch if=$IF dhcp=yes (AP-ENABLED ${_ae_ms} ms after it was serving)"
+  echo "$L AP up: ssid=$_nm ip=$WLANIP ch=$ch if=$IF dhcp=yes (AP-ENABLED ${_ae_ms} ms after it was serving)"
 elif [ "$_launched" = 1 ]; then
-  echo "$L AP up: ssid=$NAME ip=$WLANIP ch=$ch if=$IF dhcp=yes (hostapd running; no AP-ENABLED from it in 2 s)"
+  echo "$L AP up: ssid=$_nm ip=$WLANIP ch=$ch if=$IF dhcp=yes (hostapd running; no AP-ENABLED from it in 2 s)"
 else
-  echo "$L AP up: ssid=$NAME ip=$WLANIP ch=$ch if=$IF dhcp=yes (hostapd running already, pid ${_hrp%% *}: none launched)"
+  echo "$L AP up: ssid=$_nm ip=$WLANIP ch=$ch if=$IF dhcp=yes (hostapd running already, pid ${_hrp%% *}: none launched)"
 fi
 if [ "$_launched" = 1 ]; then ap_result up "$ch" "$_hapd" launched; else ap_result up "$ch" "${_hrp%% *}" running; fi
 exit 0
