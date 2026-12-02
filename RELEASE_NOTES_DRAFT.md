@@ -13,8 +13,13 @@ have their release texts in `releases/` only.
   ccpa/wpa_supplicant/wpa_supplicant.NOTICE, wpa_supplicant's BSD terms and libnl's LGPL-2.1, the image's
   NOTICE.wpa_supplicant beside the payload, not placed) and the 2.4 GHz decision recorded (45c6284: the docs, the README
   and ocbmd's edmac.rs comment, its lines kept) and the set-up network's limit on the IW416 in the protocol doc
-  (74b4621). The benched build is 8a8c92d; nothing after it changes a program or a payload script. Opt-in: with no Wi-Fi
-  link set up nothing of the link runs (its AP on `sta0`, as in 2.7.1), but for the exceptions under Upgrade notes.
+  (74b4621), then the owner's licence decisions of 2 Dec: the supplicant's compiler pinned (9b41527: zig 0.17.0 in
+  tools/build_wpa_supplicant.sh, which refuses another; a build at the pin byte-identical to the benched supplicant),
+  musl's notice (70c5f75: ccpa/musl/musl.NOTICE, musl's COPYRIGHT as zig 0.17.0 carries it, the image's NOTICE.musl
+  beside the payload, not placed) and two doc corrections (fe7f443: the hidden hotspot found by its name, README's
+  "(hotspot)"). The benched build is 8a8c92d; nothing after it changes a program or a payload script. Opt-in: with no
+  Wi-Fi link set up nothing of the link runs (its AP on `sta0`, as in 2.7.1), but for the exceptions under Upgrade
+  notes.
   - the link (ff18b22, 968778c, 442234f, 08fc814, 0f14b3e, bcf0233, 9427e12, 269f1f7, 0ab8448): OCBW v1 on TCP 7020
     (`crates/ocbm-link`: HMAC-SHA256 proofs, HKDF-SHA256, ChaCha20-Poly1305 records), `_ocbm._tcp` over mDNS, one host
     at a time over USB or Wi-Fi, a USB frame first; the dead-link rule 6 s, as Carlink's (0ab8448, was 3 s);
@@ -75,6 +80,10 @@ have their release texts in `releases/` only.
 - WPA3-only hotspots: the supplicant has no SAE.
 - A Linux CI job for the BusyBox suites under BusyBox 1.32.1 (docs/ops/04_OPEN_ITEMS.md); the supervisor's suite is not
   in the macOS workflow either.
+- Two licence points, kept as known gaps for 3.0.0 (the owner's decision, 2 Dec; docs/ops/04_OPEN_ITEMS.md, wifi-link
+  70c5f75): libnl's copyright line among the ones `ocbm-wpa_supplicant` shows (`-v`), which the LGPL-2.1's section 6
+  asks of a program that shows its own, and a notice file inside the update package (the notices travel in the
+  installer image and the release notes). Not in the release texts.
 
 ## Release texts
 
@@ -89,7 +98,9 @@ For the Mac to publish once Scott OKs them:
 
 Both bodies name their files ("Files on this release") before the licences. The two archives are attached as
 `scratchpad/wpa/dl` holds them, byte for byte the ones the build used (the pins below); fdk-aac-2.0.3.tar.gz as for
-2.5.0.
+2.5.0. Both name musl too (2 Dec: MIT, its COPYRIGHT in full, word for word as zig 0.17.0 carries it, which the image
+holds as NOTICE.musl) for the programs zig links it into, with no source attached (it is in zig, lib/libc/musl), and
+the zig the supplicant's rebuild needs, 0.17.0, pinned in `tools/build_wpa_supplicant.sh`.
 - `releases/carlink-v400.txt`: Carlink v400's annotated tag message (`git tag -a v400 -F releases/carlink-v400.txt`).
   Its subject is the release title and its body the notes; the workflow adds the commit list. The tagged commit's
   subject starts "[400]".
@@ -140,9 +151,15 @@ the payload sums of the benched 8a8c92d image, file for file.
 - [ ] Licences. Done on wifi-link (62b18a2): the image's NOTICE.wpa_supplicant
   (ccpa/wpa_supplicant/wpa_supplicant.NOTICE) carries wpa_supplicant's README (its BSD terms; COPYING only points there)
   and libnl's notice, source and rebuild steps and its COPYING (the LGPL-2.1), word for word as the pinned archives have
-  them (tools/build_wpa_supplicant.sh refuses to build otherwise), and NOTICE.md names wpa_supplicant and libnl. At
-  publishing: the image holds tmp/ocbm/NOTICE.wpa_supplicant, and both source archives are attached to both releases, as
-  listed above.
+  them (tools/build_wpa_supplicant.sh refuses to build otherwise), and NOTICE.md names wpa_supplicant and libnl. On
+  2 Dec, the owner's decisions: the supplicant's zig pinned, 0.17.0 (9b41527: the zig its 24 Nov build's own cache
+  records; built again at the pin, byte-identical, 1e964621), and musl's notice (70c5f75): ccpa/musl/musl.NOTICE holds
+  musl's COPYRIGHT (MIT) word for word as zig 0.17.0 carries it (musl 1.2.5), as tmp/ocbm/NOTICE.musl in every image,
+  not placed (0 KB on flash; the image about 2.2 KB larger; the packages unchanged). ocbmd, btd, carplayd and the
+  supplicant link zig 0.17.0's musl (their .comment: its clang and LLD 22.1.8, no object of Rust's own musl libc.a);
+  iap2d and iap_role_switch are 2.0.0's builds, made with another zig (their .comment: clang and LLD 21.1.0), whose
+  musl version is not recorded here. At publishing: the image holds tmp/ocbm/NOTICE.wpa_supplicant and
+  tmp/ocbm/NOTICE.musl, and both source archives are attached to both releases, as listed above.
 - [x] The docs that called the 2.4 GHz energy detect "the owner's decision before any release" record the 1 Dec decision
   (shipped as is, US vehicles only, no regional variants): wifi-link 45c6284, with one sentence in its README; both OCBM
   release texts here say it in one sentence too.
