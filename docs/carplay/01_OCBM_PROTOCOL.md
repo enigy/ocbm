@@ -652,10 +652,10 @@ the hotspot's `channel` beside the `ap_channel` the AP runs on (`usb_only` below
 (ADDENDUM 11): an iPhone's Personal Hotspot hides its name whenever the phone's hotspot screen is not open, which in a
 car is nearly always; the adapter looks for it by its name (a probe a hidden hotspot answers) and also by its address,
 which it remembers from each join and each time it hears the hotspot by name. In plain words, for owners: the adapter
-remembers your hotspot's address so it can find and join it while the name is hidden. This relies on the hotspot keeping
-one address, as an iPhone does; a phone or hotspot that changes its address has to be visible by name (its hotspot
-screen open) for the adapter to find it again, and the adapter then remembers the new address. Setting the Wi-Fi link
-up again forgets the old address. `/script/wifi_sta.sh` (the station keeper) and ocbmd `src/wifi.rs`, `src/wpa.rs` have
+finds and joins your hotspot while its name is hidden by asking for it by name, which the phone answers; the remembered
+address only lets it recognise the hotspot's beacons, which carry no name, and a hotspot that comes back under another
+address is found by name all the same (its hotspot screen open or not), the adapter then remembering the new address.
+Setting the Wi-Fi link up again forgets the old address. `/script/wifi_sta.sh` (the station keeper) and ocbmd `src/wifi.rs`, `src/wpa.rs` have
 the rest.
 
 Mode `ap` (ADDENDUM 24 of the hand-off plan, 27 Nov 2026): the head unit joins the ADAPTER'S OWN access point, the one

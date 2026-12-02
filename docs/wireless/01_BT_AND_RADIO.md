@@ -721,11 +721,13 @@ their description is in git (this document at d100800).
   the new address is kept; a new set-up (MGMT_WIFI_LINK, ocbmd `wifi::store`), `OCBM_WIFI_RESET` and the go-back to
   stock remove it. The owner, 25 Nov 2026: an iPhone's hotspot address does not change; other phones and hotspot
   devices are not known.
-  - **For owners:** the adapter remembers your hotspot's address so it can find and join it while the name is hidden
-    (on an iPhone: whenever the Personal Hotspot screen is not open). This relies on the hotspot keeping one address, as
-    an iPhone does. A phone or hotspot that changes its address has to be visible by name (its hotspot screen open) for
-    the adapter to find it again; the adapter then remembers the new address. Setting the Wi-Fi link up again forgets
-    the old one.
+  - **For owners:** the adapter finds and joins your hotspot while its name is hidden (on an iPhone: whenever the
+    Personal Hotspot screen is not open): it asks for the hotspot by its name, which the phone answers. The address it
+    keeps only lets it recognise the hotspot's beacons, which carry no name; a hotspot that comes back under another
+    address is found by name all the same, its screen open or not, and the adapter keeps the new address from that
+    answer. Setting the Wi-Fi link up again forgets the kept address. (Corrected 2 Dec 2026, as the 3.0.0 release text
+    was: this said the adapter found a hidden hotspot by its remembered address, and that a changed address needed the
+    name visible once.)
   - **No `bssid=` or `bssid_hint=` in the supplicant's network** (decided 25 Nov from the 2.11 source). With `ssid=`
     set, `bssid=` only narrows the choice to that address: the name check stays (events.c `wpa_scan_res_ok` relaxes it
     only for a network with no name), so it adds nothing for a hidden hotspot and would lock out an owner whose hotspot

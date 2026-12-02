@@ -168,7 +168,7 @@ follows the hotspot. With no phone handed the AP's settings yet, the AP moves by
 hear the hotspot elsewhere (about 2-3 minutes into a session); a session the adapter started itself, with no host
 attached, starts again once on the hotspot's channel. To avoid it, have the hotspot on before the adapter starts. A link
 set up while CarPlay runs takes effect from the adapter's next start. Carlink shows the road a session uses on Settings ›
-About and under Adapter connection: "Connected over Wi-Fi (iPhone's hotspot)" or "Connected over USB (bridge)".
+About and under Adapter connection: "Connected over Wi-Fi (hotspot)" or "Connected over USB (bridge)".
 
 Detail: [`docs/wireless/01_BT_AND_RADIO.md`](docs/wireless/01_BT_AND_RADIO.md), "The Wi-Fi link's station beside the
 AP: the hotspot mode".
