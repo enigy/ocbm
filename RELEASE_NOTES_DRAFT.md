@@ -1,117 +1,142 @@
-# Two phones and connect speed 2: release notes (released 15 Nov 2026 as OCBM 2.6.0 and Carlink 3.20)
+# The Wi-Fi link: release notes draft (1 Dec 2026: OCBM 3.0.0 and Carlink 4.00, not merged)
 
-OCBM 2.6.0 and Carlink 3.20 (v320, versionCode 320). Released 15 Nov: v2.6.0 and installer-2.6.0 at e472eb1, Carlink
-v320 at 2ba6013, and Carlink PR #6 merged (main 1b1c258). The notes for 2.5.0 and 3.10, released 14 Nov, are this file
-at e31f249.
+OCBM 3.0.0 and Carlink 4.00 (v400, versionCode 400). Nothing here is released yet. A major release: the owner's decision
+of 1 Dec 2026. The notes for 2.6.0 and 3.20, released 15 Nov, are this file at 8e43aea; 2.6.1 to 2.7.1 and 3.21 to 3.31
+have their release texts in `releases/` only.
 
 ## What shipped
 
-- **OCBM 2.6.0: `bench-hooks`, merged to main by PR #4 (e472eb1)** (the release files are the Mac's build of e472eb1).
-  The changes are 376c4ce to 5d8f5c8, 24 commits on 2.5.0 (main, merged in at 2318bb5), plus the version (97936c6,
-  VERSION only):
-  - connect speed 2 (376c4ce, c4679c0, bbd29f3, 251b590, 8a3a8b2, eb0ac2e, 8a7e802, 90fcd2f, e27af19, eb8a1f0): one
-    Bluetooth power cycle, the supervisor woken by ocbmd when a host arrives, the accepts every 10 ms, the MFi
-    certificate read once per boot and cached only as one DER SEQUENCE (0xAA04 deletes it), the SDP channel's 0.7 s cut
-    (counted once a round toward BTP_BOND_LOST), the Wi-Fi key kept in /etc/ocbm/wifi_psk, the kept key and
-    /etc/wifi_password read through `tr -cd ' -~'` (BusyBox 1.32.1's tr has no [:print:]) and any printable key written
-    with awk from ENVIRON, udhcpd's ARP probe at 250 ms, and the supervisor's teardown race;
-  - two phones (2769b69, 8787548): btd names a bonded phone as its Bluetooth session starts, while no CarPlay session is
-    up, and carplayd browses again and dials it when the name changes; a phone a switch dropped is never named or
-    dialled;
-  - the bench hooks (d8cdb5e to ca2bf3a, 9a5530b and 8ee2336): files in /tmp only;
-  - test data with made-up addresses and names only (711e584, dd5e130, 5d8f5c8), and a repo note (3fab31a).
-  There is no protocol change; BTP_BOND_LOST also counts a cut, once a round.
-- **Carlink 3.20 (v320): `bench-hooks` at e2f235ae and `fuel-discounts` at 887772eb, both on 3.10 (e17947b0), plus
-  the [320] commit** (version 3.20; the v2.6.0 and installer-2.6.0 pins). It is v310 plus:
-  - fuel discounts (c2fff742 to 2edc31b9): Settings › Vehicle › Fuel discounts, shown with Nearby stations on; the
-    listed brands, each "Not a member" until set, and another station by name; Costco and Sam's Club left out; "Diesel
-    and E85 too", on by default; set while parked; one store of a brand, with its number or street, can be its own
-    program;
-  - the Phones rank arrows' press, and every pane control's touch area kept full size while pressed (821f57b3,
-    887772eb);
-  - the loading screen's 1 s fade (708b7a1a);
-  - the wake fixes (5b825bdf; 8830395d's W); 8830395d's CL-8 puts back the seconds 83f71cf had turned into ms, so a
-    release build logs "30 s" as 3.10 did;
-  - the bench hooks (7d586216 to 8830395d):
-    - the receiver is in the debug source set only (no BenchReceiver or carlink3.BENCH in the release dex);
-    - the main source set gains only what the receiver drives (CarlinkManager.boxFileTail, pushToBox and dormant,
-      DisplayOff.graceMs, AdapterUpdateSession.benchUpdate), and setPhoneOrder, which the Phones page's arrows also
-      use;
-  - test data with made-up addresses and names only (5b460b96, 075f119e, e2f235ae);
-  - PRIVACY.md: the fuel discounts 3.20 keeps (2ba6013, the Mac).
-  There is no protocol change, so it should work with OCBM 2.5.0 and 2.0.0 too (not benched).
+- **OCBM 3.0.0: `wifi-link`** (a merge-commit PR to main, "OCBM 3.0.0: ..."; the release files are the Mac's build from
+  <COMMIT>, main's merge commit). The changes are ff18b22 to 8a8c92d, 113 commits on 2.7.1 (main 440a0ad; v2.7.1 is
+  7012dcf), then the two-step text named 3.0.0 (4ab1c30), the macOS CI's list (d1a18c2) and the version (30aa391,
+  ccpa/installer/VERSION and MIGRATING.md's label). The benched build is 8a8c92d; nothing after it changes a program or
+  a payload script. Opt-in: with no Wi-Fi link set up nothing of the link runs (its AP on `sta0`, as in 2.7.1), but for
+  the exceptions under Upgrade notes.
+  - the link (ff18b22, 968778c, 442234f, 08fc814, 0f14b3e, bcf0233, 9427e12, 269f1f7, 0ab8448): OCBW v1 on TCP 7020
+    (`crates/ocbm-link`: HMAC-SHA256 proofs, HKDF-SHA256, ChaCha20-Poly1305 records), `_ocbm._tcp` over mDNS, one host
+    at a time over USB or Wi-Fi, a USB frame first; the dead-link rule 6 s, as Carlink's (0ab8448, was 3 s);
+  - the hotspot mode, MGMT_WIFI_LINK v1 (061e30c, 7c5444e, d00a141 to d20fe96, 424aeff to 80ac80f, 451eecb to b723f8e,
+    6c38f0f to 386fd55, retired 27 Nov in b9a7482 and restored 28 Nov in d055eee, a09e9e0, a3efd8d, 4c7d571, 7508067,
+    8a04288): the station keeper `wifi_sta.sh` and its DHCP hook, `ocbm-wpa_supplicant` (wpa_supplicant 2.11 with
+    libnl 3.12.0, static, WPA2-PSK only, `tools/build_wpa_supplicant.sh`), `ocbmd wpa` in place of wpa_cli, the AP on
+    the station's channel (never a radar channel, 20 MHz at 2.4 GHz), the hidden hotspot found by its kept address, one
+    keeper across a restart;
+  - mode ap, MGMT_WIFI_LINK v2 (8b26e62, 3e4ebe2, 477b374, b980458): the head unit on the adapter's own AP, up from
+    power-up, on 2.4 GHz (channel 6) or 5 GHz, a band change on trial for 180 s;
+  - M2, the adapter's own CarPlay session at power-up with a link set up (f1b5a88, e425a07, ada0a18, e5fe56b, 6c85edb):
+    a host attaches at SUBSCRIBE, the phone's metadata replayed, 180 s for a first host and 60 s after the last;
+  - M3, the set-up network with no USB, OCBS v1 and its 4-digit code (674f6fa, 6d2b32a, a8cd03a, 5b4bf25, 769be05),
+    on a never-used adapter only, OCBM_WIFI_RESET on a stick the one way back: built, not benched;
+  - the IW416's 2.4 GHz energy detect off with a link set up (4ec3555, `ocbmd edmac`, ADDENDUM 29);
+  - MGMT_WIFI_SCAN, the networks the adapter's station hears (5837d86, c55b93d, 95f9190): LAST, FRESH and FORCE, and
+    BUSY_AP, where a forced scan restarts CarPlay, never during a call;
+  - a serializing USB driver (efd851f, 664072b, d141d77, 5ed6b6e): a USB host's HELLO restarts ocbmd for one USB-only
+    start, which goes back to Wi-Fi hosts once its host has stopped and USB is quiet;
+  - the AP's safety net (8d8adf0, 1c8b08f, 1a0646b): hostapd known by its own name, each bring-up's outcome in the box
+    log, and wifi_ap_rescue once a handoff (the 29 Nov vehicle boot with no AP);
+  - going back to stock and the self-test (061e30c, 609f351, 184bdb4, daf3427): the link's files go with OCBM, its key
+    and the hotspot's first; `ocbmd wpa` is no daemon to the self-test;
+  - updates (ad0be08, e015917, 5f51a85): final_kb 3950, the release package from 2.7.1 alone, two steps for older
+    adapters, and its guards.
+  Protocol additions, nothing retired: MGMT_WIFI_LINK 0x0E, MGMT_WIFI_SCAN 0x0F, CAP_WIFI_LINK 0x800, CAP_WIFI_SCAN
+  0x1000, MGMT_INFO's `wifi_link`.
+- **Carlink 4.00 (v400): `wifi-link`, 98 commits on 3.31 (8f5bdd8) at dbc5290 on 1 Dec (7fb2d72 is its [335] 3.35, the
+  Wi-Fi link test build), plus the [400] commit** (version 4.00; the v2.7.1, v3.0.0 and installer-3.0.0 pins). It is
+  v331 plus:
+  - Adapter connection: Wi-Fi, USB direct (609a149) or USB bridge; the Wi-Fi link's two modes, Hotspot and Adapter's
+    Wi-Fi (e05f1d7, eb843ce, 504afba to ae61e85, f0ae407, 948a429, 4b44415, 2574802), and the set-up with no USB
+    (3d489f7, 5caa6bd, f129518);
+  - the hotspot picker from the adapter's own scan, Refresh scanning anyway (63b9778, 32571a7, c8180dc, 386bb22,
+    c86b9b9, 4344546, 8e3dc16, 3bd257f, 8c6925b);
+  - the set-up kept across a switch to USB (0590648), the road and status lines (d1b7206, 8aedb65, a533e92, ecd925b,
+    3ed1f66), Wi-Fi first, then USB (b5f3dd8, e8b12f4, 23355e6, 5ecda91), the dead-link rule 6 s (0169e95);
+  - audio catch-up after a link stall (c972741, 3cc9b1f);
+  - two-step adapter updates (faa88a0, f374072, dc62a4c);
+  - Settings: Adapter Config, Bridge Config and About (d0e6a02, 6ed95cd, a66f91c);
+  - the README's Wi-Fi link sections, with the owner's step for an iPhone that won't join after a switch to Hotspot
+    (79a03f1).
 
 ## Not in this release
 
-For 2.6.x and later; each is also an entry in docs/ops/04_OPEN_ITEMS.md.
-
-- carplayd-1: a capped rename-path dial that misses has no retry and waits for the 90 s never-reached end;
-- carplayd-2 (fresh resolves read inside rename()'s replay loop get RENAME_ROUNDS), carplayd-3 (forget_phone can repeat
-  a dial made moments earlier under the new name) and btd-p1-carlink-1 (put_back's Connected should be provisional);
-- e2e-4 (the same phone back within ~5 s while its own dead session is held is never re-checked; backstop:
-  carplay_never_reached at 90 s), btd-5 and btd-6 (from the Mac's round 5 review) and e2e-3 (watch for a second
-  connect-out before SETUP);
-- MFI-CACHE-SCOPE: btd's Bluetooth iAP2 and carplayd's AirPlay auth-setup still read the chip each session;
-- Carlink's lane watcher matching "RX 0x1D03" (after 3.20);
-- a Linux CI job for the BusyBox suites under BusyBox 1.32.1;
-- the doubled [update] lines in box.log (ocbmd's start_update).
-
-Kept by Scott as a known behaviour: another paired phone's 0x5703 takes a live session in about 1-2 s when the
-streaming phone's Bluetooth drops.
+- The Wi-Fi link's unbenched parts (docs/ops/04_OPEN_ITEMS.md, its item): mode ap's CarPlay and head unit together on
+  one 2.4 GHz channel over long drives, the band trial's 180 s, a serializing driver's fresh read on the vehicle's
+  module, the 6 s rule against a head unit's own scan, M2's phone audio with no host attached.
+- M3 on IW416 adapters: its set-up network runs on 2.4 GHz channel 6 with no link set up, so without the energy-detect
+  fix, and by the docs stays silent there (not benched). Carlink 4.00's "Set up Wi-Fi with no USB" would then not reach
+  such an adapter.
+- The no-link AP on `wlan0`, so that a scan never restarts CarPlay: not built, the owner's decision
+  (docs/wireless/01_BT_AND_RADIO.md, "The station's scan for the host").
+- WPA3-only hotspots: the supplicant has no SAE.
+- A Linux CI job for the BusyBox suites under BusyBox 1.32.1 (docs/ops/04_OPEN_ITEMS.md); the supervisor's suite is not
+  in the macOS workflow either.
 
 ## Release texts
 
-Published 15 Nov, on Scott's OK:
+For the Mac to publish once Scott OKs them:
 
-- `releases/v2.6.0.md`: release v2.6.0, "OCBM 2.6.0", with ocbm-update-2.6.0.tgz, its .sha256 and
-  fdk-aac-2.0.3.tar.gz, as for 2.5.0.
-- `releases/installer-2.6.0.md`: release installer-2.6.0, "OCBM 2.6.0 installer image", with A15W_Update.img, its
-  .sha256 and fdk-aac-2.0.3.tar.gz, as for 2.5.0.
-- `releases/carlink-v320.txt`: Carlink v320's annotated tag message (`git tag -a v320 -F releases/carlink-v320.txt`).
+- `releases/v3.0.0.md`: release v3.0.0, "OCBM 3.0.0", with ocbm-update-3.0.0.tgz, its .sha256,
+  wpa_supplicant-2.11.tar.gz and libnl-3.12.0.tar.gz. New: the package carries `ocbm-wpa_supplicant` (BSD and
+  LGPL-2.1, licences in the notes) and not carplayd, so the fdk-aac source is not attached to it.
+- `releases/installer-3.0.0.md`: release installer-3.0.0, "OCBM 3.0.0 installer image", with A15W_Update.img, its
+  .sha256, fdk-aac-2.0.3.tar.gz, wpa_supplicant-2.11.tar.gz and libnl-3.12.0.tar.gz.
+- `releases/carlink-v400.txt`: Carlink v400's annotated tag message (`git tag -a v400 -F releases/carlink-v400.txt`).
   Its subject is the release title and its body the notes; the workflow adds the commit list. The tagged commit's
-  subject starts "[320]".
+  subject starts "[400]".
 
-Their two placeholders were filled from the Mac's build: the commit e472eb1 (twice in each OCBM text) and need_kb 3190
-(v2.6.0.md).
+They hold two placeholders for the Mac's build: <COMMIT> (three times in each OCBM text) and <NEED_KB> (twice in
+v3.0.0.md). The two source archives are the ones `tools/build_wpa_supplicant.sh` pins (SHA-256
+912ea06f... and fc51ca71...).
 
-The bench figures in them are the Mac's bench of the 2.6.0 candidate with two iPhones: a change of phone, from the phone
-joining the adapter's Wi-Fi to the CarPlay picture, 4.6 s from B to A (44 s before) and 5.7 s from A to B (91 s
-before); the same phone back 6.6 s (round 5, 821d8fa, one run; 6.3 s before the fix, so no change); a Carlink phone
-switch about 9 s from the tap; a cold start from USB OK to the picture 12.6 s (round 6, fe351b0) and 15.6 s (round 5,
-821d8fa), one run each, both with phone B (the older iPhone). 2.5.0's 12.1 s median was with phone A (the newer one),
-and with phone A round 1 (fd4769c) gave 9.3, 10.3 and 9.3 s. The released 2.5.0 on the Mac's bench: cold 12.1 s, wakes
-11.4, 16.6 and 10.6 s, Reset connection about 19 s. No wake or Reset run on the final programs (fe351b0). Earlier
-2.6.0 candidates gave a wake of 12.0 s (round 5, 821d8fa, one run, dormant 30 s), wakes of 8.8, 11.2 and 9.3 s (round
-1, fd4769c), and a Reset connection of about 18 s (round 3, 043b7e1, phone B).
+The figures in them come from the docs: the step 1 needs (2,467 to 3,349 KB, docs/ops/00_BUILD_AND_DEPLOY.md), a final
+adapter's 4.2 to 4.7 MB free, the forced scan's 15 to 20 s without CarPlay, M2's 180 s and 60 s, the band trial's 180 s.
+A dry build of the package at 30aa391 with the benched 8a8c92d programs (`--from` the published v2.7.1 package's sums):
+"3.0.0 ocbm 30aa391", FROM_MIN 2.7.1, 14 files (13 plus retired.list), need_kb 1974, trial=no; its SHA256SUMS equal
+the payload sums of the benched 8a8c92d image, file for file.
 
 ## Upgrade notes
 
-- **Updating from 1.0.1 or later:** Carlink 3.20 offers it in the app. An adapter still in its install trial finishes
-  its install first (Settings › Adapter and about › Remove stock CarPlay), as for 2.5.0: the package needs about
-  3190 KB of flash, and a trial adapter has 1252 KB.
-- **The Wi-Fi password** is kept in /etc/ocbm/wifi_psk from 2.6.0 on, and a trial's go-back to stock (ocbm_revert.sh)
-  leaves it for the next install. The adapter takes hostapd.conf's own first, then the kept one, then
-  /etc/wifi_password, then a new random one; stock's known default counts as none. Whether a finished adapter's stock
-  restore keeps the key is to check, as the two paths read differently: ocbm_restore.sh runs stock_restore_box.sh
-  (onefile profile), whose remove_guarded/is_radio spares `*wifi*`, so it keeps /etc/ocbm/wifi_psk;
-  tools/stock_restore_onefile_tree.sh:145 drops /etc/ocbm. Settle which path a release adapter runs.
-- **Bench hooks** (docs/ops/02_TESTING.md): /tmp/bench_phantom_first, /tmp/bench_order, /tmp/bench_skip_first_requestui
-  and /tmp/bench_update_any_version, and the SDP window's lever /tmp/bench_sdp_after_acl_ms (or BT_SDP_AFTER_ACL_MS).
-  Nothing in the product writes them; a Carlink debug build can (box_flag), and "off" reads as unset. A restart clears
-  them. /tmp/bench_hooks and /tmp/sdp_after_acl_ms are read by nothing at e472eb1.
-- **The [startup] line** gives the adapter's uptime at host present and the preload's state then, and ends "; since the
-  host came: absent pages, resets, PSK mismatches; this session: nudges".
+- **Updating from 2.7.1:** Carlink 4.00 offers it in the app (Settings › Adapter Config). An adapter still in its
+  install trial finishes its install first (Remove stock CarPlay): the package needs about <NEED_KB> KB of flash, and a
+  trial adapter has 1252 KB.
+- **Updating from 2.7.0 or older: two steps.** The published v2.7.1 package first (FROM_MIN 1.0.1; 2,467 to 3,349 KB by
+  version), then v3.0.0 once 2.7.1's trial has committed. Carlink 4.00 says "Step 1 of 2"; from a stick it is two passes.
+  Handed v3.0.0 first, every published updater refuses it at FROM_MIN with nothing changed. The installer image stays
+  one step from any version (about 3.9 MB from 1.0.x, 3.5 MB from 2.0.0 to 2.7.0, 2 MB from 2.7.1).
+- **The link's files on flash:** /etc/ocbm/wifi_link (the link key; the hotspot's name and its WPA key's hash, or mode
+  ap's band), wifi_link_channel, wifi_link_bssid, wifi_link_sta and wifi_session.yaml (the last host's config, for M2).
+  Going back to stock removes them; OCBM_WIFI_RESET on a stick removes the link and offers M3 at the next power-up.
+  /etc/ocbm/wifi_selfstart_off turns M2 off.
+- **2.4 GHz:** with a link set up, IW416 adapters run with the radio's energy detect off (`ocbmd edmac`, once per driver
+  load). For US vehicles only: the owner's scope of 1 Dec. Adapters with no link keep the firmware's default.
+- **With no link set up** nothing of the link runs, but a scan from Carlink 4.00's picker (FORCE) restarts CarPlay for
+  about 15 to 20 s, and a never-used adapter offers M3's set-up network 20 s into a start with no host.
 - **Going back to stock from a finished adapter wipes its paired phones.** Forget the adapter (CarLink-xxxx) on each phone
   first, and pair them again afterwards.
 
 ## Before merging
 
-- [x] Merged: OCBM bench-hooks as PR #4 (e472eb1); Carlink bench-hooks and fuel-discounts as PRs #4 and #5 (6cb924a);
-  Carlink rel-3.20 ([320] 3eff123d + PRIVACY.md 2ba6013) as PR #6 (1b1c258).
-- [x] The release set's programs byte-identical to the benched fe351b0's (the Mac, 15 Nov 19:05): built from e472eb1:
-  btd 4c6fef05, carplayd 7006bf36, ocbmd f20eae3c; 2.0.0's builds: iap2d 69bcbdaa, iap_role_switch 7b8e00e9.
-- [x] check_pins.py 13/13 on rel-3.20; the Mac's gate of 3eff123d green; PR #6's 6 checks green.
-- [x] Scott read the drafts. v2.6.0 + installer-2.6.0 published 15 Nov (installer-2.6.0 latest); the public files = the
-  Mac's release-260.
-- [x] v320 (annotated) on 2ba6013, message = releases/carlink-v320.txt @2af59ed; release.yml started.
-- [ ] release-notes-2.6.0 merged to main by PR (merge commit).
+- [ ] The release set's programs byte-identical to the benched 8a8c92d's (the Mac's bench_wifi24): btd 9a2465d2, ocbmd
+  34c33e8e, ocbm-wpa_supplicant 1e964621, carplayd c59dd2fe (2.7.1's, unchanged); 2.0.0's builds: iap2d 69bcbdaa,
+  iap_role_switch 7b8e00e9. Built from <COMMIT>: btd <BTD_SHA256>, ocbmd <OCBMD_SHA256>, carplayd <CARPLAYD_SHA256>,
+  ocbm-wpa_supplicant <WPA_SHA256>.
+- [ ] The package built `--from` 2.7.1's published sums alone ("2.7.1 ocbm 7012dcf"): VERSION "3.0.0 ocbm <COMMIT>",
+  FROM_MIN 2.7.1, 14 files (13 plus retired.list), need_kb <NEED_KB>, trial=no. Package <PKG_SHA256> (<PKG_SIZE> B).
+  Image <IMG_SHA256> (<IMG_SIZE> B).
+- [ ] The package against every published version's own updater (check_pkg.py): 1.0.1 to 2.7.0 refuse it at FROM_MIN,
+  nothing written; 2.7.1's places it.
+- [ ] The two steps benched on an adapter on 2.7.0 or older, over USB and from a stick, with the free flash before and
+  after each step (docs/ops/04_OPEN_ITEMS.md, "Two-step updates from 2.7.1").
+- [ ] Licences: NOTICE.wpa_supplicant carries wpa_supplicant's BSD terms (its README's licence section; COPYING only
+  points there), NOTICE.md names wpa_supplicant and libnl, and both source archives are attached to both releases.
+- [ ] The docs that still call the 2.4 GHz energy detect "the owner's decision before any release" record the 1 Dec scope
+  (US vehicles only).
+- [ ] [400] pins v2.7.1's package (FROM_MIN 1.0.1, need_kb 3349), v3.0.0's (FROM_MIN 2.7.1, need_kb <NEED_KB>) and
+  installer-3.0.0's image; check_pins.py; the Mac's gate.
+- [ ] Scott OKs the release texts and gives the go. The Mac merges both PRs (OCBM wifi-link, "OCBM 3.0.0: ...", and
+  Carlink's), publishes v3.0.0 and installer-3.0.0 with gh from `releases/` (drafts first), and tags v400 from
+  `releases/carlink-v400.txt`.
+- [ ] After publishing: the published assets' sha256s and sizes equal [400]'s pins, fromMin 2.7.1 for v3.0.0 and 1.0.1
+  for v2.7.1, needKb from each package's ROOM. One connect with v400's minified release APK on each road: Hotspot,
+  Adapter's Wi-Fi, USB.
+- [ ] A vehicle check after the release.
+- [ ] release-notes-3.0.0 merged to main by PR (merge commit).

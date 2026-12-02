@@ -1,0 +1,9 @@
+Carlink 4.00: the Wi-Fi link, with OCBM 3.0.0
+
+- Settings › Adapter Config › Adapter connection picks how Carlink reaches the adapter: Wi-Fi, USB direct (Carlink opens the adapter itself, where Android lets it) or USB bridge. Wi-Fi needs the adapter on OCBM 3.0.0 and has two modes. Hotspot: the adapter and the head unit both join a hotspot (a phone's, the vehicle's own or another device's), and the head unit keeps its internet. Adapter's Wi-Fi: the head unit joins the adapter's own Wi-Fi, on 2.4 or 5 GHz, with no internet over it. With Wi-Fi the bridge is optional; without it the cluster and HUD show no turn icons.
+- Choose lists the Wi-Fi networks the adapter itself hears, to pick the hotspot from. When the adapter is busy with CarPlay, Refresh scans anyway: CarPlay restarts, about 20 seconds without it. Only while parked, and not during a call.
+- Switching Adapter connection to USB keeps the Wi-Fi set-up: choose Wi-Fi again and Carlink sends it back to the adapter by itself.
+- Settings › About and Adapter connection say how the session is really connected, "Connected over Wi-Fi (hotspot)" or "Connected over USB (bridge)", and why it isn't on Wi-Fi when you chose Wi-Fi. When Carlink joins a CarPlay session the adapter started, "Phone connected" shows only once the iPhone's picture is on its way.
+- After a short stall of the Wi-Fi link, the audio skips what queued up meanwhile and plays on live, instead of staying a few seconds behind.
+- Offers the adapter update to OCBM 3.0.0 in Settings › Adapter Config, from OCBM 2.7.1, and installs 3.0.0 on a stock adapter from the connecting screen (Convert to OCBM). An adapter on 2.7.0 or older updates in two steps: OCBM 2.7.1 first ("Step 1 of 2"), then 3.0.0, each with its own confirm.
+- Settings: Adapter and about is now two panes, Adapter Config and About, and Bridge Configuration is Bridge Config.
