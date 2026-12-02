@@ -63,10 +63,10 @@ trial, so that the adapter can go back to them, and the new files sit beside the
 384 KB kept spare). A finished adapter (stock CarPlay removed) typically has about 4.2 to 4.7 MB free; one still in its
 install trial has about 1.2 MB, and finishes its install first.
 
-From the release after 2.7.1, the update package updates from OCBM 2.7.1 only. An adapter on 2.7.0 or older updates in
+From OCBM 3.0.0, the update package updates from OCBM 2.7.1 only. An adapter on 2.7.0 or older updates in
 two steps: to 2.7.1 first, with the published v2.7.1 package (it needs about 2.5 to 3.3 MB free, depending on the version
-the adapter runs), then to the new release (about 2 MB). Each step is a trial of its own, and Carlink asks before each.
-From a USB stick that is two passes, one package on the stick at a time: v2.7.1's first, then the new one once
+the adapter runs), then to 3.0.0 (about 2 MB). Each step is a trial of its own, and Carlink asks before each.
+From a USB stick that is two passes, one package on the stick at a time: v2.7.1's first, then 3.0.0's once
 `OCBM_RESULT.txt` says UPDATED. The installer image is still one step, on a stock adapter and on any OCBM version, given
 room for the whole update at once. Details and figures: [`MIGRATING.md`](MIGRATING.md), "After the migration: trial,
 final and updates"; for maintainers, [`docs/ops/00_BUILD_AND_DEPLOY.md`](docs/ops/00_BUILD_AND_DEPLOY.md), "Update

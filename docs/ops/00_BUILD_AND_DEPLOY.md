@@ -85,7 +85,7 @@ corrected 1 Dec 2026: the 3,524 KB noted in `update_budget` on 30 Nov was read w
 `ocbm-wpa_supplicant` on it). So a final adapter typically has about 4.2-4.7 MB free. Every release package so far has
 been `trial=no`: a trial adapter finishes its install first (Carlink: Remove stock CarPlay).
 
-**Release packages update in two steps (the owner's decision, 1 Dec 2026).** The next release's package names 2.7.1's
+**Release packages update in two steps (the owner's decision, 1 Dec 2026).** The 3.0.0 package names 2.7.1's
 published sums alone: the installer-2.7.1 image's `tmp/ocbm/SHA256SUMS`, or the v2.7.1 package's, with the `VERSION`
 beside them (`2.7.1 ocbm 7012dcf`).
 
@@ -93,11 +93,11 @@ beside them (`2.7.1 ocbm 7012dcf`).
 
 It carries only what changed since 2.7.1, its FROM_MIN is 2.7.1, its `need_kb` is a 2.7.1 adapter's figure, and the build
 says "adapters on older OCBM update to 2.7.1 first". An adapter on 2.7.0 or older takes the published v2.7.1 package
-first (step 1; it updates from 1.0.1), then the new one (step 2). Each step is an update of its own, with its own trial,
+first (step 1; it updates from 1.0.1), then 3.0.0's (step 2). Each step is an update of its own, with its own trial,
 and step 1's `.prev` copies are gone once it commits, before step 2 needs its room. Every version before 2.7.1 takes two
-steps. A later release stays at two steps by keeping FROM_MIN 2.7.1 (`--from` 2.7.1 and each published version after it);
-moving it is the owner's call. The release text says so: an update package for adapters on OCBM 2.7.1, once their install
-is final; adapters on 2.7.0 or older install v2.7.1 first; "Updates from 2.7.1 (FROM_MIN 2.7.1)".
+steps. A release after 3.0.0 stays at two steps by keeping FROM_MIN 2.7.1 (`--from` 2.7.1 and each published version after
+it); moving it is the owner's call. The 3.0.0 release text says so: an update package for adapters on OCBM 2.7.1, once
+their install is final; adapters on 2.7.0 or older install v2.7.1 first; "Updates from 2.7.1 (FROM_MIN 2.7.1)".
 
 `make_ocbm_update.sh` guards the case. A package whose FROM_MIN leaves published versions behind must have a published
 FROM_MIN (their first step), and each `--from` must be that release's own sums: the commit in the `VERSION` beside them
@@ -105,8 +105,8 @@ must have the release tag's tree. A bench build keeps the last published number 
 built from its sums would be refused by an adapter on the real 2.7.1 for any file those sums let it leave out.
 
 Peak free flash each route needs, in KB, the 384 KB spare included. Verified 1 Dec 2026 from the published sums, the
-published v2.7.1 package and the Mac's bench build of `6993910` (this branch's payload); the release build's `ROOM` gives
-its own figure.
+published v2.7.1 package and the Mac's bench build of `6993910` (this branch's payload); the 3.0.0 release build's `ROOM`
+gives its own figure.
 
 | Adapter on | One step: today's payload from it (about what the installer image needs as an update) | Step 1: the v2.7.1 package | Step 2: from 2.7.1 |
 |---|---|---|---|
@@ -119,29 +119,29 @@ its own figure.
 | 2.7.0 | 3,463 | 2,467 | 1,967 |
 | 2.7.1 | 1,967 | none | the one step |
 
-From 2.7.1 the release changes 14 files (btd, ocbmd, the new `ocbm-wpa_supplicant`, `retired.list` and ten scripts) and
+From 2.7.1, 3.0.0 changes 14 files (btd, ocbmd, the new `ocbm-wpa_supplicant`, `retired.list` and ten scripts) and
 leaves 11 as 2.7.1 had them (carplayd, iap2d, iap_role_switch and eight scripts). `final_kb` stays 3,950: it describes a
 final adapter, not a package, and it is under every reading above.
 
-**What an older adapter does with the release package.** Every published updater, 1.0.1 to 2.7.1 (six distinct
+**What an older adapter does with the 3.0.0 package.** Every published updater, 1.0.1 to 2.7.1 (six distinct
 `ocbm_update.sh`), checks FROM_MIN in the same place: after the package's sums, the product, chip, factory mode, install
 mode, a pending update and "newer than installed", and before it counts a file. It refuses with one line in
 `/etc/ocbm/update_result`, `refused <VERSION>: This package updates OCBM 2.7.1 or newer; the adapter runs <X>.`, which
 `MGMT_INFO` reports (`"update":"refused"`). Nothing is placed and nothing restarts; the lock and the unpacked copy in
 `/tmp` go. The same from Carlink over USB (no published version has the Wi-Fi link) and from a stick, where the package
 is then renamed `.refused` and `OCBM_RESULT.txt` says REFUSED with that line. Checked offline on 1 Dec against a dry build
-of the release package from `6993910`'s programs: each published version's own updater refuses it, and 2.7.1's, on the
+of the 3.0.0 package from `6993910`'s programs: each published version's own updater refuses it, and 2.7.1's, on the
 published 2.7.1 files, places it (14 files, ~1,583 KB plus the 384 KB spare). `tools/ocbm_update_test.sh` runs the same
 check against every published updater git has.
 
 **From a stick: two passes.** Every published dispatcher takes one package per start, and with two on the stick it
 refuses both, using neither ("There is more than one OCBM update package on the stick. Leave only the newest", which an
 adapter on 2.7.0 or older cannot take yet). So: v2.7.1's package and its `.sha256` alone, start the adapter; once its
-trial has committed (Carlink connected) and `OCBM_RESULT.txt` says UPDATED, the new package and its `.sha256` alone,
+trial has committed (Carlink connected) and `OCBM_RESULT.txt` says UPDATED, 3.0.0's package and its `.sha256` alone,
 start it again.
 
 **Carlink's part (the app's job, not the adapter's).** It pins both packages: v2.7.1's (FROM_MIN 1.0.1, `need_kb` 3,349)
-and the release's (FROM_MIN 2.7.1). An adapter on 2.7.1 or newer is offered the release, in one step. One on 2.7.0 or older
+and v3.0.0's (FROM_MIN 2.7.1). An adapter on 2.7.1 or newer is offered 3.0.0, in one step. One on 2.7.0 or older
 is offered 2.7.1 as "step 1 of 2", with its own confirm; step 2 is offered only after step 1 has committed
 (`MGMT_INFO` `"update":"committed"`, installed 2.7.1), with a confirm of its own, and never starts unasked. Each step's
 room is checked against the adapter's free flash as it is then.
@@ -149,10 +149,10 @@ room is checked against the adapter's free flash as it is then.
 **Bench packages** (the Mac's, never published): keep naming every published version older than the tree's (`--from`
 each; FROM_MIN 1.0.1). A bench package must land on units that run bench builds, labelled with the last published
 number, and an adapter refuses a package that leaves out a file it needs: "The package lacks /<file>, which this adapter
-needs: it updates from OCBM 2.7.1, and the adapter runs 2.7.1." A package from 2.7.1 alone leaves out every file the new
-version has as 2.7.1 had it, so a bench unit refuses it whenever its build changed one of those (today carplayd, iap2d,
+needs: it updates from OCBM 2.7.1, and the adapter runs 2.7.1." A package from 2.7.1 alone leaves out every file 3.0.0
+has as 2.7.1 had it, so a bench unit refuses it whenever its build changed one of those (today carplayd, iap2d,
 iap_role_switch, `ocbm_finish.sh`, `ocbm_restore.sh`, `ocbm_update.sh`, `phone_reset.sh`, `projection_up.sh`,
-`radio_detect.sh`, `run_ocbmd.sh`, `run_supervisor.sh`); a unit on the release's own payload takes it as "no files
+`radio_detect.sh`, `run_ocbmd.sh`, `run_supervisor.sh`); a unit on 3.0.0's own payload takes it as "no files
 changed". `/tmp/bench_update_any_version` passes the version check only. The wide package's one cost is its build-time
 `need_kb`, the 1.0.1 figure (3,917 at `6993910`), against `final_kb` 3,950: when it outgrows that, drop the 1.0.x
 `--from` (2.0.0's figure, 3,498) rather than raise `final_kb`. Before a release package goes onto a bench unit, check it

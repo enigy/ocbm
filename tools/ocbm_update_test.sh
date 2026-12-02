@@ -493,7 +493,7 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   # has none and was built at bd4a13c), refuses it at FROM_MIN before it counts a file: one line in update_result, nothing
   # else written, no restart. Without that history (a shallow clone) this tree's updater, 2.7.1's, stands in.
   echo "== $sh: a release package from 2.7.1 alone: every older published version refuses it, 2.7.1 takes it"
-  OLD_SAVE="$OLD"; NEW_SAVE="$NEW"; NEW="2.8.0 ocbm next"
+  OLD_SAVE="$OLD"; NEW_SAVE="$NEW"; NEW="3.0.0 ocbm next"
   for v in 1.0.1 1.0.2 1.0.3 1.0.4 1.0.5 1.0.6 2.0.0 2.5.0 2.6.0 2.6.1 2.6.5 2.7.0 2.7.1; do
     OLD="$v ocbm published"; d="$T/$sh-two-$v"; make_box "$d" final
     ref="v$v"; [ "$v" = 1.0.1 ] && ref=bd4a13c

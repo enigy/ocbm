@@ -15,10 +15,10 @@
 # oldest given; ocbm_update.sh refuses an older adapter rather than leave it half updated. The build
 # refuses when a published version (a v* or installer-* tag here) from FROM_MIN up has no --from.
 #
-# A RELEASE package updates in two steps (the owner's decision, 1 Dec 2026): the next release's package names 2.7.1's
+# A RELEASE package updates in two steps (the owner's decision, 1 Dec 2026): the 3.0.0 package names 2.7.1's
 # published sums alone (--from 2.7.1), so FROM_MIN is 2.7.1 and ROOM's need_kb is what a 2.7.1 adapter needs. An
-# adapter on 2.7.0 or older takes the published v2.7.1 package first, then this one, each a trial of its own. Keeping
-# 2.7.1 as FROM_MIN in later releases (--from 2.7.1 and each published version after it) keeps it at two steps;
+# adapter on 2.7.0 or older takes the published v2.7.1 package first, then 3.0.0's, each a trial of its own. Keeping
+# 2.7.1 as FROM_MIN in releases after 3.0.0 (--from 2.7.1 and each published version after it) keeps it at two steps;
 # moving it is the owner's call. A package whose FROM_MIN leaves published versions behind is their second step, so
 # the build refuses one whose FROM_MIN is not published (they would have no first step), and one given sums that are
 # not their release's own (the commit in the VERSION beside them must have the tag's tree): a bench build keeps the

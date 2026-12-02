@@ -153,16 +153,16 @@ size, plus 384 KB kept spare. Without that room it refuses and changes nothing. 
 updates fit; one that replaces `carplayd` (about 1.9 MB) needs final, and so far every release
 package has needed final.
 
-**Adapters older than 2.7.1 update in two steps.** From the release after 2.7.1, an update package
+**Adapters older than 2.7.1 update in two steps.** From OCBM 3.0.0, an update package
 updates from OCBM 2.7.1 only. An adapter on 2.7.0 or older first updates to 2.7.1, with the
-published v2.7.1 package, and then to the new release. Each step is an update of its own, with its
+published v2.7.1 package, and then to 3.0.0. Each step is an update of its own, with its
 own trial, and the second needs its room only after the first has finished and its old files are
-gone. Handed the new package first, an older adapter refuses it ("This package updates OCBM 2.7.1 or
+gone. Handed the 3.0.0 package first, an older adapter refuses it ("This package updates OCBM 2.7.1 or
 newer; the adapter runs 2.7.0.") and nothing changes. In Carlink the two steps come one at a time:
-2.7.1 as step 1 of 2, then the new release once 2.7.1 has passed its trial, each with its own
+2.7.1 as step 1 of 2, then 3.0.0 once 2.7.1 has passed its trial, each with its own
 confirm. The most free flash each step needs:
 
-| The adapter runs | Step 1: to 2.7.1 | Step 2: to the new release |
+| The adapter runs | Step 1: to 2.7.1 | Step 2: to 3.0.0 |
 | --- | --- | --- |
 | 1.0.1 to 1.0.4 | about 3,350 KB | about 1,970 KB |
 | 1.0.5 or 1.0.6 | about 3,310 KB | about 1,970 KB |
@@ -171,7 +171,7 @@ confirm. The most free flash each step needs:
 | 2.7.0 | about 2,470 KB | about 1,970 KB |
 | 2.7.1 | (none: one step) | about 1,970 KB |
 
-The step 2 figure is for this branch's programs; the new release's notes give its own. A
+The step 2 figure is for this branch's programs; the 3.0.0 release notes give its own. A
 finished adapter typically has about 4.2 to 4.7 MB free, so both steps fit; one still in its install
 trial (about 1.2 MB free) finishes its install first (in Carlink: Remove stock CarPlay).
 
@@ -191,7 +191,7 @@ left untouched until a later start.
 **Two steps from a stick are two passes.** The adapter takes one package per start, and with two
 packages on the stick it uses neither. Put the v2.7.1 package and its `.sha256` on the stick alone
 and start the adapter. Once it has run with Carlink (that ends the update's trial) and
-`OCBM_RESULT.txt` says UPDATED, put the new package and its `.sha256` on the stick in their place and
+`OCBM_RESULT.txt` says UPDATED, put the 3.0.0 package and its `.sha256` on the stick in their place and
 start the adapter again (turn the vehicle on, or unplug the adapter and plug it back in). A package
 the adapter refused is renamed `.refused`: copy it to the stick again for the next pass.
 
