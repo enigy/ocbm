@@ -363,8 +363,8 @@ fn listen(l: TcpListener, busy: Arc<AtomicBool>, stop: Arc<AtomicBool>, ts: Arc<
     }
 }
 
-/// The set-up window may open at this start: not switched off by the owner (/etc/ocbm/wifi_setup_off) or the bench
-/// (box_common::bench_switch("wifi_setup_off")), and the adapter never used ([`used_because`]).
+/// The set-up window may open at this start: not switched off (/etc/ocbm/wifi_setup_off, which 3.0.0 writes at every
+/// start: ocbm_dispatch.sh setup_lock) or by the bench (box_common::bench_switch), and the adapter never used.
 pub fn wanted() -> bool {
     if std::path::Path::new("/etc/ocbm/wifi_setup_off").exists() {
         eprintln!("[ocbmd] setup: no set-up network (/etc/ocbm/wifi_setup_off)");
@@ -387,9 +387,9 @@ pub fn wanted() -> bool {
 
 /// The set-up network's history on flash (the review of 24 Nov, A: never on an adapter that has been used, which a
 /// stranger in range could otherwise provision). [`HOST_SEEN`]: a host's HELLO was taken here once, over USB or Wi-Fi
-/// (a set-up client's never is), written once. [`SETUP_ONCE`]: OCBM_WIFI_RESET's leave (ocbm_dispatch.sh, which also
-/// removes the link and HOST_SEEN): the next start may offer the set-up network whatever the history, and the leave
-/// goes once the network is up or a host's HELLO is taken.
+/// (a set-up client's never is), written once. [`SETUP_ONCE`]: a leave, since 3.0.0 written by hand on the bench (it
+/// was OCBM_WIFI_RESET's, which also removed HOST_SEEN): the next start may offer the set-up network whatever the
+/// history, and the leave goes once the network is up or a host's HELLO is taken.
 #[cfg(not(test))]
 const ROOT: &str = "";
 #[cfg(test)]

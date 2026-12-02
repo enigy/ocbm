@@ -474,11 +474,22 @@ first), `4`/`5` (fin-wait: the box shut first), `7` (a reset), then `unacked`, `
 line (`wifi: link N at uptime ...`). At an attach, and at the same host's return: `session: <why>: the session's
 metadata replayed (N B: nowPlaying x2, location, ...)` (or `... goes at the end of the record under way`, or `no
 metadata of the session's kept to replay`) and `projection mode -> host: 2 (live: ...)`.
-The set-up network (M3): off with `/tmp/bench_wifi_setup_off` or `/etc/ocbm/bench_wifi_setup_off` (the owner's
-`/etc/ocbm/wifi_setup_off` too); offered only on an adapter never used, so a bench adapter needs `OCBM_WIFI_RESET` on a
-stick first (it removes the link and `/etc/ocbm/host_seen` and leaves `/etc/ocbm/wifi_setup_once`, in any mode, an
-update's trial too); look for `[ocbmd] setup:` (its `no set-up network: <why>` names the trace) and
-`[radio_hal] set-up network` lines.
+The set-up network (M3): OFF since 3.0.0 (the release review's R1, 2 Dec 2026; docs/carplay/01_OCBM_PROTOCOL.md, "The
+Wi-Fi link"). Every OCBM start writes `/etc/ocbm/wifi_setup_off` before ocbmd starts (`[dispatch] the set-up network is
+off: /etc/ocbm/wifi_setup_off written`, once), ocbmd then offers nothing (`[ocbmd] setup: no set-up network
+(/etc/ocbm/wifi_setup_off)`), and `radio_hal.sh setup_ap_on` refuses at its gate, before any lock or radio, while that
+file is there, and where it is not unless the bench switch below reads `off` (`[radio_hal] ... setup_ap_on: refused:
+...`). **The bench's way back on, never offered to owners:** `echo off > /etc/ocbm/bench_wifi_setup_off` over the
+console, then a power cycle: each start then removes the lock (`[dispatch] [bench] the set-up network may be offered:
+...`), and setup_ap_on goes on (`[radio_hal] ... [bench] setup_ap_on: the set-up network allowed ...`). Removing the
+switch, or any other text in it, turns it off again from the next start; removing `/etc/ocbm/wifi_setup_off` alone lasts
+until the next start, and the gate refuses without the switch. (The same file read by round 4's rule for a switch off
+by default, as ocbmd reads it, also with `/tmp/bench_wifi_setup_off`: any text but `off` keeps ocbmd from offering it.)
+It is offered only on an adapter never used, with no link set up, at a start no host has spoken in yet, and
+`OCBM_WIFI_RESET` no longer makes a used adapter look unused (since 3.0.0 it removes the link alone, and a leave an
+earlier build wrote): on a bench adapter write the leave by hand, `echo reset > /etc/ocbm/wifi_setup_once` (ocbmd still
+honours it, and it goes once the set-up network is up or a host's HELLO is taken). Look for `[ocbmd] setup:` (its `no
+set-up network: <why>` names the trace) and `[radio_hal] set-up network` lines.
 Its set-up code (ADDENDUM 5): `[ocbmd] setup: set-up code on Bluetooth (armed btd N)` once the head unit's first record
 opens (`no armed btd yet`: Bluetooth not armed, so no code is shown), `set-up code off …` when the session ends; in
 `/tmp/wl.log` the armed btd's `[armed] set-up code: …` and `[armed] set-up code gone: …`; `/tmp/bt_setup_code` holds the

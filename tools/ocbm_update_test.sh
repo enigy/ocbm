@@ -160,6 +160,18 @@ EOF
   chmod 755 "$R/script/ocbm_boot.sh"
 }
 starts_done() { [ "$(grep -c '^start done' "$1/guards" 2>/dev/null)" -ge "$2" ]; }
+# The set-up network (M3), off in 3.0.0 (the release review's R1): radio_hal.sh's setup_ap_on, the real script with its
+# paths moved into the box (through a placeholder, so a scratch path under /tmp is never moved twice), asked as ocbmd
+# would; no_setup_network: refused at its gate, before any lock, nothing of a set-up network there (the second lock).
+setup_asked() {  # $1 shell, $2 dir
+  sed -e "s#/etc/ocbm#@B@/root/etc/ocbm#g; s#/tmp/#@B@/run/#g; s#/proc/#@B@/proc/#g; s#/sys/#@B@/sys/#g" \
+      -e "s#/script/#@B@/root/script/#g; s#@B@#$2#g" "$REPO/ccpa/rootfs/script/radio_hal.sh" > "$2/radio_hal.setup.sh"
+  "$1" "$2/radio_hal.setup.sh" setup_ap_on > "$2/setup.out" 2>&1; echo $? > "$2/setup.rc"
+}
+no_setup_network() {  # $1 dir
+  [ "$(cat "$1/setup.rc")" = 1 ] && grep -qF "setup_ap_on: refused: the set-up network is off ($1/root/etc/ocbm/wifi_setup_off)" "$1/setup.out" \
+    && [ ! -e "$1/run/.radio_lock_wlan" ] && [ ! -e "$1/run/.radio_setup_ap" ] && [ ! -e "$1/run/hostapd_setup.conf" ]
+}
 
 . "$HERE/test_shells.sh"
 for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
@@ -262,12 +274,13 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check 'waitfor "is_old \"$d\" && [ -e \"$d/rebooted\" ]" 8' "heard and never answered: the old version back, and a restart"
   check 'result_is "$d" "rolled_back $NEW: ocbmd heard the host for 460 s and never answered it (kept $OLD)"' \
     "update_result names both versions and why"
-  # OCBM_WIFI_RESET in a final adapter's update trial, which runs no stick update: the reset is done all the same.
+  # OCBM_WIFI_RESET in a final adapter's update trial, which runs no stick update: the reset is done all the same. Since
+  # 3.0.0 it removes the link alone (the release review's R1): the record that a host used the adapter stays, no leave.
   d="$T/$sh-wreset"; make_box "$d" final; make_pkg "$d/run/ocbm-update.tgz" ""
   update "$sh" "$d"; restart "$d"; echo x > "$d/root/etc/ocbm/wifi_link"; echo x > "$d/root/etc/ocbm/host_seen"
   touch "$d/stick/OCBM_WIFI_RESET"; echo "/dev/sda1 $d/stick vfat rw 0 0" > "$d/proc/mounts"; boot "$sh" "$d"
-  check 'waitfor "[ -e $d/stick/OCBM_WIFI_RESET.txt ]" 5 && [ ! -e "$d/root/etc/ocbm/wifi_link" ] && [ ! -e "$d/root/etc/ocbm/host_seen" ] && [ -e "$d/root/etc/ocbm/wifi_setup_once" ]' \
-    "OCBM_WIFI_RESET during a final adapter's update trial: the link and the record go, the leave is left"
+  check 'waitfor "[ -e $d/stick/OCBM_WIFI_RESET.txt ]" 5 && [ ! -e "$d/root/etc/ocbm/wifi_link" ] && [ -e "$d/root/etc/ocbm/host_seen" ] && [ ! -e "$d/root/etc/ocbm/wifi_setup_once" ] && [ -e "$d/root/etc/ocbm/wifi_setup_off" ]' \
+    "OCBM_WIFI_RESET during a final adapter's update trial: the link goes; the record stays, no leave, the lock stays"
   check 'grep -qx placed "$d/root/etc/ocbm/update_pending" && [ ! -e "$d/rebooted" ]' "  and the trial stays open for its host"
   d="$T/$sh-heard"; make_box "$d" final; make_pkg "$d/run/ocbm-update.tgz" dispatch
   update "$sh" "$d"; restart "$d"; boot "$sh" "$d" ANSWER_SECS=3
@@ -524,6 +537,34 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   update "$sh" "$d"; rc=$?
   check '[ $rc = 0 ] && grep -qx placed "$d/root/etc/ocbm/update_pending" && [ "$(content "$d" usr/sbin/ocbmd)" = new-ocbmd ]' \
     "a bench unit labelled 2.7.1 whose ocbmd differs, which the release changes too: takes it"
+  OLD="$OLD_SAVE"; NEW="$NEW_SAVE"
+
+  # The set-up network's lock across the update from 2.7.1 (the release review's R1): 2.7.1's dispatcher writes none,
+  # and the update's first trial start, under the dispatcher the update placed, writes it before ocbm_boot.sh starts ocbmd.
+  # 2.7.1's own dispatcher where git has it (its tag); without that history this tree's, its lock taken out, stands in.
+  echo "== $sh: an update from 2.7.1: its first trial start writes the set-up network's lock"
+  OLD_SAVE="$OLD"; NEW_SAVE="$NEW"; OLD="2.7.1 ocbm published"; NEW="3.0.0 ocbm next"
+  d="$T/$sh-lock271"; make_box "$d" final; who="this tree's, its lock taken out"
+  if git -C "$REPO" show "v2.7.1:ccpa/installer/ocbm_dispatch.sh" > "$d/dispatch271.sh" 2>/dev/null && [ -s "$d/dispatch271.sh" ]; then
+    who="2.7.1's own"
+  else
+    grep -v '^setup_lock' "$INST/ocbm_dispatch.sh" > "$d/dispatch271.sh"
+  fi
+  cp "$d/dispatch271.sh" "$d/root/script/start_main_service.sh"; chmod 755 "$d/root/script/start_main_service.sh"
+  stand_in "$d/root/script/ocbm_boot.sh" "$d/m.boot" "[ -e '$d/root/etc/ocbm/wifi_setup_off' ] && echo setup_off=there >> '$d/m.boot'; exit 0"
+  boot "$sh" "$d"
+  check 'waitfor "[ -e $d/m.boot ]" 5 && [ ! -e "$d/root/etc/ocbm/wifi_setup_off" ] && ! grep -q "^setup_lock" "$d/dispatch271.sh"' \
+    "a start under 2.7.1 ($who dispatcher): no lock"
+  restart "$d"; make_pkg "$d/run/ocbm-update.tgz" dispatch 2.7.1; update "$sh" "$d"; rc=$?
+  check '[ $rc = 0 ] && grep -qx placed "$d/root/etc/ocbm/update_pending" && [ ! -e "$d/root/etc/ocbm/wifi_setup_off" ]' \
+    "  the update placed, the new start script last: still no lock"
+  restart "$d"; boot "$sh" "$d"
+  check 'waitfor "grep -q \"self-test passed; the update is kept once\" $d/run/box.log" 5 && [ -e "$d/root/etc/ocbm/wifi_setup_off" ] && grep -qx setup_off=there "$d/m.boot"' \
+    "  the update's first trial start writes the lock before ocbm_boot.sh starts ocbmd"
+  setup_asked "$sh" "$d"
+  check 'no_setup_network "$d"' "  and setup_ap_on, asked as ocbmd would, refuses at its gate: no set-up network"
+  touch "$d/run/ocbmd_answered"
+  check 'waitfor "is_new \"$d\"" 8 && [ -e "$d/root/etc/ocbm/wifi_setup_off" ]' "  answered: the update kept, and the lock with it"
   OLD="$OLD_SAVE"; NEW="$NEW_SAVE"
 
   # Offline, from a USB stick (Scott, 3 Nov): no internet on the head unit and no computer.

@@ -100,7 +100,8 @@ etc/ocbm/wifi_setup_off etc/ocbm/wifi_setup_once"
 # guard kept the off flag, and an install after the go-back started with the preload off (the Mac, 13 Nov). The radio
 # order's switch and its guard's state the same (20 Nov). The kept descriptor (/etc/ocbm/kept_radio_caps) goes with
 # /etc/ocbm, its name outside is_radio(). The Wi-Fi link's keeper, its DHCP hook and its state in /etc/ocbm (the link key
-# and the hotspot's WPA key: 24 Nov 2026) are OCBM's too, and *wifi* to the guard: named here, so they go with OCBM.
+# and the hotspot's WPA key: 24 Nov 2026) are OCBM's too, and *wifi* to the guard: named here, so they go with OCBM; so
+# do the set-up network's lock and leave (OCBM's first start after an install writes the lock again, 2 Dec 2026).
 OCBM_STATE="etc/carplay"                          # OCBM's Bluetooth bond store, written while it runs
 BT_FLAG="etc/.custom_bluetooth_name"              # the seam's Bluetooth name flag (ocbm_bt_flag)
 

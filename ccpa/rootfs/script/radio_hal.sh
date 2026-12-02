@@ -965,6 +965,26 @@ SETUP_MARK=/tmp/.radio_setup_ap
 SETUP_HAPD=/tmp/hostapd_setup.conf
 SETUP_DHCP=/tmp/udhcpd_setup.conf
 setup_dhcp_pids() { ps 2>/dev/null | grep -v grep | grep "udhcpd .*udhcpd_setup.conf" | awk '{print $1}'; }
+# THE SECOND LOCK (2 Dec 2026, the release review's R1). OCBM 3.0.0 ships the set-up network off: it gave the Wi-Fi link
+# to whoever reached a never-used adapter first, over an exchange nothing authenticates, and that link then had the
+# console, file pushes and updates. The dispatcher writes /etc/ocbm/wifi_setup_off at every start (ocbm_dispatch.sh
+# setup_lock) and ocbmd then asks for nothing (setup.rs wanted()). setup_ap_on refuses, before it takes a lock or
+# touches the radio, while that file is there, and where it is not unless the bench switch
+# /etc/ocbm/bench_wifi_setup_off reads "off" (the developer's way back on, docs/ops/02_TESTING.md; nothing in a release
+# writes it): a start that could not write the file (a full flash), or a unit with no /etc/ocbm, raises none either.
+SETUP_OFF=/etc/ocbm/wifi_setup_off
+SETUP_BENCH=/etc/ocbm/bench_wifi_setup_off
+setup_allowed() {
+  _sa=""; [ -e "$SETUP_BENCH" ] && read -r _sa 2>/dev/null <"$SETUP_BENCH"
+  if [ -e "$SETUP_OFF" ]; then
+    log "setup_ap_on: refused: the set-up network is off ($SETUP_OFF)"; return 1
+  elif [ "$_sa" != off ]; then
+    log "setup_ap_on: refused: the set-up network is off in this release (no $SETUP_OFF, and $SETUP_BENCH does not read off)"
+    return 1
+  fi
+  log "[bench] setup_ap_on: the set-up network allowed ($SETUP_BENCH reads off, no $SETUP_OFF)"
+  return 0
+}
 do_setup_ap_on() {
   rm -f "$SETUP_MARK"
   ap_running && { log "setup_ap_on: an AP is running - no set-up network"; return 1; }
@@ -2297,8 +2317,8 @@ case "$VERB" in
   wifi_scan)   exec 3>&1 >>"$BOXLOG" 2>&1; do_wifi_scan "${2:-}" "${3:-}"; _r=$?; lock_is_mine wlan && lock_drop wlan
                [ -n "${_wfd:-}" ] && scan_forced_said
                case $_r in 0) ;; 3) echo none >&3 ;; 4) echo busy >&3 ;; 5) echo busy_ap >&3 ;; *) echo failed >&3 ;; esac; exit $_r ;;
-  # M3's set-up network (ocbmd src/setup.rs), under the wlan lock like the CarPlay AP.
-  setup_ap_on)  lock_take wlan || exit 1; do_setup_ap_on;  _r=$?; lock_drop wlan; exit $_r ;;
+  # M3's set-up network (ocbmd src/setup.rs), under the wlan lock like the CarPlay AP; off in 3.0.0 (setup_allowed).
+  setup_ap_on)  setup_allowed || exit 1; lock_take wlan || exit 1; do_setup_ap_on;  _r=$?; lock_drop wlan; exit $_r ;;
   setup_ap_off) lock_take wlan || exit 1; do_setup_ap_off; _r=$?; lock_drop wlan; exit $_r ;;
   # Both locks, wlan first (the supervisor's own order, one at a time, so no deadlock): bt_on loads
   # the WLAN driver, which an app-driven wifi_ap_on arriving mid-preload must not race. Each lock may have gone

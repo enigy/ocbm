@@ -116,7 +116,8 @@ rm -f "$S/radio_together_off" "$S/.radio_together_inflight" "$S/.radio_together_
   "$S/radio_handover_off"
 rm -f "$EO/boot_attempts"
 # The Wi-Fi link (24 Nov 2026): its link key and the hotspot's WPA key (the hash IS the key) must not stay on a stock
-# unit, whose rcS starts a passwordless telnetd on its AP; its session config, channel and addresses go with them.
+# unit, whose rcS starts a passwordless telnetd on its AP; its session config, channel and addresses go with them, and
+# the set-up network's lock and leave (stock reads neither; OCBM's first start after an install writes the lock again).
 rm -f "$EO/wifi_link" "$EO/wifi_link.tmp" "$EO/wifi_link_channel" "$EO/wifi_link_bssid" "$EO/wifi_link_sta" \
   "$EO/wifi_session.yaml" "$EO/wifi_selfstart_off" "$EO/wifi_setup_off" "$EO/wifi_setup_once"; sync
 log "on stock from the next start"

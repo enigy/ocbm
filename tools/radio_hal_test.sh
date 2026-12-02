@@ -5,7 +5,8 @@
 # guard, a host's bring-up before, during and after the boot preload, the handover to a waiting host (R3-5: off by
 # default, nothing of it running then; asked for by the owner's or the bench's file), the preload's wait for the stock
 # GPIO set-up, the driver tarball unpacked once, and the boot line. Since 29 Nov 2026: a hostapd known by its own name
-# beside the station keeper's `pidof hostapd`, each AP bring-up's outcome in the box log, and the AP's rescue.
+# beside the station keeper's `pidof hostapd`, each AP bring-up's outcome in the box log, and the AP's rescue. Since
+# 2 Dec 2026: setup_ap_on's lock (the set-up network off in 3.0.0) and its bench switch.
 #
 # radio_hal.sh and radio_detect.sh run as the adapter runs them, each verb a process of its own, from copies whose
 # absolute paths are moved into a scratch root (as tools/radio_detect_test.sh does). The hardware is stood in for:
@@ -1335,11 +1336,38 @@ case_linkgone() {
   hal wifi_ap_off
 }
 
+case_setuplock() {
+  # ---- 2 Dec 2026, the release review's R1: the set-up network (M3) off in 3.0.0, and setup_ap_on its second lock ----
+  # The dispatcher writes /etc/ocbm/wifi_setup_off at every start (tools/ocbm_stageb_test.sh); ocbmd then asks for
+  # nothing. The verb, as ocbmd runs it, refuses at its gate before any lock or radio while that file is there, and
+  # where it is not unless the bench switch reads "off"; with that switch it goes on into the bring-up, as before 3.0.0.
+  echo "== $SH: setup_ap_on's lock (the set-up network off in 3.0.0)"
+  unit
+  hal setup_ap_on
+  check '[ "$(rc setup_ap_on)" = 1 ] && said setup_ap_on "setup_ap_on: refused: the set-up network is off in this release (no $R/etc/ocbm/wifi_setup_off" && [ ! -s "$R/calls" ] && [ ! -e "$R/tmp/.radio_lock_wlan" ]' \
+    "no lock on flash and no bench switch (a start that could not write it): refused before any lock, nothing loaded"
+  echo "no set-up network" > "$R/etc/ocbm/wifi_setup_off"; hal setup_ap_on
+  check '[ "$(rc setup_ap_on)" = 1 ] && said setup_ap_on "setup_ap_on: refused: the set-up network is off ($R/etc/ocbm/wifi_setup_off)" && [ ! -s "$R/calls" ] && [ ! -e "$R/tmp/.radio_lock_wlan" ] && [ ! -e "$R/tmp/.radio_setup_ap" ] && [ ! -e "$R/tmp/hostapd_setup.conf" ]' \
+    "the lock there, as every start leaves it: refused, nothing loaded, no set-up AP"
+  echo off > "$R/etc/ocbm/bench_wifi_setup_off"; hal setup_ap_on
+  check '[ "$(rc setup_ap_on)" = 1 ] && said setup_ap_on "refused: the set-up network is off ($R/etc/ocbm/wifi_setup_off)" && [ ! -s "$R/calls" ]' \
+    "  the bench switch with the lock still there: refused (the next start removes the lock, not the verb)"
+  rm -f "$R/etc/ocbm/wifi_setup_off"; hal setup_ap_on
+  check 'said setup_ap_on "[bench] setup_ap_on: the set-up network allowed" && ! said setup_ap_on refused && called "insmod moal"' \
+    "the bench switch reading off, no lock: setup_ap_on goes on into the bring-up (the driver loaded), as before 3.0.0"
+  hal setup_ap_off; echo on > "$R/etc/ocbm/bench_wifi_setup_off"; reboot_unit; hal setup_ap_on
+  check '[ "$(rc setup_ap_on)" = 1 ] && said setup_ap_on "refused: the set-up network is off in this release" && [ ! -s "$R/calls" ]' \
+    "  any other text in the switch (here on): refused"
+  rm -rf "$R/etc/ocbm"; hal setup_ap_on
+  check '[ "$(rc setup_ap_on)" = 1 ] && said setup_ap_on "refused" && [ ! -s "$R/calls" ]' \
+    "no /etc/ocbm at all (not a one-file install, nowhere to write the lock): refused"
+}
+
 . "$HERE/test_shells.sh"
 for SH in ${SHELLS:-$(distinct_shells sh dash)}; do
   command -v "$SH" >/dev/null 2>&1 || { echo "== $SH: not installed, skipped"; continue; }
   R="$T/$(basename "$SH").root"
-  for c in ${RH_ONLY:-kept order switches fallback host handover review gpio line unpack locks boot round4 fwpush follow apword rescue linkgone}; do "case_$c"; done
+  for c in ${RH_ONLY:-kept order switches fallback host handover review gpio line unpack locks boot round4 fwpush follow apword rescue linkgone setuplock}; do "case_$c"; done
   reap
 done
 [ "$fails" -eq 0 ] && echo "radio_hal_test: all passed ($passes checks)" || { echo "radio_hal_test: $fails failed"; exit 1; }
