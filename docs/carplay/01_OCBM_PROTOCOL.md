@@ -741,7 +741,11 @@ client, the set-up network up until that session ends), at a USB host's first fr
 and writes, its `CT_HELLO` or its frames that keep coming, as above: a heartbeat or a `CT_STOP` alone ends nothing), or
 after 5 sessions in it that showed a code and set nothing up (then until the next power-up). `OCBM_WIFI_RESET` on a
 stick is the one way a used adapter offers it again: it removes the link and the `host_seen` record and leaves
-`/etc/ocbm/wifi_setup_once` for the next start.
+`/etc/ocbm/wifi_setup_once` for the next start. On the NXP IW416, the radio OCBM ships on, it cannot work today: the
+set-up network runs on 2.4 GHz channel 6 with no link set up, so without the energy-detect fix (above), and that radio
+then sends nothing at 2.4 GHz, not a beacon (docs/wireless/01_BT_AND_RADIO.md, "The IW416's 2.4 GHz energy detect"; M3
+itself never benched). Such an adapter's first set-up goes over USB. Carlink's Settings still offer "Set up over the
+adapter's Wi-Fi" with no session (the owner's call); its README says the first set-up needs USB.
 
 The set-up code (ADDENDUM 5 of the hand-off plan, 24 Nov 2026; not benched): 4 decimal digits, zero-padded, of the first
 4 bytes of SHA-256(`"OCBS v1 code"` | host_pub | box_pub) read as a big-endian u32, modulo 10000

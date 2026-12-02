@@ -838,7 +838,10 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   Carlink's next link, the AP's move once no phone's CarPlay session uses it, and a change made over USB (kept only once
   Carlink links over Wi-Fi in the time, a USB holder keeping Wi-Fi hosts out); (5) M2's self-started session: the
   phone's audio goes nowhere while no host is attached (60 s / 180 s holds); (6) M3 (the set-up network) is built, not
-  benched: whether the stock hostapd takes `ap_isolate=1` (it refuses an unknown key, and then no set-up network is
+  benched, and cannot work on the IW416 today: with no link it runs without the 2.4 GHz fix, silent at 2.4 GHz ((3)
+  above), so a first set-up there needs USB, while Carlink's Settings still offer "Set up over the adapter's Wi-Fi" with
+  no session (the owner's call; Carlink's README says the first set-up needs USB). Also open: whether the stock hostapd
+  takes `ap_isolate=1` (it refuses an unknown key, and then no set-up network is
   offered), and what the set-up AP raised 20 s into a boot with no host yet costs a head unit that connects later; its
   set-up code (24 Nov, ADDENDUM 5) is built, not benched: UNMEASURED whether a phone's Bluetooth list (and the car's)
   shows the adapter's changed name `CarLink code NNNN` in reasonable time, and whether it lists a controller in inquiry
