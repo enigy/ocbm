@@ -61,7 +61,8 @@ authors' software under its own licence, which this dedication does not and cann
   and dev dependencies not). `tools/rust_notice.py --check`, in `tools/run_tests.sh` and CI, needs
   `Cargo.lock` alone and fails when it gives the programs a crate or version the notice does not name:
   write the notice again then;
-- each release from 3.0.0 on attaches it as `NOTICE.rust`;
+- every installer image from 3.0.0 on carries the same file as `tmp/ocbm/NOTICE.rust` (not placed on
+  the adapter's flash), and each release from 3.0.0 on attaches it as `NOTICE.rust`;
 - it does not cover `iap2d` and `iap_role_switch`, which OCBM carries as 2.0.0's builds, made with
   another toolchain (`iap2d`'s `.comment` names rustc 1.101.0-nightly (1c3a65069 2026-11-02) and clang
   21.1.0, `iap_role_switch`'s clang 21.1.0; zig 0.17.0's is 22.1.8): the crates and runtime in those

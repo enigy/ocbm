@@ -53,6 +53,13 @@ check 'grep -qF "musl as a whole is licensed under the following standard MIT li
   "  which holds musl's COPYRIGHT whole: its copyright line, the MIT licence and its other notices"
 check '! BIN_DIR="$T/bin" IRS_BIN="$T/irs" INSTALLER_DIR="$T/inst" MUSL_NOTICE="$T/no_such_notice" bash "$HERE/make_ocbm_installer.sh" "$T/out4" >/dev/null 2>&1' \
   "  the builder refuses an image without musl's notice"
+# The Rust programs' notice (2 Dec 2026): the crates, the standard library and zig's runtime in ocbmd, btd and carplayd.
+check 'cmp -s "$REPO/ccpa/rust/rust.NOTICE" "$T/img/tmp/ocbm/NOTICE.rust"' "the image carries the Rust programs' notice verbatim"
+rn="$REPO/ccpa/rust/rust.NOTICE"
+check 'grep -qx "1. Crates from crates.io in the programs" "$rn" && grep -qx "3. The Rust standard library" "$rn" && grep -qx "5. zig'"'"'s runtime" "$rn" && grep -qx "8. Licence texts" "$rn" && grep -qF "Redistributions in binary form must reproduce the above copyright" "$rn" && grep -qx "=== end of \[T1\] ===" "$rn"' \
+  "  which names the crates, the standard library and zig's runtime, and holds their texts (BSD-3-Clause's among them)"
+check '! BIN_DIR="$T/bin" IRS_BIN="$T/irs" INSTALLER_DIR="$T/inst" RUST_NOTICE="$T/no_such_notice" bash "$HERE/make_ocbm_installer.sh" "$T/out5" >/dev/null 2>&1' \
+  "  the builder refuses an image without the Rust programs' notice"
 check '[ ! -e "$T/img/tmp/ocbm/NOTICE.wpa_supplicant" ] && [ ! -e "$T/img/tmp/ocbm/NOTICE.libnl" ]' \
   "  with no supplicant in it, no supplicant notice"
 if grep -q '^# OCBM_STAGE_C_PLACEHOLDER' "$REPO/ccpa/installer/ocbm_finish.sh"; then

@@ -83,7 +83,8 @@ carries it. The installer image carries it beside the payload as `NOTICE.musl` (
 `carplayd`: the crates from crates.io they link, the code two procedural macros generate, the Rust standard library,
 LLVM's libunwind and zig's runtime, with each one's licence texts byte for byte. `../tools/rust_notice.py` writes it;
 its `--check` fails when Cargo.lock gives the programs a crate the notice does not name. It does not cover `iap2d` and
-`iap_role_switch`, 2.0.0's builds. Each release attaches it as `NOTICE.rust` ([`../NOTICE.md`](../NOTICE.md)).
+`iap_role_switch`, 2.0.0's builds. The installer image carries it beside the payload as `NOTICE.rust`, and each
+release attaches it ([`../NOTICE.md`](../NOTICE.md)).
 
 See [`../docs/carplay/01_OCBM_PROTOCOL.md`](../docs/carplay/01_OCBM_PROTOCOL.md) and [`../docs/ops/04_OPEN_ITEMS.md`](../docs/ops/04_OPEN_ITEMS.md).
 Build: **`./build.sh`** from the repo root. Do not invoke `cargo zigbuild` bare — Homebrew's `rustc`
