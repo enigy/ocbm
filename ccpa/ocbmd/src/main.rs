@@ -4210,6 +4210,12 @@ impl Daemon {
                         self.wifi.back = Some(Instant::now());
                         self.wifi.back_stopped = true;
                     }
+                    // The hotspot mode's fallback (btd's link_fallback.rs): a host that ends its session (Reset
+                    // connection, Close app, the display off) asks for the hotspot link again. Its flag goes and a
+                    // keeper starts; the AP follows the station from its next start, never in the middle of a session.
+                    if wifi::fallback_clear(&self.wifi.keeper, "a host's CT_STOP") {
+                        wifi::keeper_ensure(self.wifi.keeper.clone());
+                    }
                 } else if pl.first() == Some(&p::CT_RADIO) {
                     // App-commanded mid-session radio kill switch (docs/carplay/04_CAPABILITIES_AND_CONFIG.md radio gating). Actuation
                     // rides the proven flag-file→supervisor pattern (see /tmp/wireless_restart): the
@@ -4700,6 +4706,18 @@ impl Daemon {
         if !self.wifi.kw.due(now, hotspot) {
             return;
         }
+        // btd's fallback (its link_fallback.rs): the hotspot link given up for this boot. No keeper is started until a
+        // host's CT_STOP or a new link set-up removes the flag; one still running stops itself at its next pass.
+        if wifi::fallback_on(&self.wifi.keeper) {
+            if self.wifi.kw.parked_at(now) {
+                eprintln!(
+                    "[ocbmd] wifi: the hotspot link is given up for this boot (btd's fallback: a phone did not join the AP \
+                     on the link's channel): no station keeper until a host's CT_STOP or a new link set-up"
+                );
+            }
+            return;
+        }
+        self.wifi.kw.parked = false;
         let running = matches!(wifi::keeper_at(&self.wifi.keeper), wifi::Keeper::Running(_));
         if !running && !std::path::Path::new(&self.wifi.keeper.script).exists() {
             eprintln!("[ocbmd] wifi: no {}: no station keeper on this adapter", self.wifi.keeper.script);
@@ -4719,6 +4737,9 @@ impl Daemon {
     /// band change on trial starts its wifi::BAND_TRIAL now (a band that moved again starts it afresh); the band before
     /// asked again, the hotspot mode set up, or the link removed, ends it.
     fn wifi_apply(&mut self, came: Option<Via>, before: Option<wifi::LinkConf>, now: Instant, direct_io: bool) {
+        // A new link set-up asks for the link again: btd's fallback for this boot is over (as at a host's CT_STOP).
+        let unparked = wifi::fallback_clear(&self.wifi.keeper, "a new link set-up");
+        let mut keeper_restarted = false;
         let conf = wifi::read_link_conf(wifi::LINK_FILE);
         let key_changed = before.as_ref().map(|c| &c.key) != conf.as_ref().map(|c| &c.key);
         let hotspot_changed = before.as_ref().map(|c| (&c.ssid, &c.psk)) != conf.as_ref().map(|c| (&c.ssid, &c.psk));
@@ -4795,11 +4816,18 @@ impl Daemon {
                 // restart starts one for the link as stored when it runs, so set-ups in quick succession end on the last.
                 if hotspot_changed && (had_hotspot || !c.ssid.is_empty()) {
                     wifi::keeper_restart(self.wifi.keeper.clone());
+                    keeper_restarted = true;
                 }
             }
         }
         if conf.is_none() && had_hotspot {
             wifi::keeper_restart(self.wifi.keeper.clone());
+            keeper_restarted = true;
+        }
+        // The same hotspot set up again after btd's fallback: no restart above, so a keeper for it now (none for no
+        // hotspot or mode ap: keeper_ensure looks at the link as stored).
+        if unparked && !keeper_restarted {
+            wifi::keeper_ensure(self.wifi.keeper.clone());
         }
         // The band's trial, where this start takes Wi-Fi hosts (a USB-only start on a serializing driver takes none: its
         // next start gives the trial its whole time, wifi::Side::resume_trial).
@@ -8693,6 +8721,61 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         assert!(wifi::keepers_running(&k).is_empty() && wifi::keeper_at(&k) == wifi::Keeper::None, "mode ap: no keeper\n{}", log());
         wifi::keeper_scratch_end(&k);
+    }
+
+    /// The hotspot mode's fallback (2 Dec 2026, btd's link_fallback.rs): with the link given up for this boot the
+    /// daemon's watch starts no keeper (said once); a host's CT_STOP asks for the link again: the flag goes and a keeper
+    /// starts. The keeper's own script, in a scratch root.
+    #[test]
+    fn no_keeper_while_the_link_is_given_up_and_a_hosts_ct_stop_asks_for_it_again() {
+        let wait = |cond: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end && !cond() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            cond()
+        };
+        let mut d = td();
+        let k = wifi::keeper_scratch("parked", "Example Hotspot", "0.2");
+        d.wifi.keeper = k.clone();
+        d.wifi.conf = Some(wifi::LinkConf::on_hotspot(ocbm_link::LinkKey([0x4b; 32]), "Example Hotspot", &"cd".repeat(32)));
+        let log = || std::fs::read_to_string(&k.log).unwrap_or_default();
+        std::fs::write(&k.fallback, "channel=6 after=35\n").unwrap();
+        let t0 = Instant::now();
+        d.keeper_tick(t0);
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST);
+        assert!(d.wifi.kw.parked, "the first look: parked");
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST + wifi::KEEPER_LOOK);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(wifi::keepers_running(&k).is_empty() && wifi::keeper_at(&k) == wifi::Keeper::None, "no keeper\n{}", log());
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(!wifi::fallback_on(&k), "a host's CT_STOP removes the flag");
+        assert!(wait(&|| matches!(wifi::keeper_at(&k), wifi::Keeper::Running(_))), "a keeper again:\n{}", log());
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST + wifi::KEEPER_LOOK * 2);
+        assert!(!d.wifi.kw.parked, "the watch as before");
+        wifi::keeper_scratch_end(&k);
+    }
+
+    /// A new link set-up asks for the link again (2 Dec 2026): applying it removes btd's fallback flag; stored and not
+    /// yet applied, the flag stands.
+    #[test]
+    fn a_new_link_set_up_ends_the_links_fallback() {
+        let _l = wifi_file_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let r = format!("/tmp/ocbmd_selftest_fallback_{}", std::process::id());
+        std::fs::create_dir_all(&r).unwrap();
+        let mut d = td();
+        d.wifi.keeper = wifi::KeeperAt { fallback: format!("{r}/wifi_link_fallback"), ..wifi::KeeperAt::adapter() };
+        std::fs::write(&d.wifi.keeper.fallback, "channel=6 after=35\n").unwrap();
+        d.handle_mgmt(&v1(0x74, "net", &"cd".repeat(32)));
+        assert!(wifi::fallback_on(&d.wifi.keeper), "stored, not applied yet: the link still given up");
+        let (at, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at, false);
+        assert!(!wifi::fallback_on(&d.wifi.keeper), "applied: the link asked for again");
+        d.wifi.stop();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+        let _ = std::fs::remove_dir_all(&r);
     }
 
     /// Hotspot -> ap is a mode change, not a band change: the AP restarts on the band, no trial (the head unit joins the

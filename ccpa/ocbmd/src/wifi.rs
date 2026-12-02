@@ -92,6 +92,13 @@ const KEEPER: &str = "/tmp/ocbmd_selftest_no_such_wifi_sta.sh";
 const KEEPER_LOCK: &str = "/tmp/.wifi_sta_lock";
 #[cfg(test)]
 const KEEPER_LOCK: &str = "/tmp/ocbmd_selftest_no_such_wifi_sta_lock";
+/// The hotspot mode's fallback (2 Dec 2026, `box_common::flags::WIFI_LINK_FALLBACK`): btd's word that the hotspot link
+/// is given up for this boot, a phone handed the AP on the link's channel not having joined it in time. While it is
+/// there no keeper is started ([`fallback_on`]); a host's CT_STOP and a new link set-up remove it ([`fallback_clear`]).
+#[cfg(not(test))]
+const LINK_FALLBACK: &str = box_common::flags::WIFI_LINK_FALLBACK;
+#[cfg(test)]
+const LINK_FALLBACK: &str = "/tmp/ocbmd_selftest_no_such_wifi_link_fallback";
 /// The AP's configuration, for its channel: [`AP_SESSION_CONF`] while the AP runs from it, else this flash file.
 pub const HOSTAPD_CONF: &str = "/etc/hostapd.conf";
 /// The configuration the AP runs from where it followed the station's channel (the hotspot mode, radio_ap_up.sh
@@ -471,6 +478,8 @@ pub struct KeeperAt {
     pub log: String,
     pub run: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// btd's fallback flag ([`LINK_FALLBACK`]).
+    pub fallback: String,
 }
 
 impl KeeperAt {
@@ -484,7 +493,28 @@ impl KeeperAt {
             log: "/tmp/box.log".into(),
             run: vec!["setsid".into(), "sh".into()],
             env: Vec::new(),
+            fallback: LINK_FALLBACK.into(),
         }
+    }
+}
+
+/// Whether the hotspot link is given up for this boot: btd's fallback flag there (`k.fallback`). One stat, no read.
+pub fn fallback_on(k: &KeeperAt) -> bool {
+    std::path::Path::new(&k.fallback).exists()
+}
+
+/// btd's fallback flag removed (`why`: a host's CT_STOP, a new link set-up), said when there was one: true then. The
+/// link file is untouched; a keeper may start again, and the AP follows the station again from its next start.
+pub fn fallback_clear(k: &KeeperAt, why: &str) -> bool {
+    match std::fs::remove_file(&k.fallback) {
+        Ok(()) => {
+            eprintln!(
+                "[ocbmd] wifi: the hotspot link's fallback for this boot is over ({why}): a station keeper may run again, \
+                 and the AP follows the station from its next start"
+            );
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -596,6 +626,10 @@ pub fn keeper_restart_now(k: &KeeperAt) -> Option<Duration> {
         eprintln!("[ocbmd] wifi: station keeper stopped; no hotspot to join");
         return stopped;
     }
+    if fallback_on(k) {
+        eprintln!("[ocbmd] wifi: station keeper stopped; the hotspot link is given up for this boot (btd's fallback): none started");
+        return stopped;
+    }
     keeper_start(k);
     stopped
 }
@@ -614,7 +648,7 @@ pub fn keeper_ensure(k: KeeperAt) {
 pub fn keeper_ensure_now(k: &KeeperAt) {
     let _turn = KEEPER_TURN.lock().unwrap_or_else(|e| e.into_inner());
     KEEPER_ASKED.store(false, Ordering::Release);
-    if !hotspot_in(&k.link) {
+    if !hotspot_in(&k.link) || fallback_on(k) {
         return;
     }
     match keeper_at(k) {
@@ -638,6 +672,8 @@ pub struct KeeperWatch {
     starts: u32,
     /// No keeper's script on this adapter: said once, never looked for again this start.
     pub off: bool,
+    /// The hotspot link given up for this boot (btd's fallback) at the last look: said once, no keeper started.
+    pub parked: bool,
 }
 
 pub const KEEPER_FIRST: Duration = Duration::from_secs(30);
@@ -665,6 +701,15 @@ impl KeeperWatch {
         self.starts = if running { 0 } else { self.starts.saturating_add(1) };
         let wait = if running { KEEPER_LOOK } else { (KEEPER_LOOK * (1u32 << self.starts.min(5))).min(KEEPER_LOOK_MAX) };
         self.next = Some(now + wait);
+    }
+
+    /// A look that found the link given up for this boot (btd's fallback): no keeper started, the next look in
+    /// [`KEEPER_LOOK`] (a keeper goes again within that once the flag goes), no back-off counted. True the first time
+    /// in a row: the caller says it.
+    pub fn parked_at(&mut self, now: Instant) -> bool {
+        self.next = Some(now + KEEPER_LOOK);
+        self.starts = 0;
+        !std::mem::replace(&mut self.parked, true)
     }
 }
 
@@ -1896,6 +1941,7 @@ pub fn keeper_scratch(name: &str, ssid: &str, tick: &str) -> KeeperAt {
         log: format!("{r}/tmp/box.log"),
         run: vec!["sh".into()],
         env: vec![("WIFI_STA_ROOT".into(), r.clone()), ("WIFI_STA_TICK".into(), tick.into())],
+        fallback: format!("{r}/tmp/wifi_link_fallback"),
     };
     keeper_scratch_link(&k, ssid);
     k
@@ -2746,6 +2792,48 @@ mod tests {
         assert!(w.due(at + KEEPER_LOOK, true), "one running again: 10 s");
         assert!(!w.due(at + KEEPER_LOOK, false), "no hotspot (none, mode ap, a set-up to apply): nothing");
         assert!(!w.due(at + KEEPER_LOOK * 2, true) && w.due(at + KEEPER_LOOK * 2 + KEEPER_FIRST, true), "a hotspot again: KEEPER_FIRST first");
+    }
+
+    /// The hotspot mode's fallback (2 Dec 2026, btd's link_fallback.rs) at the watch: a look that finds the link given
+    /// up starts nothing and says so once, looks again each KEEPER_LOOK with no back-off, and a look after the flag went
+    /// is as before (said again should the link be given up again).
+    #[test]
+    fn the_keeper_watch_parks_while_the_link_is_given_up_and_says_so_once() {
+        let mut w = KeeperWatch::default();
+        let t0 = Instant::now();
+        assert!(!w.due(t0, true));
+        let t = t0 + KEEPER_FIRST;
+        assert!(w.due(t, true) && w.parked_at(t), "the first look: parked, said");
+        assert!(!w.due(t + KEEPER_LOOK - Duration::from_millis(1), true) && w.due(t + KEEPER_LOOK, true), "each 10 s");
+        assert!(!w.parked_at(t + KEEPER_LOOK), "not said again");
+        w.parked = false; // keeper_tick: a look with no flag
+        w.seen(t + KEEPER_LOOK * 2, false);
+        assert!(w.due(t + KEEPER_LOOK * 4, true), "a start counted from 0: 20 s, no back-off from the parked looks");
+        assert!(w.parked_at(t + KEEPER_LOOK * 4), "given up again: said again");
+    }
+
+    /// The fallback's flag at the keeper (2 Dec 2026): while it is there neither the watch's start nor a restart starts
+    /// a keeper; cleared (a host's CT_STOP, a new link set-up), the watch's start starts one; set again while one runs,
+    /// that keeper stops itself at its next pass. The keeper's own script, in a scratch root.
+    #[test]
+    fn the_links_fallback_holds_every_keeper_start_until_it_is_cleared() {
+        let k = keeper_scratch("fallback", "Example Hotspot", "0.2");
+        let log = || std::fs::read_to_string(&k.log).unwrap_or_default();
+        let give_up = || std::fs::write(&k.fallback, "channel=6 after=35\n").unwrap();
+        give_up();
+        assert!(fallback_on(&k));
+        keeper_ensure_now(&k);
+        assert_eq!(keeper_restart_now(&k), None, "no keeper to stop, and none started");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(keepers_running(&k).is_empty() && keeper_at(&k) == Keeper::None, "given up: no keeper\n{}", log());
+        assert!(fallback_clear(&k, "a test") && !fallback_on(&k), "cleared");
+        assert!(!fallback_clear(&k, "a test"), "nothing to clear");
+        keeper_ensure_now(&k);
+        assert!(wait_for(|| matches!(keeper_at(&k), Keeper::Running(_)), 10), "cleared: one started\n{}", log());
+        give_up();
+        assert!(wait_for(|| keeper_at(&k) == Keeper::None && keepers_running(&k).is_empty(), 10), "it stopped itself: {:?}\n{}", keeper_at(&k), log());
+        assert!(log().contains("the hotspot link is given up for this boot (btd's fallback"), "{}", log());
+        keeper_scratch_end(&k);
     }
 
     /// The 30 Nov 2026 bench (build 2.7.1 ocbm ad0be08): a new hotspot set up over USB while the keeper ran beside a
