@@ -18,6 +18,8 @@ The image also updates an adapter already on any OCBM from 1.0.1 to 2.7.1 once i
 
 No install is guaranteed to succeed. Until you remove the stock firmware, the adapter goes back to it by itself if OCBM fails its start-up self-test.
 
+Files on this release: A15W_Update.img and A15W_Update.img.sha256, and the source of the third-party software in the image (below): fdk-aac-2.0.3.tar.gz, wpa_supplicant-2.11.tar.gz and libnl-3.12.0.tar.gz.
+
 ## Third-party software in this image
 
 carplayd, the CarPlay receiver in this image, includes the Fraunhofer FDK AAC Codec Library for Android (fdk-aac 2.0.3, unmodified), statically linked. It encodes the microphone audio sent to the iPhone during wireless CarPlay (AAC-ELD).
@@ -29,7 +31,7 @@ carplayd, the CarPlay receiver in this image, includes the Fraunhofer FDK AAC Co
 ocbm-wpa_supplicant, the Wi-Fi station in this image (it joins the hotspot and runs the adapter's scans for Carlink), is wpa_supplicant 2.11 statically linked with libnl 3.12.0, both unmodified.
 
 - wpa_supplicant: Copyright (c) 2002-2024, Jouni Malinen and contributors. Licence: the BSD licence, in full below. Source code: https://w1.fi/releases/wpa_supplicant-2.11.tar.gz, and attached to this release as wpa_supplicant-2.11.tar.gz.
-- libnl: Licence: the GNU Lesser General Public License, version 2.1, in full below. Source code: https://github.com/thom311/libnl/releases/download/libnl3_12_0/libnl-3.12.0.tar.gz, and attached to this release as libnl-3.12.0.tar.gz. tools/build_wpa_supplicant.sh in enigy/ocbm at <COMMIT> builds ocbm-wpa_supplicant from these two archives, so it can be rebuilt with a modified libnl.
+- libnl: libnl and its use in ocbm-wpa_supplicant are covered by the GNU Lesser General Public License, version 2.1, in full below. Source code: https://github.com/thom311/libnl/releases/download/libnl3_12_0/libnl-3.12.0.tar.gz, and attached to this release as libnl-3.12.0.tar.gz. tools/build_wpa_supplicant.sh in enigy/ocbm at <COMMIT> builds ocbm-wpa_supplicant from these two archives, so it can be rebuilt with a modified libnl: your libnl archive in place of libnl-3.12.0.tar.gz, and NL_SHA256 in the script set to its SHA-256 (the steps are in ccpa/wpa_supplicant/wpa_supplicant.NOTICE, which the installer image carries as NOTICE.wpa_supplicant).
 
 <details>
 <summary>Software License for The Fraunhofer FDK AAC Codec Library for Android</summary>

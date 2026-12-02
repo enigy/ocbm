@@ -9,9 +9,11 @@ have their release texts in `releases/` only.
 - **OCBM 3.0.0: `wifi-link`** (a merge-commit PR to main, "OCBM 3.0.0: ..."; the release files are the Mac's build from
   <COMMIT>, main's merge commit). The changes are ff18b22 to 8a8c92d, 113 commits on 2.7.1 (main 440a0ad; v2.7.1 is
   7012dcf), then the two-step text named 3.0.0 (4ab1c30), the macOS CI's list (d1a18c2) and the version (30aa391,
-  ccpa/installer/VERSION and MIGRATING.md's label). The benched build is 8a8c92d; nothing after it changes a program or
-  a payload script. Opt-in: with no Wi-Fi link set up nothing of the link runs (its AP on `sta0`, as in 2.7.1), but for
-  the exceptions under Upgrade notes.
+  ccpa/installer/VERSION and MIGRATING.md's label), then the supplicant's notice (62b18a2:
+  ccpa/wpa_supplicant/wpa_supplicant.NOTICE, wpa_supplicant's BSD terms and libnl's LGPL-2.1, the image's
+  NOTICE.wpa_supplicant beside the payload, not placed). The benched build is 8a8c92d; nothing after it changes a
+  program or a payload script. Opt-in: with no Wi-Fi link set up nothing of the link runs (its AP on `sta0`, as in
+  2.7.1), but for the exceptions under Upgrade notes.
   - the link (ff18b22, 968778c, 442234f, 08fc814, 0f14b3e, bcf0233, 9427e12, 269f1f7, 0ab8448): OCBW v1 on TCP 7020
     (`crates/ocbm-link`: HMAC-SHA256 proofs, HKDF-SHA256, ChaCha20-Poly1305 records), `_ocbm._tcp` over mDNS, one host
     at a time over USB or Wi-Fi, a USB frame first; the dead-link rule 6 s, as Carlink's (0ab8448, was 3 s);
@@ -74,11 +76,16 @@ have their release texts in `releases/` only.
 
 For the Mac to publish once Scott OKs them:
 
-- `releases/v3.0.0.md`: release v3.0.0, "OCBM 3.0.0", with ocbm-update-3.0.0.tgz, its .sha256,
-  wpa_supplicant-2.11.tar.gz and libnl-3.12.0.tar.gz. New: the package carries `ocbm-wpa_supplicant` (BSD and
-  LGPL-2.1, licences in the notes) and not carplayd, so the fdk-aac source is not attached to it.
-- `releases/installer-3.0.0.md`: release installer-3.0.0, "OCBM 3.0.0 installer image", with A15W_Update.img, its
-  .sha256, fdk-aac-2.0.3.tar.gz, wpa_supplicant-2.11.tar.gz and libnl-3.12.0.tar.gz.
+- `releases/v3.0.0.md`: release v3.0.0, "OCBM 3.0.0", with four assets: ocbm-update-3.0.0.tgz,
+  ocbm-update-3.0.0.tgz.sha256, wpa_supplicant-2.11.tar.gz and libnl-3.12.0.tar.gz. New: the package carries
+  `ocbm-wpa_supplicant` (BSD and LGPL-2.1, licences in the notes) and not carplayd, so the fdk-aac source is not
+  attached to it.
+- `releases/installer-3.0.0.md`: release installer-3.0.0, "OCBM 3.0.0 installer image", with five assets:
+  A15W_Update.img, A15W_Update.img.sha256, fdk-aac-2.0.3.tar.gz, wpa_supplicant-2.11.tar.gz and libnl-3.12.0.tar.gz.
+
+Both bodies name their files ("Files on this release") before the licences. The two archives are attached as
+`scratchpad/wpa/dl` holds them, byte for byte the ones the build used (the pins below); fdk-aac-2.0.3.tar.gz as for
+2.5.0.
 - `releases/carlink-v400.txt`: Carlink v400's annotated tag message (`git tag -a v400 -F releases/carlink-v400.txt`).
   Its subject is the release title and its body the notes; the workflow adds the commit list. The tagged commit's
   subject starts "[400]".
@@ -126,8 +133,12 @@ the payload sums of the benched 8a8c92d image, file for file.
   nothing written; 2.7.1's places it.
 - [ ] The two steps benched on an adapter on 2.7.0 or older, over USB and from a stick, with the free flash before and
   after each step (docs/ops/04_OPEN_ITEMS.md, "Two-step updates from 2.7.1").
-- [ ] Licences: NOTICE.wpa_supplicant carries wpa_supplicant's BSD terms (its README's licence section; COPYING only
-  points there), NOTICE.md names wpa_supplicant and libnl, and both source archives are attached to both releases.
+- [ ] Licences. Done on wifi-link (62b18a2): the image's NOTICE.wpa_supplicant
+  (ccpa/wpa_supplicant/wpa_supplicant.NOTICE) carries wpa_supplicant's README (its BSD terms; COPYING only points there)
+  and libnl's notice, source and rebuild steps and its COPYING (the LGPL-2.1), word for word as the pinned archives have
+  them (tools/build_wpa_supplicant.sh refuses to build otherwise), and NOTICE.md names wpa_supplicant and libnl. At
+  publishing: the image holds tmp/ocbm/NOTICE.wpa_supplicant, and both source archives are attached to both releases, as
+  listed above.
 - [ ] The docs that still call the 2.4 GHz energy detect "the owner's decision before any release" record the 1 Dec scope
   (US vehicles only).
 - [ ] [400] pins v2.7.1's package (FROM_MIN 1.0.1, need_kb 3349), v3.0.0's (FROM_MIN 2.7.1, need_kb <NEED_KB>) and
