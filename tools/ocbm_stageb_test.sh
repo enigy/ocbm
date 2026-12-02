@@ -188,6 +188,19 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
     "the third start goes straight to stock, without a restart"
   check 'grep -q "started 2 times in a row" "$d/root/etc/ocbm/last_result.txt"' "and says why"
 
+  # The trial with no room left on the flash. Each file the start and the go-back write is a directory here, holding
+  # one of the same name where a cp writes into it, so no write lands (no mv or cp replaces one, root's included).
+  # The go-back's switch is a deletion, /script/ocbm_mode removed, which needs no room.
+  echo "== $sh: a trial start on a flash that takes no write: a failed self-test still goes back to stock"
+  d="$T/$sh-fullflash"; make_box "$d" trial; touch "$d/st.fail"
+  for f in boot_attempts.new wifi_setup_off.new last_result.txt pending_result.txt.new; do mkdir -p "$d/root/etc/ocbm/$f/x"; done
+  mkdir -p "$d/root/etc/hostapd.conf.new/hostapd.conf"
+  boot "$sh" "$d"
+  check 'waitfor "[ -e $d/rebooted ]" 5 && [ ! -e "$d/root/script/ocbm_mode" ] && grep -q "could not count this start (flash full?)" "$d/run/ocbm_dispatch.log" && grep -q "could not write .*wifi_setup_off (flash full?)" "$d/run/ocbm_dispatch.log"' \
+    "the start uncounted and the lock unwritten (each said), the self-test fails, and the go-back removes the mode and restarts"
+  restart "$d"; boot "$sh" "$d"
+  check '[ -e "$d/m.stock" ] && [ ! -e "$d/m.boot" ]' "  the next start is stock"
+
   echo "== $sh: a host ocbmd hears and never answers sends the trial back (the truck adapter, 2 Nov)"
   d="$T/$sh-deaf"; make_box "$d" trial; boot "$sh" "$d"
   check 'waitfor "grep -q PASSED $d/root/etc/ocbm/first_start.txt 2>/dev/null" 5' "the self-test passes: it has no host to ask"
@@ -383,6 +396,9 @@ echo 40 > '$d/run/ocbmd_heard'; exit 1"
   check '[ $rc = 1 ] && mode_is "$d" confirmed && stock_left "$d" && grep -q "running: riddle_top" "$d/fin.out"' "refuses while a Carlinkit daemon runs, nothing removed"
   d="$T/$sh-fin-noocbmd"; fin_box "$d" confirmed; rm -f "$d/root/usr/sbin/ocbmd"; run_finish "$d"; rc=$?
   check '[ $rc = 1 ] && mode_is "$d" confirmed && stock_left "$d"' "refuses without ocbmd, nothing removed"
+  d="$T/$sh-fin-full"; fin_box "$d" confirmed; mkdir -p "$d/root/script/ocbm_mode.new/x"; run_finish "$d"; rc=$?   # no room for the mode
+  check '[ $rc = 1 ] && mode_is "$d" confirmed && stock_left "$d" && [ ! -e "$d/root/etc/ocbm/finish_pending" ] && grep -q "could not write the mode; nothing removed" "$d/fin.out"' \
+    "no room to write the mode final: refused, nothing removed, still confirmed with stock kept"
   d="$T/$sh-fin-lock"; fin_box "$d" confirmed; mkdir "$d/run/ocbm_mode.lock"; run_finish "$d"
   check 'mode_is "$d" confirmed && stock_left "$d" && [ -d "$d/run/ocbm_mode.lock" ]' "waits its turn behind a revert, and leaves that revert's lock alone"
   env ROOT="$d/root" RUN="$d/run" REBOOT="touch $d/rebooted" "$sh" "$d/root/script/ocbm_revert.sh" "test" > "$d/rv.out" 2>&1; rc=$?

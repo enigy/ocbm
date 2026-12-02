@@ -58,15 +58,29 @@ The size cost of those five lands almost entirely in `carplayd` — the only bin
   so compressible binaries consume less on-media than their raw size.
 - RAM: **128 MB**, ~107 MB free (tmpfs) — a real staging option.
 - The one-file install on a STOCK unit (measured on a factory adapter, 2026-10-28): 1,680 KB free
-  on stock; deleting the HiCar/Mirror/web extras frees 2,080 KB; the OCBM payload takes 2,568 KB on
-  jffs2 (whole-file gzip says 2,119 KB, but jffs2 compresses 4 KiB pages); **1,256 KB free** during
-  the trial, with stock kept. `tools/make_ocbm_installer.sh` writes the payload's jffs2 estimate into
-  the image (`BUDGET`: the model plus 5%, 2,644 KB against the 2,568 measured), and once.sh refuses
-  a unit without that room plus 384 KB. On a unit an earlier try left OCBM files on (a revert, or a
-  try a power cut stopped part way), once.sh removes them, half-written `.new` files included, before
-  it measures: counting them at 0.6 of their size, and the `.new` not at all, refused the dev adapter's
-  retry after a cut mid-place (3 Nov: 2,188 KB free and "about 732 KB more", while the cut try's
-  files held ~1,620 KB).
+  on stock; the HiCar/Mirror/web extras the prune deletes are 2,560 KB by `du` (once.sh's log: "~1792
+  KB more" at 0.7), and deleting them left 3,760 KB free, 2,080 KB more: 0.81 of their size (net of
+  the `/etc/ocbm` files the backup step writes first); that day's OCBM payload took 2,568 KB on jffs2
+  (whole-file gzip says 2,119 KB, but jffs2 compresses 4 KiB pages); **1,256 KB free** during the
+  trial, with stock kept. `tools/make_ocbm_installer.sh` writes the payload's jffs2 estimate into the
+  image (`BUDGET`: the model plus 5%, 2,644 KB then against the 2,568 measured). once.sh checks the
+  room twice. Before it changes anything it counts the extras at 0.8 of their size by `du` (0.7 until
+  2 Dec 2026, the owner's decision: 0.7 refused 3.0.0 on that adapter) and refuses, with nothing
+  changed, a unit whose free flash plus that count is short of `BUDGET` plus 384 KB. After deleting
+  them it measures, and short of the same figure it stops before placing anything: stock still
+  starts, the extras are gone (Carlinkit's own image puts back what it ships; the stick's
+  `OCBM_BACKUP` holds all of it). 3.0.0's image (`BUDGET` 3,257 KB) needs 3,641 KB after the
+  deletion: on that adapter the count makes 1,680 + 2,048 = 3,728 KB, the deletion gave 3,760, about
+  120 KB to spare, and the trial has about 600 KB free (an estimate, unmeasured: 3,760 less 3,257 at
+  the 0.97 of `BUDGET` the 28 Oct payload took), against 1,256 with 28 Oct's payload. Finishing the
+  install (Carlink: Remove stock CarPlay) frees about 2.9 MB more (the same adapter final, 31 Oct:
+  4,176 KB).
+  A `--dump` stock restore gave it 1,728-1,732 KB free on stock (31 Oct), about 50 KB above the
+  factory flash's 1,680. On a unit an earlier try left OCBM files on (a revert, or a try a power cut
+  stopped part way), once.sh removes them, half-written `.new` files included, before it measures:
+  counting them at 0.6 of their size, and the `.new` not at all, refused the dev adapter's retry
+  after a cut mid-place (3 Nov: 2,188 KB free and "about 732 KB more", while the cut try's files held
+  ~1,620 KB).
 
 ### Update packages: the room they need, and two steps from 2.7.1
 
@@ -79,7 +93,9 @@ needs free flash for the files that differ from what it runs, at about 0.7 of th
 OLDEST version a package updates from and writes it as `need_kb` in the package's `ROOM`; a build over `final_kb` fails,
 and one over `trial_kb` is marked `trial=no` (`ccpa/installer/update_budget`).
 
-**Free flash, measured.** A factory adapter in its install trial, stock CarPlay kept: 1,252 KB (28 Oct). A final adapter:
+**Free flash, measured.** A factory adapter in its install trial, stock CarPlay kept: 1,252 KB (28 Oct, that day's payload,
+`BUDGET` 2,644 KB); with 3.0.0's image about 600 KB on the same adapter (estimated above, `trial_kb` in `update_budget`;
+the stock install's bench measures it). A final adapter:
 4,216-4,668 KB on published versions outside update trials, about 4,224 KB on published 2.7.1 (the owner's unit;
 corrected 1 Dec 2026: the 3,524 KB noted in `update_budget` on 30 Nov was read while it ran a Wi-Fi-link bench build with
 `ocbm-wpa_supplicant` on it). So a final adapter typically has about 4.2-4.7 MB free. Every release package so far has

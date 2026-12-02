@@ -169,8 +169,8 @@ make_box() {  # $1 dir: root/ sys/ proc/ dev/ stick/ update/ of a stock adapter 
   echo "4242.17 8000.00" > "$d/proc/uptime"   # a fixed clock: the log times steps from power-on
   refresh "$d"
 }
-refresh() {  # $1 dir: a fresh image on the stick and a fresh /tmp/update, as on a re-insert
-  rm -rf "$1/update"; mkdir -p "$1/update"; cp -R "$T/img/." "$1/update/"
+refresh() {  # $1 dir[, $2 unpacked image]: a fresh image on the stick and a fresh /tmp/update, as on a re-insert
+  rm -rf "$1/update"; mkdir -p "$1/update"; cp -R "${2:-$T/img}/." "$1/update/"
   cp "$T/out/A15W_Update.img" "$1/stick/A15W_Update.img"
 }
 run_once() {  # $1 shell, $2 dir, then VAR=value overrides; returns once.sh's status
@@ -195,6 +195,36 @@ installed() {  # $1 dir: the armed state, complete
   done
 }
 stock_boot() { [ "$(cat "$1/root/script/start_main_service.sh")" = "$STOCK_SMS" ]; }
+backup_whole() {  # $1 dir: the stick's flash backup holds mtd0-2 as they were, and verifies
+  ( B="$1/stick/OCBM_BACKUP/ABCDEF0123456789"
+    for n in 0 1 2; do cmp -s "$1/dev/mtd$n" "$B/mtd$n.bin" || exit 1; done; cd "$B" && sha256sum -c SHA256SUMS >/dev/null 2>&1 )
+}
+
+# The one stock adapter measured (the factory adapter, 28 Oct 2026): 1,680 KB free on stock, a prune of 2,560 KB by du
+# (once.sh's own log then: "~1792 KB more" at 0.7), 3,760 KB free after it. Here as this image with 3.0.0's BUDGET
+# (3,257 KB, so 3,641 KB with the spare) and a stock tree whose one prune target is 2,560 KB.
+cp -R "$T/img" "$T/img3257"; echo need_kb=3257 > "$T/img3257/tmp/ocbm/BUDGET"
+( cd "$T/img3257/tmp/ocbm" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort | xargs shasum -a 256 > "$T/sums3257" \
+  && mv "$T/sums3257" SHA256SUMS )
+measured_box() {  # $1 dir
+  make_box "$1"
+  for f in $PRUNED; do rm -f "$1/root/$f"; done; rmdir "$1/root/etc/boa/www/js"
+  blob "$1/root/etc/BoxHelper.apk" 2621440
+  refresh "$1" "$T/img3257"
+}
+# cp, with the flash running out half-way through the place step's copy of carplayd (once.sh: cp SOURCE DEST.new): half
+# of it written, then "No space left on device". On PATH before the real one; BusyBox's sh runs its own cp instead.
+mkdir -p "$T/fullcp"
+cat > "$T/fullcp/cp" <<EOF
+#!/bin/sh
+if [ \$# = 2 ] && case "\$2" in */usr/sbin/carplayd.new) true ;; *) false ;; esac; then
+  echo "\$2" >> "$T/fullcp.log"
+  n=\$(wc -c < "\$1" | tr -d ' '); head -c \$((n / 2)) "\$1" > "\$2"
+  echo "cp: error writing '\$2': No space left on device" >&2; exit 1
+fi
+exec "$(command -v cp)" "\$@"
+EOF
+chmod 755 "$T/fullcp/cp"
 
 . "$HERE/test_shells.sh"
 for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
@@ -413,6 +443,56 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   r="$T/$sh-tight"; make_box "$r"; run_once "$sh" "$r" FAKE_FREE_AFTER_KB=10; rc=$?
   check '[ $rc = 1 ] && grep -q "^OCBM install: STOPPED" "$r/stick/OCBM_RESULT.txt" && stock_boot "$r" && [ ! -e "$r/root/script/ocbm_mode" ] && [ -e "$r/stick/A15W_Update.img.stopped" ]' \
     "stops before placing anything; the adapter still boots stock"
+
+  # The owner's decision of 2 Dec 2026: the prune counted at 0.8 of its size by du. At 0.7 the 3.0.0 image refused the
+  # one stock adapter measured (1,680 + 1,792 = 3,472 KB against 3,641), whose prune really left 3,760 KB.
+  echo "== $sh: the room check at the one measured stock adapter's figures (28 Oct): the prune counted at 0.8"
+  r="$T/$sh-measured"; measured_box "$r"; pk=$(du -sk "$r/root/etc/BoxHelper.apk" | cut -f1); g=$((pk * 8 / 10))
+  run_once "$sh" "$r" FAKE_FREE_KB=1680 FAKE_FREE_AFTER_KB=3760; rc=$?
+  check '[ "$pk" = 2560 ] && [ $rc = 0 ] && installed "$r" && grep -qxF "[ocbm] flash: 1680 KB free, ~2048 KB more after making room, OCBM needs 3257 KB + 384 KB spare" "$r/install.log" && grep -qxF "[ocbm] flash after making room: 3760 KB free" "$r/install.log"' \
+    "1,680 KB free and a 2,560 KB prune, counted ~2,048 KB: 3,728 KB against the 3,641 the 3.0.0 image needs, and it installs"
+  r="$T/$sh-online"; measured_box "$r"; run_once "$sh" "$r" FAKE_FREE_KB=$((3641 - g)) FAKE_FREE_AFTER_KB=3641; rc=$?
+  check '[ $rc = 0 ] && installed "$r"' "on the line (free and the count make 3,641 KB exactly, and the prune leaves 3,641): it installs"
+  r="$T/$sh-below"; measured_box "$r"; snap "$r/root" > "$r/before"
+  run_once "$sh" "$r" FAKE_FREE_KB=$((3640 - g)) FAKE_FREE_AFTER_KB=3760; rc=$?
+  check '[ $rc = 1 ] && grep -q "^OCBM install: REFUSED" "$r/stick/OCBM_RESULT.txt" && grep -qF "Not enough flash: $((3640 - g)) KB free and about $g KB more after making room, but OCBM needs 3257 KB plus 384 KB spare." "$r/stick/OCBM_RESULT.txt" && grep -q "Nothing on the adapter was changed." "$r/stick/OCBM_RESULT.txt" && [ "$(snap "$r/root")" = "$(cat "$r/before")" ] && [ ! -e "$r/stick/OCBM_BACKUP" ] && [ -e "$r/stick/A15W_Update.img.refused" ]' \
+    "1 KB below the line: REFUSED, not enough flash, nothing on the adapter changed and no backup taken"
+  r="$T/$sh-short"; measured_box "$r"; run_once "$sh" "$r" FAKE_FREE_KB=1680 FAKE_FREE_AFTER_KB=3640; rc=$?
+  check '[ $rc = 1 ] && grep -q "^OCBM install: STOPPED" "$r/stick/OCBM_RESULT.txt" && grep -qF "After making room there are 3640 KB free, but OCBM needs 3257 KB plus 384 KB spare." "$r/stick/OCBM_RESULT.txt" && stock_boot "$r" && [ ! -e "$r/root/script/ocbm_mode" ] && [ ! -e "$r/root/usr/sbin/ocbmd" ] && [ ! -e "$r/root/etc/BoxHelper.apk" ]' \
+    "counted through, but the prune frees less (1 KB short after it): STOPPED before anything is placed, stock still starts, the extras gone"
+  check 'backup_whole "$r" && gzip -dc "$r/root/etc/ocbm/identity.tgz" | tar -tf - | grep -qx etc/riddle.conf && grep -qx /etc/BoxHelper.apk "$r/root/etc/ocbm/pruned.txt"' \
+    "  the stick's flash backup whole, the identity archive on the adapter, and pruned.txt says what went"
+
+  echo "== $sh: the flash runs out while a file is being placed, after the prune"
+  r="$T/$sh-placefull"; make_box "$r"
+  case "$sh" in
+    *busybox*) mkdir -p "$r/root/usr/sbin/carplayd.new/carplayd"; how="a directory in the way: BusyBox's own cp" ;;   # no write can land
+    *) how="half of it written, then no space" ;;
+  esac
+  run_once "$sh" "$r" PATH="$T/fullcp:$PATH"; rc=$?
+  check '[ $rc = 1 ] && grep -q "^OCBM install: STOPPED" "$r/stick/OCBM_RESULT.txt" && grep -qF "Could not write /usr/sbin/carplayd (the flash may be full or failing)." "$r/stick/OCBM_RESULT.txt" && stock_boot "$r" && [ ! -e "$r/root/script/ocbm_mode" ] && [ ! -e "$r/root/script/start_main_service.stock.sh" ] && [ -e "$r/stick/A15W_Update.img.stopped" ]' \
+    "carplayd cannot be written ($how): STOPPED, the start script still stock's and no mode: the adapter starts stock"
+  case "$sh" in *busybox*) ;; *)
+    check 'grep -qxF "$r/root/usr/sbin/carplayd.new" "$T/fullcp.log"' "  (the copy really stopped half-way through carplayd)" ;;
+  esac
+  check '[ -z "$(find "$r/root" -type f -name "*.new")" ] && [ ! -e "$r/root/usr/sbin/carplayd" ] && cmp -s "$T/img/tmp/ocbm/usr/sbin/btd" "$r/root/usr/sbin/btd" && [ ! -e "$r/root/usr/sbin/iap2d" ] && [ ! -e "$r/root/usr/sbin/ocbmd" ]' \
+    "  the file being written is gone; those placed before it stay, unused with no mode set; the rest never written"
+  check 'n=0; for f in $PRUNED; do [ -e "$r/root/$f" ] && n=$((n+1)); done; [ $n = 0 ] && grep -q "own 2025.10.15.1127 image puts back what it ships" "$r/stick/OCBM_RESULT.txt" && backup_whole "$r"' \
+    "  the extras are gone, the report says what puts them back, and the stick's flash backup is whole"
+  rm -rf "$r/root/usr/sbin/carplayd.new"; refresh "$r"; run_once "$sh" "$r"; rc=$?
+  check '[ $rc = 0 ] && installed "$r" && grep -q "removed the earlier try.s OCBM files" "$r/install.log" && grep -q "kept the earlier one" "$r/install.log"' \
+    "the image again with room: the stopped try's files go first, its backup is kept, and it installs"
+
+  echo "== $sh: no room for the arm step's two copies, after the place"
+  # A directory holding one of the file's name stands in for a write the flash refuses: no cp replaces it.
+  r="$T/$sh-armstock"; make_box "$r"; mkdir -p "$r/root/script/start_main_service.stock.sh.new/start_main_service.sh"
+  run_once "$sh" "$r"; rc=$?
+  check '[ $rc = 1 ] && grep -qF "Could not keep a copy of the stock start script." "$r/stick/OCBM_RESULT.txt" && stock_boot "$r" && [ ! -e "$r/root/script/ocbm_mode" ]' \
+    "the stock start script's copy: STOPPED, no mode written, the adapter starts stock"
+  r="$T/$sh-armdisp"; make_box "$r"; mkdir -p "$r/root/script/start_main_service.sh.new/ocbm_dispatch.sh"
+  run_once "$sh" "$r"; rc=$?
+  check '[ $rc = 1 ] && grep -qF "Could not write the OCBM start script." "$r/stick/OCBM_RESULT.txt" && stock_boot "$r" && [ ! -e "$r/root/script/ocbm_mode" ] && cmp -s "$r/root/script/start_main_service.sh" "$r/root/script/start_main_service.stock.sh"' \
+    "the OCBM start script: STOPPED, the mode it had written taken back, the adapter starts stock (its copy kept)"
 
   echo "== $sh: power lost while a file was being placed, then a retry on a tight flash (dev adapter, 3 Nov)"
   bins="$(bash "$HERE/make_ocbm_installer.sh" --list | grep '^usr/sbin/')"

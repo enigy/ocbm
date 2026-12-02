@@ -123,7 +123,12 @@ now on, and it holds the Wi-Fi password and Bluetooth keys. Copying that folder 
 private, is a good idea.
 
 If the image was renamed `.refused` instead, `OCBM_RESULT.txt` says why and nothing was changed.
-"This adapter was converted to OCBM by hand" means step 3 did not finish.
+"This adapter was converted to OCBM by hand" means step 3 did not finish. "Not enough flash" means too
+little room: the 3.0.0 image needs about 3.6 MB of free flash once it has deleted HiCar, the Android
+Mirror helper and the web pages (3,257 KB plus 384 KB spare), and before it deletes anything it counts
+what they will free at 0.8 of their size. Renamed `.stopped`, it had deleted them and then stopped (the
+room left short of what it needs, or a write that failed): the adapter still starts stock, Carlinkit's
+own image puts back what it ships, and `OCBM_BACKUP` on the stick holds all of it.
 
 ## 6. Pair the phones again
 
@@ -141,7 +146,7 @@ should come back on its own, as at the start of every drive. On the first adapte
 
 | State | What it means | Free flash |
 | --- | --- | --- |
-| Trial | Where step 5 leaves it. OCBM runs and Carlinkit's firmware stays on the flash as a fallback; the self-test runs at every start; Carlink offers the way back to stock. | About 1 MB (964 KB on the first adapter, whose backup carried the community firmware's extras) |
+| Trial | Where step 5 leaves it. OCBM runs and Carlinkit's firmware stays on the flash as a fallback; the self-test runs at every start; Carlink offers the way back to stock. | About 0.6 MB with the 3.0.0 image (an estimate from a factory adapter); the earlier, smaller images left 0.9 to 1.3 MB (964 KB on the first adapter, whose backup carried the community firmware's extras) |
 | Final | After a Carlink build that confirms the install (`MGMT_INSTALL_CONFIRM`) has run a session, the Carlinkit stack is removed when that session ends. | Typically about 4.2 to 4.7 MB |
 
 An adapter with `CAP_UPDATE` takes an update package the app pushes over the OCBM link and installs it
@@ -173,7 +178,8 @@ confirm. The most free flash each step needs:
 
 The step 2 figure is for this branch's programs; the 3.0.0 release notes give its own. A
 finished adapter typically has about 4.2 to 4.7 MB free, so both steps fit; one still in its install
-trial (about 1.2 MB free) finishes its install first (in Carlink: Remove stock CarPlay).
+trial (about 1.2 MB free, about 0.6 MB if the 3.0.0 image installed it) finishes its install first (in
+Carlink: Remove stock CarPlay).
 
 **From a USB stick, with no internet and no computer.** Put the package and its checksum file
 (`ocbm-update-X.Y.Z.tgz` and `ocbm-update-X.Y.Z.tgz.sha256`, from the enigy/ocbm releases page) on any

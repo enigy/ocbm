@@ -3,7 +3,10 @@
 # says when it exceeds trial_kb (Carlink then updates trial adapters by finishing their install
 # first: Remove stock firmware frees the room). ocbm_update.sh checks the adapter's own free flash the same way.
 #
-# trial_kb: the factory adapter's trial, 28 Oct (ocbm-host install info: 1,252 KB free).
+# trial_kb: the factory adapter's trial with 3.0.0's image: about 596 KB, an estimate (2 Dec 2026) until the stock
+#           install's bench reads it. After the prune that adapter had 3,760 KB free (28 Oct), less the 3.0.0 payload
+#           at the 0.97 of its BUDGET (3,257 KB) that the payload of 28 Oct took on flash; that payload's own trial
+#           read 1,252 KB free (ocbm-host install info), the figure here until 2 Dec.
 # final_kb: the project's planning estimate, not any one adapter's measurement (about 3.9 MB, the plan of 28 Oct):
 #           3950 since 30 Nov 2026, approved by the owner that day (the package of MGMT_WIFI_SCAN's first build
 #           needed 3900 exactly, and FORCE's scripts each took one 4 KB block more). The binding check is the
@@ -18,4 +21,4 @@
 #           count on, below every reading above, not a package's size, and the bench packages, which name every
 #           published version, still need their 1.0.1 figure (3,917 KB at 6993910) to fit under it.
 final_kb=3950
-trial_kb=1252
+trial_kb=596

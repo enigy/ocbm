@@ -309,9 +309,10 @@ over the OCBM console, from one of the unit's own backups:
   anything, a link the list gives no owner for.
 - **The order** (`PROFILE=onefile` in `tools/stock_restore_box.sh`). First room: OCBM's programs other
   than `ocbmd`, which carries the console, go (a trial has stock and OCBM on flash, about 1.3 MB free,
-  and the extras need about 1.8 MB to come back; this frees about 2 MB, and OCBM still boots its
-  console from the start script, `ocbm_boot.sh` and `ocbmd`), and any of them still running is
-  stopped, since a running program's blocks stay allocated until it exits. Then every stock file goes back
+  about 0.6 MB with 3.0.0's image, and the extras need about 1.8 MB to come back; this frees about
+  2 MB, about 2.4 MB of 3.0.0's programs, and OCBM still boots its console from the start script,
+  `ocbm_boot.sh` and `ocbmd`), and any of them still running is stopped, since a running program's
+  blocks stay allocated until it exits. Then every stock file goes back
   (`.rsnew`, md5-checked, renamed, free space checked first; a directory made back takes the tree's
   mode and owner, where a bare `mkdir` left the dev adapter's `etc/boa/www`, `cgi-bin`, `images` and
   `etc/hichain` 755 instead of 775, 31 Oct, and a link the owner `/tmp/rs.links` gives, where a bare

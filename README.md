@@ -64,7 +64,7 @@ Everything above the kernel is rewritten open-source.
 An update needs free flash while it runs: the files it replaces stay on the adapter until the new version has passed its
 trial, so that the adapter can go back to them, and the new files sit beside them (at about 0.7 of their size, with
 384 KB kept spare). A finished adapter (stock CarPlay removed) typically has about 4.2 to 4.7 MB free; one still in its
-install trial has about 1.2 MB, and finishes its install first.
+install trial has about 1.2 MB (about 0.6 MB if the 3.0.0 image installed it), and finishes its install first.
 
 From OCBM 3.0.0, the update package updates from OCBM 2.7.1 only. An adapter on 2.7.0 or older updates in
 two steps: to 2.7.1 first, with the published v2.7.1 package (it needs about 2.5 to 3.3 MB free, depending on the version
