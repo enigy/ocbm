@@ -244,6 +244,28 @@ echo 40 > '$d/run/ocbmd_heard'; exit 1"
     setup_asked "$sh" "$d"
     check 'no_setup_network "$d"' "$m:   setup_ap_on refuses at its gate: no set-up network"
   done
+  # A stick that does not take the rename (the release review's R2: read-only, or full; here OCBM_WIFI_RESET.done is a
+  # directory holding one of the same name, which no mv replaces, root's included): the reset skipped with one line,
+  # never repeated while that stick shows the file (it ran again at every look, deleting a link set up again), and
+  # done once the stick is taken out and a stick that takes the rename goes in.
+  echo "== $sh: OCBM_WIFI_RESET on a stick that does not take the rename"
+  d="$T/$sh-wreset-ro"; make_box "$d" trial
+  for f in wifi_link wifi_session.yaml wifi_link_channel; do echo x > "$d/root/etc/ocbm/$f"; done
+  touch "$d/stick/OCBM_WIFI_RESET"; mkdir -p "$d/stick/OCBM_WIFI_RESET.done/OCBM_WIFI_RESET"; boot "$sh" "$d"; sleep 5
+  check '[ -e "$d/root/etc/ocbm/wifi_link" ] && [ -e "$d/root/etc/ocbm/wifi_session.yaml" ] && [ -e "$d/stick/OCBM_WIFI_RESET" ] && [ ! -e "$d/stick/OCBM_WIFI_RESET.txt" ] && [ -e "$d/run/ocbm_wifi_reset.skipped" ]' \
+    "the rename refused: the reset skipped, the link and the stick as they were"
+  check '[ "$(grep -c "OCBM_WIFI_RESET found on the stick, but it could not be renamed" "$d/run/ocbm_dispatch.log")" = 1 ] && ! grep -q "the Wi-Fi link removed" "$d/run/ocbm_dispatch.log"' \
+    "  said once over five looks, never repeated"
+  rm -rf "$d/stick/OCBM_WIFI_RESET.done"; sleep 3
+  check '[ -e "$d/root/etc/ocbm/wifi_link" ] && [ -e "$d/stick/OCBM_WIFI_RESET" ] && [ "$(grep -c "could not be renamed" "$d/run/ocbm_dispatch.log")" = 1 ]' \
+    "  the same stick still in: left alone, as said"
+  mv "$d/stick/OCBM_WIFI_RESET" "$d/stick.reset"
+  check 'waitfor "[ ! -e $d/run/ocbm_wifi_reset.skipped ]" 5' "  the stick taken out: the next look forgets it"
+  mv "$d/stick.reset" "$d/stick/OCBM_WIFI_RESET"
+  check 'waitfor "[ -e $d/stick/OCBM_WIFI_RESET.txt ]" 5 && [ -e "$d/stick/OCBM_WIFI_RESET.done" ] && [ ! -e "$d/root/etc/ocbm/wifi_link" ] && [ ! -e "$d/root/etc/ocbm/wifi_session.yaml" ] && [ ! -e "$d/root/etc/ocbm/wifi_link_channel" ]' \
+    "  a stick that takes the rename: the reset done, its note written"
+  check 'waitfor "grep -q \"the Wi-Fi link removed\" $d/run/ocbm_dispatch.log" 5 && sleep 2 && [ "$(grep -c "the Wi-Fi link removed" "$d/run/ocbm_dispatch.log")" = 1 ]' \
+    "  once (said after its sync)"
 
   # The developer's way back on (docs/ops/02_TESTING.md): the bench switch reading "off", on flash, by hand.
   echo "== $sh: the set-up network's bench switch"

@@ -378,13 +378,24 @@ restore_watch() {
     # set-up network at the next start whatever the adapter's history. Now that record stays, and a leave an earlier
     # build wrote goes; the link is set up again over USB. One use: renamed .done, with a note. The shell's own test of
     # each file comes first, so a look with neither on a stick forks nothing (stick_in's grep).
-    if [ -e "$STICK/OCBM_WIFI_RESET" ] && stick_in; then
-      mv -f "$STICK/OCBM_WIFI_RESET" "$STICK/OCBM_WIFI_RESET.done"
-      rm -f "$EO/wifi_link" "$EO/wifi_link.tmp" "$EO/wifi_session.yaml" "$EO/wifi_link_channel" "$EO/wifi_link_bssid" \
-        "$EO/wifi_link_sta" "$EO/wifi_setup_once"
-      echo "The adapter's Wi-Fi link was removed. Power the adapter off and on: from then on it takes Carlink over USB only. To use Wi-Fi again, connect the adapter to Carlink over USB and set Wi-Fi up there (Settings > Adapter Config > Adapter connection). The adapter offers no set-up network of its own." > "$STICK/OCBM_WIFI_RESET.txt"
-      sync
-      log "OCBM_WIFI_RESET found on the stick: the Wi-Fi link removed (no set-up network: Wi-Fi is set up again over USB)"
+    # THE RENAME FIRST (the release review's R2, 2 Dec 2026). On a stick that cannot be written (mounted read-only, or
+    # full) the rename failed unchecked, the file stayed, and the reset ran again at every look (POLL, 2 s): the link's
+    # files removed and the flash written and synced each time, and a link set up again gone within seconds. Now the
+    # reset follows only a rename that took. A refused rename skips it with one line, and that stick's file is not
+    # looked at again ($RUN/ocbm_wifi_reset.skipped) until a look no longer finds it: the stick taken out.
+    if [ -e "$RUN/ocbm_wifi_reset.skipped" ]; then
+      [ -e "$STICK/OCBM_WIFI_RESET" ] || rm -f "$RUN/ocbm_wifi_reset.skipped"
+    elif [ -e "$STICK/OCBM_WIFI_RESET" ] && stick_in; then
+      if mv -f "$STICK/OCBM_WIFI_RESET" "$STICK/OCBM_WIFI_RESET.done" 2>/dev/null; then
+        rm -f "$EO/wifi_link" "$EO/wifi_link.tmp" "$EO/wifi_session.yaml" "$EO/wifi_link_channel" "$EO/wifi_link_bssid" \
+          "$EO/wifi_link_sta" "$EO/wifi_setup_once"
+        echo "The adapter's Wi-Fi link was removed. Power the adapter off and on: from then on it takes Carlink over USB only. To use Wi-Fi again, connect the adapter to Carlink over USB and set Wi-Fi up there (Settings > Adapter Config > Adapter connection). The adapter offers no set-up network of its own." > "$STICK/OCBM_WIFI_RESET.txt"
+        sync
+        log "OCBM_WIFI_RESET found on the stick: the Wi-Fi link removed (no set-up network: Wi-Fi is set up again over USB)"
+      else
+        { true > "$RUN/ocbm_wifi_reset.skipped"; } 2>/dev/null
+        log "OCBM_WIFI_RESET found on the stick, but it could not be renamed (the stick read-only, or full?): the reset skipped, nothing changed; it runs from a stick that takes the rename"
+      fi
     fi
     if [ -e "$STICK/OCBM_RESTORE" ] && stick_in; then
       if [ "$(cat "$S/ocbm_mode" 2>/dev/null)" = final ]; then
