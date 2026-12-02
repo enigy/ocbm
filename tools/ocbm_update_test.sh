@@ -550,7 +550,7 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   if git -C "$REPO" show "v2.7.1:ccpa/installer/ocbm_dispatch.sh" > "$d/dispatch271.sh" 2>/dev/null && [ -s "$d/dispatch271.sh" ]; then
     who="2.7.1's own"
   else
-    grep -v '^setup_lock' "$INST/ocbm_dispatch.sh" > "$d/dispatch271.sh"
+    sed '/^setup_lock()/,/^}/d; /^setup_lock/d' "$INST/ocbm_dispatch.sh" > "$d/dispatch271.sh"
   fi
   cp "$d/dispatch271.sh" "$d/root/script/start_main_service.sh"; chmod 755 "$d/root/script/start_main_service.sh"
   stand_in "$d/root/script/ocbm_boot.sh" "$d/m.boot" "[ -e '$d/root/etc/ocbm/wifi_setup_off' ] && echo setup_off=there >> '$d/m.boot'; exit 0"
