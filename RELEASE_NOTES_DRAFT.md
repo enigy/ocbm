@@ -12,9 +12,9 @@ have their release texts in `releases/` only.
   ccpa/installer/VERSION and MIGRATING.md's label), then the supplicant's notice (62b18a2:
   ccpa/wpa_supplicant/wpa_supplicant.NOTICE, wpa_supplicant's BSD terms and libnl's LGPL-2.1, the image's
   NOTICE.wpa_supplicant beside the payload, not placed) and the 2.4 GHz decision recorded (45c6284: the docs, the README
-  and ocbmd's edmac.rs comment, its lines kept). The benched build is 8a8c92d; nothing after it changes a program or a
-  payload script. Opt-in: with no Wi-Fi link set up nothing of the link runs (its AP on `sta0`, as in 2.7.1), but for
-  the exceptions under Upgrade notes.
+  and ocbmd's edmac.rs comment, its lines kept) and the set-up network's limit on the IW416 in the protocol doc
+  (74b4621). The benched build is 8a8c92d; nothing after it changes a program or a payload script. Opt-in: with no Wi-Fi
+  link set up nothing of the link runs (its AP on `sta0`, as in 2.7.1), but for the exceptions under Upgrade notes.
   - the link (ff18b22, 968778c, 442234f, 08fc814, 0f14b3e, bcf0233, 9427e12, 269f1f7, 0ab8448): OCBW v1 on TCP 7020
     (`crates/ocbm-link`: HMAC-SHA256 proofs, HKDF-SHA256, ChaCha20-Poly1305 records), `_ocbm._tcp` over mDNS, one host
     at a time over USB or Wi-Fi, a USB frame first; the dead-link rule 6 s, as Carlink's (0ab8448, was 3 s);
@@ -43,12 +43,12 @@ have their release texts in `releases/` only.
     adapters, and its guards.
   Protocol additions, nothing retired: MGMT_WIFI_LINK 0x0E, MGMT_WIFI_SCAN 0x0F, CAP_WIFI_LINK 0x800, CAP_WIFI_SCAN
   0x1000, MGMT_INFO's `wifi_link`.
-- **Carlink 4.00 (v400): `wifi-link`, 98 commits on 3.31 (8f5bdd8) at dbc5290 on 1 Dec (7fb2d72 is its [335] 3.35, the
-  Wi-Fi link test build), plus the [400] commit** (version 4.00; the v2.7.1, v3.0.0 and installer-3.0.0 pins). It is
-  v331 plus:
+- **Carlink 4.00 (v400): `wifi-link`, 101 commits on 3.31 (8f5bdd8) at d389565 (dbc5290 on 1 Dec, then the README's and
+  SECURITY's Wi-Fi link texts; 7fb2d72 is its [335] 3.35, the Wi-Fi link test build), plus the [400] commit** (version
+  4.00; the v2.7.1, v3.0.0 and installer-3.0.0 pins). It is v331 plus:
   - Adapter connection: Wi-Fi, USB direct (609a149) or USB bridge; the Wi-Fi link's two modes, Hotspot and Adapter's
     Wi-Fi (e05f1d7, eb843ce, 504afba to ae61e85, f0ae407, 948a429, 4b44415, 2574802), and the set-up with no USB
-    (3d489f7, 5caa6bd, f129518);
+    (3d489f7, 5caa6bd, f129518; offered in Settings with no session, but it cannot reach an IW416 adapter: below);
   - the hotspot picker from the adapter's own scan, Refresh scanning anyway (63b9778, 32571a7, c8180dc, 386bb22,
     c86b9b9, 4344546, 8e3dc16, 3bd257f, 8c6925b);
   - the set-up kept across a switch to USB (0590648), the road and status lines (d1b7206, 8aedb65, a533e92, ecd925b,
@@ -57,16 +57,19 @@ have their release texts in `releases/` only.
   - two-step adapter updates (faa88a0, f374072, dc62a4c);
   - Settings: Adapter Config, Bridge Config and About (d0e6a02, 6ed95cd, a66f91c);
   - the README's Wi-Fi link sections, with the owner's step for an iPhone that won't join after a switch to Hotspot
-    (79a03f1).
+    (79a03f1, 9aa8ff8), its first set-up needing USB (d389565), and SECURITY's Wi-Fi link (d6120ad).
 
 ## Not in this release
 
 - The Wi-Fi link's unbenched parts (docs/ops/04_OPEN_ITEMS.md, its item): mode ap's CarPlay and head unit together on
   one 2.4 GHz channel over long drives, the band trial's 180 s, a serializing driver's fresh read on the vehicle's
   module, the 6 s rule against a head unit's own scan, M2's phone audio with no host attached.
-- M3 on IW416 adapters: its set-up network runs on 2.4 GHz channel 6 with no link set up, so without the energy-detect
-  fix, and by the docs stays silent there (not benched). Carlink 4.00's "Set up Wi-Fi with no USB" would then not reach
-  such an adapter.
+- M3 on IW416 adapters, the ones OCBM ships on: it cannot work today. Its set-up network runs on 2.4 GHz channel 6 only
+  with no link set up (radio_hal.sh do_setup_ap_on), so without the energy-detect fix, which every path sends only with
+  a link (radio_ap_up.sh, radio_hal.sh's scan, the keeper), and the 28 Nov bench saw no beacon at 2.4 GHz without it;
+  M3 itself was never benched. Carlink's README now says the first set-up needs USB (d389565); Carlink's Settings still
+  offer "Set up over the adapter's Wi-Fi" with no session, and on such an adapter it ends in "No set-up Wi-Fi was
+  joined": the owner's call whether 4.00 hides it.
 - The no-link AP on `wlan0`, so that a scan never restarts CarPlay: not built, the owner's decision
   (docs/wireless/01_BT_AND_RADIO.md, "The station's scan for the host").
 - WPA3-only hotspots: the supplicant has no SAE.
