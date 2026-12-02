@@ -903,7 +903,9 @@ ap_verb() {
 # ---- the AP's safety net (29 Nov 2026; session_supervisor.sh ap_rescue_look asks it) -------------------------------
 # The phone has been handed the AP's configuration (btd's 0x5703, whose 0x5702 waited out any bring-up holding the wlan
 # lock: wifi_handoff::wait_for_ap), and the supervisor saw no hostapd and no such bring-up: whatever missed it (on the
-# truck, a wifi_ap_on that took the keeper's pidof for the AP), the phone is looking for an AP nothing will raise. This
+# truck, a wifi_ap_on that took the keeper's pidof for the AP), the phone is looking for an AP nothing will raise. Since
+# 2 Dec 2026 btd asks it too, before its 0x5703: no 0x5703 names a channel the AP is not enabled on, so a phone's
+# 0x5702 with no AP up and no bring-up under way has it asked here (wifi_handoff::config_when_up). This
 # looks again under the wlan lock and brings the AP up as wifi_ap_on does, by the same rule (sta_channel): on the
 # station's channel when it is joined or the hotspot was heard, else on the channel the phone was told (ap_told). One
 # radio: an AP elsewhere than a joined station cannot start (the 29 Nov bench: hostapd.conf's 36 with the station on 6,
@@ -923,7 +925,7 @@ do_wifi_ap_rescue() {
   _arm=""; [ -n "$_att" ] && [ -n "$_fch" ] && [ "$_fch" != 0 ] && [ "$_fch" != "$_att" ] \
     && _arm=" on channel $_fch, where the station is (it was told $_att; one radio)"
   [ "$_fwhy" = heard ] && [ -n "$_arm" ] && _arm=" on channel $_fch, where the station heard the hotspot (it was told $_att)"
-  box_say "wifi_ap_rescue: the phone has the AP's configuration, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up$_arm"
+  box_say "wifi_ap_rescue: a phone asks for the AP's configuration or has it, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up$_arm"
   do_wifi_ap_on; _arr=$?; _ap_told=""
   return "$_arr"
 }

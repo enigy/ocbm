@@ -1250,7 +1250,7 @@ case_rescue() {
   WLAN_SECS=0.3 FW_SECS=0.3 hal preload
   : > "$R/tmp/box.log"
   hal wifi_ap_rescue
-  check '[ "$(rc wifi_ap_rescue)" = 0 ] && called "ap start iface=sta0" && grep -q "^\[radio_hal\] \[up [0-9.]*\] wifi_ap_rescue: the phone has the AP.s configuration, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up$" "$R/tmp/box.log"' \
+  check '[ "$(rc wifi_ap_rescue)" = 0 ] && called "ap start iface=sta0" && grep -q "^\[radio_hal\] \[up [0-9.]*\] wifi_ap_rescue: a phone asks for the AP.s configuration or has it, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up$" "$R/tmp/box.log"' \
     "no hostapd and no bring-up: the AP brought up, said in the box log as a rescue"
   check '[ "$(grep -c . "$R/tmp/box.log")" = 2 ] && grep -q "wifi_ap_rescue asked at up [0-9.]*: started, the AP serving on sta0, channel 36$" "$R/tmp/box.log"' \
     "  then its outcome: two lines in all"

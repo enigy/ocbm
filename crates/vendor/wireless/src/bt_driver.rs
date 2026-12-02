@@ -473,9 +473,20 @@ fn process_one(
                 return false;
             }
         }
-        let Some(cfg) = crate::wifi_handoff::read_hostapd_ap_config() else {
-            log("RX 0x5702 RequestAccessoryWiFiConfig -- no AP config readable; not replying");
-            return false;
+        // The ordering rule (2 Dec 2026): no 0x5703 names a channel before the AP is enabled on it, by the AP layer's
+        // word and hostapd's (wifi_handoff::config_when_up). An AP not up and not coming up is asked of the seam's
+        // rescue here; past the bound nothing is sent, and the phone asks again.
+        let cfg = match crate::wifi_handoff::config_when_up(abort) {
+            Ok((cfg, note)) => {
+                if let Some(n) = note {
+                    log(&format!("RX 0x5702 RequestAccessoryWiFiConfig -- {n}"));
+                }
+                cfg
+            }
+            Err(why) => {
+                log(&format!("RX 0x5702 RequestAccessoryWiFiConfig -- {why}; not replying (the phone asks again)"));
+                return false;
+            }
         };
         log(&format!(
             "RX 0x5702 RequestAccessoryWiFiConfig -> replying 0x5703 (ssid={:?} ch={:?} sec={:?})",
