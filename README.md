@@ -9,7 +9,8 @@ CarPlay, wired and wireless, over one open transport (OCBM), with the host app
 
 > **License:** [Unlicense](LICENSE) — public domain. The code is original; external projects
 > were reference points only, and what was consulted is recorded in [NOTICE.md](NOTICE.md). The
-> adapter's `carplayd` links libfdk-aac, which carries its own licence (see NOTICE.md).
+> adapter's `carplayd` links libfdk-aac, and its `ocbm-wpa_supplicant` is wpa_supplicant (BSD) with
+> libnl (LGPL-2.1): each carries its own licence (see NOTICE.md).
 
 > **Scope & authorization:** licensed Apple/MFi developer, genuine hardware, ordinary accessory development — not security work. See [docs/ops/07_AUTHORIZATION.md](docs/ops/07_AUTHORIZATION.md).
 

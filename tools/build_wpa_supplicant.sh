@@ -16,7 +16,9 @@
 # Each is checked against the SHA-256 pinned below before anything is unpacked, and nothing from them runs but their
 # own configure and make, in $WPA_DIR/src, away from the repository's scripts. The pins are set at the first download,
 # after comparing each archive with what its publisher (or a distribution's package recipe) lists; until then this
-# script refuses to build.
+# script refuses to build. Their licences, and how to rebuild with a modified libnl (LGPL-2.1: set NL_SHA256 to the
+# modified archive's), are in ccpa/wpa_supplicant/wpa_supplicant.NOTICE, which the image carries; each release that
+# ships the program attaches both archives.
 #
 # Recipe read from the outside pull request's tools/build_wpa_supplicant.sh (enigy/ocbm#2), written anew: why nl80211
 # and not WEXT alone (WEXT does not pass a beacon's RSNXE up from the scan, and the 4-way handshake then fails against
@@ -50,6 +52,14 @@ tar -xzf "$W/dl/$NL_TGZ" -C "$W/src"
 WPA_SRC=$W/src/${WPA_TGZ%.tar.gz}
 NL_SRC=$W/src/${NL_TGZ%.tar.gz}
 [ -d "$WPA_SRC/wpa_supplicant" ] && [ -d "$NL_SRC/lib" ] || die "the archives did not unpack as expected"
+# The notice the installer image carries beside the program (tools/make_ocbm_installer.sh: NOTICE.wpa_supplicant, as
+# libfdk-aac's NOTICE travels with carplayd) holds wpa_supplicant's README, where its BSD licence is (COPYING only points
+# there), and libnl's COPYING, the LGPL-2.1, word for word. Checked against these archives before anything is built, so
+# a new version of either cannot ship under the old one's licence text.
+NOTICE=$REPO/ccpa/wpa_supplicant/wpa_supplicant.NOTICE
+python3 -I -c 'import sys; n = open(sys.argv[1], "rb").read(); sys.exit(any(open(p, "rb").read() not in n for p in sys.argv[2:]))' \
+  "$NOTICE" "$WPA_SRC/README" "$NL_SRC/COPYING" \
+  || die "$NOTICE does not hold $WPA_TGZ's README and $NL_TGZ's COPYING word for word: bring it up to date first"
 
 CC_ARM="zig cc -target arm-linux-musleabihf -mcpu=cortex_a7"
 export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$W/zigcache}" ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-$W/zigcache}"
@@ -85,7 +95,4 @@ EOF
     make -j8 wpa_supplicant >/dev/null )
 
 install -m 755 "$WPA_SRC/wpa_supplicant/wpa_supplicant" "$W/install/ocbm-wpa_supplicant"
-# The licences travel with the binary (libnl is linked statically from the release named above, unmodified).
-install -m 644 "$WPA_SRC/COPYING" "$W/install/NOTICE.wpa_supplicant"
-install -m 644 "$NL_SRC/COPYING" "$W/install/NOTICE.libnl"
 echo "built  $W/install/ocbm-wpa_supplicant ($(wc -c < "$W/install/ocbm-wpa_supplicant") bytes)"

@@ -1,8 +1,9 @@
 # Third-party material and reference points
 
 The code in this repository is original work. Nothing here is copied from another
-project. Several external sources were used as *reference* — to learn a wire format, a
-constant, or a behaviour — and are recorded here so the distinction is on the record.
+project but the licence notices named below. Several external sources were used as
+*reference* — to learn a wire format, a constant, or a behaviour — and are recorded here so
+the distinction is on the record.
 
 ## Referenced, not incorporated
 
@@ -25,6 +26,29 @@ Fraunhofer's own licence, which this dedication does not and cannot waive:
   notes repeat it;
 - each OCBM release from 1.0.5 on carries the library's source as it was built (a `git archive`
   of tag `v2.0.3`) as a release asset.
+
+## Built from unmodified source, not vendored
+
+**wpa_supplicant 2.11 with libnl 3.12.0** — the Wi-Fi link's station, `ocbm-wpa_supplicant`
+(`/usr/sbin/ocbm-wpa_supplicant` on the adapter), is wpa_supplicant 2.11 statically linked with
+libnl 3.12.0 (its `libnl-3` and `libnl-genl-3`), both unmodified. Neither source is included here:
+`tools/build_wpa_supplicant.sh` builds the program from the two release archives,
+https://w1.fi/releases/wpa_supplicant-2.11.tar.gz and
+https://github.com/thom311/libnl/releases/download/libnl3_12_0/libnl-3.12.0.tar.gz, each checked
+against the SHA-256 pinned in the script. Each is its authors' software under its own licence,
+which this dedication does not and cannot waive:
+
+- wpa_supplicant: the BSD license (the one with the advertisement clause removed), in its
+  `README`; libnl: the GNU Lesser General Public License, version 2.1, its `COPYING`;
+- the notice is [`ccpa/wpa_supplicant/wpa_supplicant.NOTICE`](ccpa/wpa_supplicant/wpa_supplicant.NOTICE):
+  that `README` and that `COPYING` verbatim (the build refuses archives whose texts it does not
+  hold), libnl's copyright notices, where both sources are, and how to rebuild the program with
+  a modified libnl;
+- every installer image that carries the program carries the same file as
+  `tmp/ocbm/NOTICE.wpa_supplicant` (not placed on the adapter's flash), and each release's notes
+  repeat both licences;
+- each OCBM release from 3.0.0 on that ships the program carries both archives as they were
+  built, `wpa_supplicant-2.11.tar.gz` and `libnl-3.12.0.tar.gz`, as release assets.
 
 ## Patents
 

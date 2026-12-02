@@ -44,6 +44,8 @@ mkdir -p "$T/img"; tar -xzf "$T/u.tgz" -C "$T/img"
 check '( cd "$T/img/tmp/ocbm" && sha256sum -c SHA256SUMS >/dev/null 2>&1 )' "the payload manifest verifies"
 check 'grep -q "^need_kb=[0-9]" "$T/img/tmp/ocbm/BUDGET"' "BUDGET carries need_kb"
 check 'cmp -s "$REPO/ccpa/carplayd/fdk-aac.NOTICE" "$T/img/tmp/ocbm/NOTICE.fdk-aac"' "the image carries libfdk-aac's NOTICE verbatim"
+check '[ ! -e "$T/img/tmp/ocbm/NOTICE.wpa_supplicant" ] && [ ! -e "$T/img/tmp/ocbm/NOTICE.libnl" ]' \
+  "  with no supplicant in it, no supplicant notice"
 if grep -q '^# OCBM_STAGE_C_PLACEHOLDER' "$REPO/ccpa/installer/ocbm_finish.sh"; then
   check 'head -1 "$T/img/tmp/ocbm/VERSION" | grep -q "^1.0.0-bench ocbm "' "with the Stage C placeholder, VERSION says bench"
 fi
@@ -75,6 +77,20 @@ printf 'x' > "$T/wpa/ocbm-wpa_supplicant"; printf 'x' > "$T/wpa/ocbm-wpa_cli"; c
 have_wpa="$(WPA_INSTALL_DIR="$T/wpa" bash "$HERE/make_ocbm_installer.sh" --list | grep -E 'wpa' | LC_ALL=C sort -u | tr '\n' ' ')"
 check '[ "$have_wpa" = "usr/sbin/ocbm-wpa_supplicant " ]' "a built supplicant joins the payload under OCBM's own name, and no wpa_cli does"
 check 'grep -qx "usr/sbin/ocbm-wpa_cli" "$REPO/ccpa/installer/retired.list"' "  one a bench package placed is retired"
+# Its notice travels with it, as libfdk-aac's does: the repository's, verbatim, and the image refused without one.
+BIN_DIR="$T/bin" IRS_BIN="$T/irs" INSTALLER_DIR="$T/inst" WPA_INSTALL_DIR="$T/wpa" \
+  bash "$HERE/make_ocbm_installer.sh" "$T/outw" > "$T/buildw.log" 2>&1
+bash "$HERE/make_update_img.sh" unpack "$T/outw/A15W_Update.img" "$T/uw.tgz"
+mkdir -p "$T/imgw"; tar -xzf "$T/uw.tgz" -C "$T/imgw"
+check 'cmp -s "$REPO/ccpa/wpa_supplicant/wpa_supplicant.NOTICE" "$T/imgw/tmp/ocbm/NOTICE.wpa_supplicant" && [ -x "$T/imgw/tmp/ocbm/usr/sbin/ocbm-wpa_supplicant" ]' \
+  "with the supplicant, the image carries its notice verbatim"
+check '[ ! -e "$T/imgw/tmp/ocbm/NOTICE.libnl" ] && ! find "$T/imgw/tmp/ocbm/usr" "$T/imgw/tmp/ocbm/script" "$T/imgw/tmp/ocbm/etc" -name "NOTICE*" | grep -q .' \
+  "  one file, beside the payload and never in it (not placed: nothing on flash, nothing in BUDGET)"
+wn="$REPO/ccpa/wpa_supplicant/wpa_supplicant.NOTICE"
+check 'grep -qF "Redistribution and use in source and binary forms" "$wn" && grep -qF "2. Redistributions in binary form must reproduce" "$wn" && grep -qF "GNU LESSER GENERAL PUBLIC LICENSE" "$wn" && grep -qF "Version 2.1, February 1999" "$wn" && grep -qF "END OF TERMS AND CONDITIONS" "$wn" && grep -qF "libnl-3.12.0.tar.gz" "$wn" && grep -qF "NL_SHA256" "$wn"' \
+  "  which holds the BSD terms, the LGPL-2.1 whole, libnl's source and how to rebuild with a modified one"
+check '! BIN_DIR="$T/bin" IRS_BIN="$T/irs" INSTALLER_DIR="$T/inst" WPA_INSTALL_DIR="$T/wpa" WPA_NOTICE="$T/no_such_notice" bash "$HERE/make_ocbm_installer.sh" "$T/out3" >/dev/null 2>&1' \
+  "  the builder refuses a supplicant without its notice"
 check '! bash "$HERE/make_ocbm_installer.sh" --list | grep -qx "usr/sbin/wpa_supplicant"' \
   "never usr/sbin/wpa_supplicant: the vendor's dispatcher reads it as STA mode on every unit"
 mkdir -p "$T/noinst"; cp "$REPO/ccpa/installer/"* "$T/noinst/"; rm -f "$T/noinst/ocbm_dispatch.sh"

@@ -67,6 +67,12 @@ Each is a sibling crate (`Cargo.toml` + `src/`), cross-built for `armv7-unknown-
 | `carplayd/` | AirPlay receiver — pairing; SETUP/RECORD answered from the app-pushed YAML; forward-encrypted A/V forwarding — the box never decrypts media by design (in-binary floor `fwd_enc()` in `../crates/vendor/receiver/src/levers.rs`; `OCBM_FWD_ENC` is the current-state mechanism) — input uplink. Links libfdk-aac for the AAC-ELD mic uplink; its licence is `carplayd/fdk-aac.NOTICE` |
 
 The radio/link glue lives in the vendor crates under `../crates/vendor/`.
+
+`wpa_supplicant/` holds no source: its `wpa_supplicant.NOTICE` is the notice of the Wi-Fi link's station,
+`/usr/sbin/ocbm-wpa_supplicant` (wpa_supplicant 2.11 with libnl 3.12.0, unmodified, which
+`../tools/build_wpa_supplicant.sh` builds from their release archives): wpa_supplicant's BSD licence and libnl's
+LGPL-2.1 verbatim, where the sources are and how to rebuild with a modified libnl. The installer image carries it beside
+the program as `NOTICE.wpa_supplicant` ([`../NOTICE.md`](../NOTICE.md)).
 See [`../docs/carplay/01_OCBM_PROTOCOL.md`](../docs/carplay/01_OCBM_PROTOCOL.md) and [`../docs/ops/04_OPEN_ITEMS.md`](../docs/ops/04_OPEN_ITEMS.md).
 Build: **`./build.sh`** from the repo root. Do not invoke `cargo zigbuild` bare — Homebrew's `rustc`
 shadows rustup's and has no `armv7-unknown-linux-musleabihf` std, and carplayd's eld-codec needs the
