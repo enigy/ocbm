@@ -10,8 +10,9 @@ CarPlay, wired and wireless, over one open transport (OCBM), with the host app
 > **License:** [Unlicense](LICENSE) — public domain. The code is original; external projects
 > were reference points only, and what was consulted is recorded in [NOTICE.md](NOTICE.md). The
 > adapter's `carplayd` links libfdk-aac, its `ocbm-wpa_supplicant` is wpa_supplicant (BSD) with
-> libnl (LGPL-2.1), and every program on it links musl (MIT), the C library: each carries its own
-> licence (see NOTICE.md).
+> libnl (LGPL-2.1), every program on it links musl (MIT), the C library, and its Rust programs link
+> crates from crates.io, the Rust standard library and zig's runtime (MIT, Apache-2.0, BSD-3-Clause
+> and others): each carries its own licence (see NOTICE.md).
 
 > **Scope & authorization:** licensed Apple/MFi developer, genuine hardware, ordinary accessory development — not security work. See [docs/ops/07_AUTHORIZATION.md](docs/ops/07_AUTHORIZATION.md).
 

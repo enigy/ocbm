@@ -1234,7 +1234,15 @@ The macOS host app (`host/MacHost`) left the tree in OCBM 1.0.5; its items are a
   (`tmp/ocbm/NOTICE.*`, beside the payload, never placed) and in each release's notes, while 3.0.0's package places
   `ocbm-wpa_supplicant`. Done for 3.0.0, the same day: the image's `NOTICE.musl` (`ccpa/musl/musl.NOTICE`, the C library
   zig links into every program), beside `NOTICE.fdk-aac` and `NOTICE.wpa_supplicant`, and the supplicant's compiler
-  pinned for its rebuild with a modified libnl (zig 0.17.0, `tools/build_wpa_supplicant.sh`).
+  pinned for its rebuild with a modified libnl (zig 0.17.0, `tools/build_wpa_supplicant.sh`). Also done for 3.0.0, the
+  same day (the owner's choice to close it now): the Rust programs' notice, `ccpa/rust/rust.NOTICE` (the crates,
+  the Rust standard library, libunwind and zig's runtime in `ocbmd`, `btd` and `carplayd`), written by
+  `tools/rust_notice.py`, checked against `Cargo.lock` in `tools/run_tests.sh` and CI, and attached to both releases
+  as `NOTICE.rust`. (3) It does not cover `iap2d` and `iap_role_switch`, which OCBM carries as 2.0.0's
+  builds, made with another toolchain (`iap2d`'s `.comment` names rustc 1.101.0-nightly (1c3a65069 2026-11-02) and
+  clang 21.1.0, `iap_role_switch`'s clang 21.1.0; zig 0.17.0's is 22.1.8): what they link cannot be established from
+  this tree, so they are listed as not covered. The gap closes when they are next built from this tree and the notice
+  is written then.
 
 ---
 
