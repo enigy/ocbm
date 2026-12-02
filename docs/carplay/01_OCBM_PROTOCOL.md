@@ -774,12 +774,14 @@ list after its status as in `MGMT_WIFI_LINK` v2's:
 [name_len u8 1..32][name][freq u16 LE, MHz][signal i8, dBm][security u8][flags u8]
 ```
 
-- `status`: `0` OK; `1` BUSY, a FRESH could not run now (below): ask again in a few seconds; `2` FAILED, the last FRESH's
-  scan failed or did not end, or the request was malformed (any other length or kind: no list, nothing starts); `3`
-  NO_RADIO, this adapter has no station to scan with (one wireless interface, no mapped radio backend, no supplicant),
-  for the boot; `4` SCANNING, a FRESH's scan is under way; `5` BUSY_AP, a scan is refused only because the CarPlay access
-  point holds the station's interface and no link is stored: a FORCE scan would work, at the cost of restarting CarPlay
-  (below). A FORCE's outcome is a FRESH's (FORCE below; "FRESH" in this section covers both unless it says otherwise).
+- `status`: `0` OK; `1` BUSY, a FRESH could not run now: something short is under way on the radio (below, each with
+  what ends it): ask again in a few seconds; `2` FAILED, the last FRESH's scan failed or did not end, or the request was
+  malformed (any other length or kind: no list, nothing starts); `3` NO_RADIO, this adapter has no station to scan with
+  (one wireless interface, no mapped radio backend, no supplicant), for the boot; `4` SCANNING, a FRESH's scan is under
+  way; `5` BUSY_AP, a scan is refused only because the CarPlay access point holds the station's interface (with no link,
+  the key alone, or a link set up while that AP served its session): a FORCE scan works, at the cost of restarting
+  CarPlay (below). A FORCE's outcome is a FRESH's (FORCE below; "FRESH" in this section covers both unless it says
+  otherwise). Since 1 Dec 2026 (the owner's decision) Carlink sends FORCE itself whenever a Refresh meets `1` or `5`.
 - `age`: how many seconds ago the OLDEST entry of the list was heard, at most `0xFFFE`; `0xFFFF` with no list (none
   heard since ocbmd started, or not known).
 - The entries, `count` of them, at most 32, one per NETWORK NAME: the adapter collapses duplicates (a name on several
@@ -817,42 +819,58 @@ time, waits 5 s for an answer and 10 s for the line, a full scan can outlast bot
 link (below); the lane's other long jobs (`MGMT_UPDATE`, `MGMT_WIFI_LINK`'s apply) answer at once and are followed the
 same way.
 
-BUSY, when a FRESH would meet: a CarPlay session starting (`/tmp/session_healthy` not 1, and a phone in its Bluetooth
-phase (`/tmp/bt_phase` 1 to 6) or handed the AP (`/tmp/carplay_transport`), or a host's or the adapter's own session
-raised `/tmp/host_present` under 40 s ago, by the uptime ocbmd stamped then: the station keeper's own quiet); a radio
-bring-up holding the wlan lock (an AP's start, the boot preload, the set-up network's); with no hotspot set up, an AP on
-the station's interface other than the CarPlay AP of an adapter with no link (the set-up network; the key alone's AP, a
-link being stored); in the hotspot mode, hostapd starting, the keeper's pause for a CarPlay start, or the keeper or its
-supplicant not up. Every one of these stays `1`; only the state below is `5`.
+BUSY, when a FRESH would meet something short under way, each ending by itself: a CarPlay session starting
+(`/tmp/session_healthy` not 1, and a phone in its Bluetooth phase (`/tmp/bt_phase` 1 to 6) or handed the AP
+(`/tmp/carplay_transport`), or a host's or the adapter's own session raised `/tmp/host_present` under 40 s ago, by the
+uptime ocbmd stamped then: the station keeper's own quiet, over once the session streams or fails, the host's rule after
+40 s); a radio bring-up holding the wlan lock (an AP's start, the boot preload, the set-up network's, a forced scan's
+restart: seconds, the longest about 25 s); the set-up network on the station's interface (ocbmd ends it at a USB host's
+first frame); in the hotspot mode, hostapd starting (the AP layer's start, about 12 s, 25 s with its one retry), the
+keeper's pause for a CarPlay start (as the quiet above), a join under way (two of the keeper's passes, 4 s), or the
+keeper or its supplicant not up (its start or restart: the keeper before stops within 30 s, usually 2 to 4 s; with none
+running, ocbmd's watch, a look every 10 s, starts one). A FORCE is not held by
+the CarPlay start's quiet or the keeper's pause (1 Dec 2026), only by the others, and by a call (below). Since 1 Dec 2026
+no state answers `1` for as long as a session runs: before, a FRESH said `1` for the whole session wherever the CarPlay AP
+held the station's interface with a link stored (the key alone, a link set up while that AP ran) and wherever a link's AP
+served its session on as its link was removed (the owner's truck, 1 Dec: every Refresh `1`, for good).
 
-**BUSY_AP: with no link stored, the CarPlay AP holds the station's interface.** An adapter with no link runs its AP as
-2.7.1 does, on the first wireless interface, the station's `sta0`; the other, `wlan0`, is the driver's uAP interface,
-and the IW416's factory moal (437.p20) will not make it a station: its `woal_cfg80211_change_virtual_intf` says "Skip
-change virtual intf type on uap", and nothing on the adapter can add an interface. That AP is up from a host's arrival
-to its departure whenever wireless is on, phone or no phone (the supervisor raises it beside Bluetooth as the host comes,
-`ap_enabled` about 1.2 s after), so with no link a FRESH meets it for the whole of a host's session over USB: the first
-set-up's usual state. There a FRESH's outcome is `5` (the first build of 30 Nov said `1`), and only when a FORCE could
-scan: an adapter with no station to scan with says `3` there, as it does with no AP up. FRESH scans with no AP up
-(`wireless: false`, the radios inhibited, a wired session holding them) and with a link set up (both modes put the AP on
-`wlan0`, the station on `sta0`). Moving the no-link AP to `wlan0` too would make a FRESH work in every state, at the cost
-of changing every no-link adapter's radio from 2.7.1's (the owner's decision; not built).
+**BUSY_AP: the CarPlay AP holds the station's interface.** An adapter with no link runs its AP as 2.7.1 does, on the first
+wireless interface, the station's `sta0`; the other, `wlan0`, is the driver's uAP interface, and the IW416's factory moal
+(437.p20) will not make it a station: its `woal_cfg80211_change_virtual_intf` says "Skip change virtual intf type on
+uap", and nothing on the adapter can add an interface. That AP is up from a host's arrival to its departure whenever
+wireless is on, phone or no phone (the supervisor raises it beside Bluetooth as the host comes, `ap_enabled` about 1.2 s
+after), so with no link a FRESH meets it for the whole of a host's session over USB: the first set-up's usual state. The
+same AP holds `sta0` with the key alone stored (no hotspot, no mode `ap`), and when a hotspot or mode `ap` is set up while
+it serves a session (the session keeps it until its end). There a FRESH's outcome is `5` (the first build of 30 Nov said
+`1`; the key alone and a link set up meanwhile said `1` until 1 Dec), and only when a FORCE could scan: an adapter with no
+station to scan with says `3` there, as it does with no AP up. Which interface the AP serves is read from the
+configuration it runs (its `interface=`), never inferred from the link: FRESH scans beside an AP on `wlan0` (mode `ap`'s,
+the hotspot mode's, or a link's AP that serves its session on after the link was removed, 1 Dec 2026), and with no AP up
+(`wireless: false`, the radios inhibited, a wired session holding them). Moving the no-link AP to `wlan0` too would make a
+FRESH work in every state, at the cost of changing every no-link adapter's radio from 2.7.1's (the owner's decision; not
+built).
 
-FORCE (`0x02`; the owner's decision of 30 Nov 2026, "Option B"): Carlink sends it only when the driver asked for it after
-a `5` ("Scan anyway: CarPlay will restart"). It answers as FRESH does (`4` at once, `0` with a list under 10 s old, `2`
-when nothing could start), and its outcome is polled with LAST the same way. In the BUSY_AP state it takes the AP down,
-scans every channel on both bands with its own supplicant on `sta0` (FRESH's no-link path), then brings the AP back
-exactly as a normal session start does, so the phone's CarPlay reconnects by itself: the phone's CarPlay session is ended
-first, by the session's normal teardown (as `MGMT_RESTART_WIRELESS` ends it), so the phone is not left on a network that
-went away; the AP comes back on its own channel and settings; the bonded phone is paged again at once by the session's
-start, its defaults unchanged. The host stays connected throughout and sees the phone's session end and start again
-through the usual messages (`CT_PROJ_MODE` to none and back, `CT_BT_PHASE`, the video's new key), as after Restart
-wireless: nothing of it is an adapter fault. CarPlay is gone for about 15 to 20 s (as built: "Where it scans",
-below). If the scan fails, the AP comes back all the same. In any other state FORCE is FRESH: it never takes down an AP
-a scan can run beside, and never touches the hotspot mode's or mode `ap`'s arrangement. FORCE is never implied: a FRESH
-in the BUSY_AP state still ends in `5`.
+FORCE (`0x02`; the owner's decision of 30 Nov 2026, "Option B"; since 1 Dec, the owner's: "I would rather supersede the
+existing connection and interrupt CarPlay than cause confusion to the user on why it's busy", so Carlink sends it on any
+Refresh that meets `1` or `5`, and no "Scan anyway" step). It answers as FRESH does (`4` at once, `0` with a list under
+10 s old, `2` when nothing could start), and its outcome is polled with LAST the same way. In every BUSY_AP state it takes
+the AP down (mode `ap`'s too), scans every channel on both bands with its own supplicant on `sta0` (FRESH's no-link
+path), then brings the AP back exactly as a normal session start does, where it belongs then (no link or the key alone:
+on `sta0`, 2.7.1's; a hotspot stored: on `wlan0` following the station, whose keeper starts its supplicant once the scan
+is over; mode `ap`: on `wlan0` on its band), so the phone's CarPlay reconnects by itself: the phone's CarPlay session is
+ended first, by the session's normal teardown (as `MGMT_RESTART_WIRELESS` ends it), so the phone is not left on a network
+that went away; the bonded phone is paged again at once by the session's start, its defaults unchanged. The host stays
+connected throughout and sees the phone's session end and start again through the usual messages (`CT_PROJ_MODE` to none
+and back, `CT_BT_PHASE`, the video's new key), as after Restart wireless: nothing of it is an adapter fault. CarPlay is
+gone for about 15 to 20 s (as built: "Where it scans", below). If the scan fails, the AP comes back all the same. In any
+other state FORCE is FRESH, except that the CarPlay start's quiet and the keeper's pause do not hold it (a start under
+way may stall for the scan's seconds, or restart with it): it never takes down an AP a scan can run beside, and never
+touches the hotspot mode's or mode `ap`'s arrangement. FORCE is never implied: a FRESH in a BUSY_AP state still ends in
+`5`.
 During a call, as far as the adapter can tell (the head unit's microphone stream to the phone open: a call from dialling
-or answering to its end, and Siri), a FORCE in the BUSY_AP state ends in `1` and nothing restarts; a call still ringing
-opens no such stream, so Carlink offers no FORCE while it shows any call.
+or answering to its end, and Siri), a FORCE in a BUSY_AP state ends in `1` and nothing restarts, until the call ends (the
+owner's rule of 30 Nov, kept on 1 Dec); a call still ringing opens no such stream, which the adapter cannot see, so a host
+sends no FORCE while it shows any call.
 
 Where it scans. ocbmd runs `/script/wifi_sta.sh scan fresh|force|last` (`force call` while the head unit's
 microphone stream to the phone is open, carplayd's `uplink on`) and reads its stdout through a pipe: the list as
@@ -862,16 +880,23 @@ The hotspot mode: that entry takes the seam's wlan lock (busy when it is held) a
 through `/tmp/wifi_scan_ask` (a number; its answer in `/tmp/wifi_scan_done`, the number and `ok`, `busy` or `failed`,
 30 s at most), which scans between its own steps, so no look, pause or join of its own meets it (a join under way
 finishes first). Its supplicant probes for the stored hotspot by name in that scan too (`scan_ssid=1`: wpa_supplicant
-adds it to a manual scan itself), so a hotspot with its name hidden is listed. With no hotspot set up (no link, the key
-alone, mode `ap`): `radio_hal.sh wifi_scan`, under the wlan lock: this unit's driver loaded if it is not (it stays
-loaded, as after a session), the station's interface (`sta0` on the IW416) up, a supplicant of its own with no network
-and a control socket of its own, one scan, its list, then that supplicant stopped and the interface down again if it
-was down. FORCE in the BUSY_AP state, as built (30 Nov 2026; not benched): under that wlan lock, held to the end, the
+adds it to a manual scan itself), so a hotspot with its name hidden is listed. A FORCE there asks the keeper with its
+word (`<number> force`), which its pause for a CarPlay start does not hold (1 Dec 2026). Where the CarPlay AP still holds
+the station's interface (raised before the hotspot was set up: the keeper waits for it to go, with no supplicant of its
+own), a FRESH answers `busy_ap` and a FORCE goes to the seam's forced scan below; its keeper waits for the scan's control
+directory as for any scan of the seam's, then starts its supplicant. With no hotspot set up (no link, the key alone, mode
+`ap`): `radio_hal.sh wifi_scan`, under the wlan lock: this unit's driver loaded if it is not (it stays loaded, as after a
+session), the station's interface (`sta0` on the IW416) up, a supplicant of its own with no network and a control socket
+of its own, one scan, its list, then that supplicant stopped and the interface down again if it was down. A keeper's
+station still up there (its DHCP client and supplicant, the link removed a moment ago and the keeper not yet stopped:
+1 Dec 2026) is stopped first, never a second supplicant beside it. FORCE in a BUSY_AP state, as built (30 Nov 2026,
+every such state since 1 Dec; not benched): under that wlan lock, held to the end, the
 verb writes `scan` into the supervisor's restart flag (`/tmp/wireless_restart`, the one `MGMT_RESTART_WIRELESS` sets),
 which the supervisor takes within its 1 s tick and answers with the session's normal teardown (btd and carplayd
 SIGTERMed, 1 s, SIGKILL; then the AP step, which waits for this lock; then Bluetooth down); the verb waits for btd to
 be gone (0.3 s at least, 4 s at most: btd's own exit stops the carplayd it spawned and waits for it, and the teardown
-SIGKILLs carplayd before btd), takes the AP down with that step's own function, scans as above, lets the lock go; the
+SIGKILLs carplayd before btd), makes the scan's control directory (a keeper waiting to start waits for it), takes the AP
+down with that step's own function (mode `ap`'s too, which that step leaves up), scans as above, lets the lock go; the
 teardown's AP step then finds nothing up, Bluetooth goes down, and the supervisor brings the session up as soon as the
 teardown is over (Bluetooth up, btd paging the bonded phones at once, the AP from its configuration beside it). No
 supervisor taking the flag within 5 s: `1`, the flag taken back, nothing done. From the timings in the code: the
@@ -887,7 +912,8 @@ scans, and nothing here sets how long it stays (wpa_supplicant's SCAN takes no d
 measured). So a phone's CarPlay on the adapter's AP stalls, picture and audio, for up to the scan's seconds (whether a
 phone ever drops its session over it is not known), and a Wi-Fi link riding this radio (mode `ap`'s AP, or the hotspot
 the station is joined to) closes if 6 s pass with nothing received (3 s before 1 Dec 2026): Carlink connects again and
-asks LAST. Hence the rules above: no FRESH in a CarPlay start, never two at once, and a scan under 10 s old reused.
+asks LAST. Hence the rules above: no FRESH in a CarPlay start (a FORCE goes ahead), never two at once, and a scan under
+10 s old reused.
 
 The 2.4 GHz energy detect (ADDENDUM 29): with a link set up, the scan's own supplicant starts after `ocbmd edmac`, as the
 keeper's does; an adapter with no link keeps the firmware's default (docs/wireless/01_BT_AND_RADIO.md, "REGULATORY":
@@ -897,18 +923,30 @@ found the hidden hotspot on channel 6, and what failed was its unicast exchange.
 Privacy: the names go to the host in this reply and nowhere else: no log line names one, no file holds one; the last
 list stays in ocbmd's RAM. The box log says counts and times: `[wifi_sta] [up N] host scan of every channel: ok in 4 s`
 (the hotspot mode), `[radio_hal] [up N] wifi_scan: every channel on sta0, its own supplicant: done in 4210 ms, then as it
-was` (no hotspot), `ocbmd wpa: list: 23 networks heard` (each list), and the refusals (`host scan: busy, CarPlay
-starting`, `wifi_scan: busy, the wlan lock held`, `wifi_scan: busy, an AP holds the station's interface`, `wifi_scan:
-busy, the CarPlay AP holds the station's interface (no link): a forced scan restarts CarPlay`, `wifi_scan: busy, a call
-(the microphone stream open): CarPlay not restarted`); a FORCE's restart: `[sup] wireless restart for a forced Wi-Fi
-scan: the session ends, and starts again once the scan is over`, then `[radio_hal] [up N] wifi_scan: forced: the
-session ended in 1420 ms, the AP down for 5230 ms, CarPlay restarting` (from the restart asked to the session's
-daemons gone; from the AP's teardown to the scan's end, the lock let go: the session's start raises it again).
+was` (no hotspot), `ocbmd wpa: list: 23 networks heard` (each list), one line for each decision: `wifi_scan: the AP
+serves wlan0, not the station's sta0: the scan runs beside it (CarPlay pauses for it, nothing restarts)`, `wifi_scan: no
+hotspot stored and the station still up (its keeper stopping): its DHCP client and supplicant stopped first, in N ms`,
+`host scan: forced in a CarPlay start: not held (that start may stall for the scan, or restart with it)`, `host scan of
+every channel (forced): ok in 4 s`, and the refusals (`host scan: busy, CarPlay starting`, `host scan: busy, CarPlay
+starting (the station paused)`, `host scan: busy, hostapd starting (the AP layer holds the station still)`, `host scan:
+busy, the station keeper's supplicant not up (the keeper starting, or stopping)`, `host scan: busy, no station keeper
+running (ocbmd starts one)`, `host scan: busy, the wlan lock held`, `host scan: busy, the CarPlay AP holds the station's
+interface sta0 (raised before the hotspot was set up): a forced scan restarts CarPlay`, `host scan: none, no supplicant
+on this adapter for a station`, `wifi_scan: busy, the wlan lock held`, `wifi_scan: busy, the set-up network holds the
+station's interface (ocbmd ends it at a USB host's first frame)`, `wifi_scan: busy, the CarPlay AP holds the station's
+interface (no link): a forced scan restarts CarPlay`, with `the link key alone, no hotspot`, `raised before the hotspot
+was set up` or `raised before mode ap was set up` in its place, `wifi_scan: busy, a call (the microphone stream open):
+CarPlay not restarted`; until 1 Dec 2026 also `wifi_scan: busy, an AP holds the station's interface`, the field log's
+line for good); a FORCE's restart: `wifi_scan: forced, the CarPlay AP holds the station's interface (no link): its
+session restarts around the scan`, `[sup] wireless restart for a forced Wi-Fi scan: the session ends, and starts again
+once the scan is over`, then `[radio_hal] [up N] wifi_scan: forced: the session ended in 1420 ms, the AP down for 5230
+ms, CarPlay restarting` (from the restart asked to the session's daemons gone; from the AP's teardown to the scan's end,
+the lock let go: the session's start raises it again).
 
 Example (the test vector in ocbmd's `scan.rs`): LAST answered with two networks, the list 3 s old: `Example Net` on
 channel 6 at -40 dBm, WPA2-PSK, the hotspot the link holds; and the 4 bytes `43 61 66 e9` (not UTF-8) on 36 at -71 dBm,
 open. Then a FRESH just started with nothing known yet. Then, with no link and the CarPlay AP up, LAST after that FRESH
-with nothing heard before (`5`, no list), and the FORCE the driver then asks for (the request, `[0x0F][0x02]`).
+with nothing heard before (`5`, no list), and the FORCE Carlink then sends (the request, `[0x0F][0x02]`).
 
 ```
 82 0f 00 03 00 02
