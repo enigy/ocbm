@@ -17,9 +17,16 @@ have their release texts in `releases/` only.
   tools/build_wpa_supplicant.sh, which refuses another; a build at the pin byte-identical to the benched supplicant),
   musl's notice (70c5f75: ccpa/musl/musl.NOTICE, musl's COPYRIGHT as zig 0.17.0 carries it, the image's NOTICE.musl
   beside the payload, not placed) and two doc corrections (fe7f443: the hidden hotspot found by its name, README's
-  "(hotspot)"). The benched build is 8a8c92d; nothing after it changes a program or a payload script. Opt-in: with no
-  Wi-Fi link set up nothing of the link runs (its AP on `sta0`, as in 2.7.1), but for the exceptions under Upgrade
-  notes.
+  "(hotspot)"), then the Rust programs' notice (86dedc0, f3f387e, bee9056: ccpa/rust/rust.NOTICE, written by
+  tools/rust_notice.py and checked against Cargo.lock, the image's NOTICE.rust beside the payload, not placed), then the
+  release review's fixes of 2 Dec (<REVIEW_FIXES>): the set-up network off (every start writes /etc/ocbm/wifi_setup_off,
+  radio_hal.sh's setup_ap_on refuses without a bench switch, OCBM_WIFI_RESET removes the link alone), OCBM_WIFI_RESET's
+  rename first (a stick that cannot be written no longer repeats it every 2 s), both packers refusing a payload without
+  ocbm-wpa_supplicant unless OCBM_BENCH_WITHOUT_SUPPLICANT=1, and docs. The benched build is 8a8c92d; nothing after it
+  changes a program, but the review's fixes change four payload scripts (ocbm_dispatch.sh and radio_hal.sh;
+  ocbm_revert.sh and stock_restore_box.sh in comments only), so the release build needs a bench of its own (Before
+  merging). Opt-in: with no Wi-Fi link set up nothing of the link runs (its AP on `sta0`, as in 2.7.1), but for the
+  exceptions under Upgrade notes.
   - the link (ff18b22, 968778c, 442234f, 08fc814, 0f14b3e, bcf0233, 9427e12, 269f1f7, 0ab8448): OCBW v1 on TCP 7020
     (`crates/ocbm-link`: HMAC-SHA256 proofs, HKDF-SHA256, ChaCha20-Poly1305 records), `_ocbm._tcp` over mDNS, one host
     at a time over USB or Wi-Fi, a USB frame first; the dead-link rule 6 s, as Carlink's (0ab8448, was 3 s);
@@ -33,8 +40,8 @@ have their release texts in `releases/` only.
     power-up, on 2.4 GHz (channel 6) or 5 GHz, a band change on trial for 180 s;
   - M2, the adapter's own CarPlay session at power-up with a link set up (f1b5a88, e425a07, ada0a18, e5fe56b, 6c85edb):
     a host attaches at SUBSCRIBE, the phone's metadata replayed, 180 s for a first host and 60 s after the last;
-  - M3, the set-up network with no USB, OCBS v1 and its 4-digit code (674f6fa, 6d2b32a, a8cd03a, 5b4bf25, 769be05),
-    on a never-used adapter only, OCBM_WIFI_RESET on a stick the one way back: built, not benched;
+  - M3, the set-up network with no USB, OCBS v1 and its 4-digit code (674f6fa, 6d2b32a, a8cd03a, 5b4bf25, 769be05):
+    built, not benched, and shipped OFF (the release review's R1, <REVIEW_FIXES>; Not in this release, below);
   - the IW416's 2.4 GHz energy detect off with a link set up (4ec3555, `ocbmd edmac`, ADDENDUM 29);
   - MGMT_WIFI_SCAN, the networks the adapter's station hears (5837d86, c55b93d, 95f9190): LAST, FRESH and FORCE, and
     BUSY_AP, where a forced scan restarts CarPlay, never during a call;
@@ -48,12 +55,14 @@ have their release texts in `releases/` only.
     adapters, and its guards.
   Protocol additions, nothing retired: MGMT_WIFI_LINK 0x0E, MGMT_WIFI_SCAN 0x0F, CAP_WIFI_LINK 0x800, CAP_WIFI_SCAN
   0x1000, MGMT_INFO's `wifi_link`.
-- **Carlink 4.00 (v400): `wifi-link`, 101 commits on 3.31 (8f5bdd8) at d389565 (dbc5290 on 1 Dec, then the README's and
-  SECURITY's Wi-Fi link texts; 7fb2d72 is its [335] 3.35, the Wi-Fi link test build), plus the [400] commit** (version
-  4.00; the v2.7.1, v3.0.0 and installer-3.0.0 pins). It is v331 plus:
+- **Carlink 4.00 (v400): `wifi-link`, <CARLINK_COMMITS> commits on 3.31 (8f5bdd8) at <CARLINK_COMMIT> (dbc5290 on 1 Dec,
+  then the README's and SECURITY's Wi-Fi link texts, the set-up row hidden (1c1a838) and the release review's fixes;
+  7fb2d72 is its [335] 3.35, the Wi-Fi link test build), plus the [400] commit** (version 4.00; the v2.7.1, v3.0.0 and
+  installer-3.0.0 pins). It is v331 plus:
   - Adapter connection: Wi-Fi, USB direct (609a149) or USB bridge; the Wi-Fi link's two modes, Hotspot and Adapter's
-    Wi-Fi (e05f1d7, eb843ce, 504afba to ae61e85, f0ae407, 948a429, 4b44415, 2574802), and the set-up with no USB
-    (3d489f7, 5caa6bd, f129518; offered in Settings with no session, but it cannot reach an IW416 adapter: below);
+    Wi-Fi (e05f1d7, eb843ce, 504afba to ae61e85, f0ae407, 948a429, 4b44415, 2574802); the set-up with no USB (3d489f7,
+    5caa6bd, f129518) is built but hidden in 4.00 (1c1a838, `SETUP_NETWORK_OFFERED = false`): OCBM 3.0.0 offers no
+    set-up network, and the first set-up needs USB;
   - the hotspot picker from the adapter's own scan, Refresh scanning anyway (63b9778, 32571a7, c8180dc, 386bb22,
     c86b9b9, 4344546, 8e3dc16, 3bd257f, 8c6925b);
   - the set-up kept across a switch to USB (0590648), the road and status lines (d1b7206, 8aedb65, a533e92, ecd925b,
@@ -69,12 +78,24 @@ have their release texts in `releases/` only.
 - The Wi-Fi link's unbenched parts (docs/ops/04_OPEN_ITEMS.md, its item): mode ap's CarPlay and head unit together on
   one 2.4 GHz channel over long drives, the band trial's 180 s, a serializing driver's fresh read on the vehicle's
   module, the 6 s rule against a head unit's own scan, M2's phone audio with no host attached.
-- M3 on IW416 adapters, the ones OCBM ships on: it cannot work today. Its set-up network runs on 2.4 GHz channel 6 only
-  with no link set up (radio_hal.sh do_setup_ap_on), so without the energy-detect fix, which every path sends only with
-  a link (radio_ap_up.sh, radio_hal.sh's scan, the keeper), and the 28 Nov bench saw no beacon at 2.4 GHz without it;
-  M3 itself was never benched. Carlink's README now says the first set-up needs USB (d389565); Carlink's Settings still
-  offer "Set up over the adapter's Wi-Fi" with no session, and on such an adapter it ends in "No set-up Wi-Fi was
-  joined": the owner's call whether 4.00 hides it.
+- M3, the set-up network with no USB: OFF in 3.0.0 (the release review's R1; the owner's decision of 2 Dec that the
+  first Wi-Fi set-up needs USB). It was on by default on a never-used adapter and an open door: first-come trust over an
+  exchange nothing authenticates, so anyone in radio range could store a link key of their own and then hold the box
+  (console, file pushes, updates). On IW416 adapters it was silent only by accident (it runs on 2.4 GHz channel 6 with
+  no link set up, so without the energy-detect fix, and the 28 Nov bench saw no beacon at 2.4 GHz without it); an
+  RTL8822CS adapter, which the installer accepts, would have put it on the air. Now every OCBM start writes
+  /etc/ocbm/wifi_setup_off, radio_hal.sh's setup_ap_on refuses without a bench switch, OCBM_WIFI_RESET removes the link
+  alone, and Carlink 4.00 hides its set-up row (1c1a838); its README says the first set-up needs USB (d389565). Before
+  it comes back: an authenticated exchange, the 2.4 GHz fix with no link, a bench (docs/ops/04_OPEN_ITEMS.md).
+- An update pushed over the Wi-Fi link is kept or put back only once the adapter has heard a host after its restart:
+  a version whose Wi-Fi side never comes up waits in its trial until a USB session reaches it, and that session keeps
+  it (the self-test and the answer watch look at USB-era signals only; docs/ops/04_OPEN_ITEMS.md). The fix can ship
+  with the next package; 3.0.0's own update comes from 2.7.1 over USB and is unaffected. Said in v3.0.0.md.
+- carplayd's receiver kept to the adapter's own Wi-Fi in the Hotspot mode (the release review; the owner's decision of
+  2 Dec 2026: a known limit of 3.0.0, addressed in a later version). It listens on :5000 and sends its mDNS advert on
+  every interface, so every device on the hotspot reaches it; closing it is a carplayd change (carplayd would join the
+  package, and a new bench). Both release texts state it under Known limits, in the wording proposed to the owner;
+  docs/ops/04_OPEN_ITEMS.md keeps it open for a later version.
 - The no-link AP on `wlan0`, so that a scan never restarts CarPlay: not built, the owner's decision
   (docs/wireless/01_BT_AND_RADIO.md, "The station's scan for the host").
 - WPA3-only hotspots: the supplicant has no SAE.
@@ -89,31 +110,41 @@ have their release texts in `releases/` only.
 
 For the Mac to publish once Scott OKs them:
 
-- `releases/v3.0.0.md`: release v3.0.0, "OCBM 3.0.0", with four assets: ocbm-update-3.0.0.tgz,
-  ocbm-update-3.0.0.tgz.sha256, wpa_supplicant-2.11.tar.gz and libnl-3.12.0.tar.gz. New: the package carries
-  `ocbm-wpa_supplicant` (BSD and LGPL-2.1, licences in the notes) and not carplayd, so the fdk-aac source is not
+- `releases/v3.0.0.md`: release v3.0.0, "OCBM 3.0.0", with five assets: ocbm-update-3.0.0.tgz,
+  ocbm-update-3.0.0.tgz.sha256, wpa_supplicant-2.11.tar.gz, libnl-3.12.0.tar.gz and NOTICE.rust. New: the package
+  carries `ocbm-wpa_supplicant` (BSD and LGPL-2.1, licences in the notes) and not carplayd, so the fdk-aac source is not
   attached to it.
-- `releases/installer-3.0.0.md`: release installer-3.0.0, "OCBM 3.0.0 installer image", with five assets:
-  A15W_Update.img, A15W_Update.img.sha256, fdk-aac-2.0.3.tar.gz, wpa_supplicant-2.11.tar.gz and libnl-3.12.0.tar.gz.
+- `releases/installer-3.0.0.md`: release installer-3.0.0, "OCBM 3.0.0 installer image", with six assets:
+  A15W_Update.img, A15W_Update.img.sha256, fdk-aac-2.0.3.tar.gz, wpa_supplicant-2.11.tar.gz, libnl-3.12.0.tar.gz and
+  NOTICE.rust.
 
 Both bodies name their files ("Files on this release") before the licences. The two archives are attached as
 `scratchpad/wpa/dl` holds them, byte for byte the ones the build used (the pins below); fdk-aac-2.0.3.tar.gz as for
 2.5.0. Both name musl too (2 Dec: MIT, its COPYRIGHT in full, word for word as zig 0.17.0 carries it, which the image
 holds as NOTICE.musl) for the programs zig links it into, with no source attached (it is in zig, lib/libc/musl), and
-the zig the supplicant's rebuild needs, 0.17.0, pinned in `tools/build_wpa_supplicant.sh`.
+the zig the supplicant's rebuild needs, 0.17.0, pinned in `tools/build_wpa_supplicant.sh`. NOTICE.rust, on both
+releases, is `ccpa/rust/rust.NOTICE` at <COMMIT>, byte for byte the image's `tmp/ocbm/NOTICE.rust`: the crates, the
+Rust standard library, LLVM's libunwind and zig's runtime in ocbmd, btd and carplayd, each entry's licence texts in full
+(tools/rust_notice.py writes it, its test checks it against Cargo.lock). The update package carries no notice file, so
+v3.0.0 attaches it, as it names the supplicant's licences in its body.
 - `releases/carlink-v400.txt`: Carlink v400's annotated tag message (`git tag -a v400 -F releases/carlink-v400.txt`).
   Its subject is the release title and its body the notes; the workflow adds the commit list. The tagged commit's
   subject starts "[400]".
 
 They hold two placeholders for the Mac's build: <COMMIT> (three times in each OCBM text) and <NEED_KB> (twice in
-v3.0.0.md). The two source archives are the ones `tools/build_wpa_supplicant.sh` pins (SHA-256
-912ea06f... and fc51ca71...).
+v3.0.0.md). This file holds its own, for the Mac to fill at release: <REVIEW_FIXES> (the release review's commits on
+wifi-link), <CARLINK_COMMITS> and <CARLINK_COMMIT>. The two source archives are the ones `tools/build_wpa_supplicant.sh`
+pins (SHA-256 912ea06f... and fc51ca71...).
 
 The figures in them come from the docs: the step 1 needs (2,467 to 3,349 KB, docs/ops/00_BUILD_AND_DEPLOY.md), a final
 adapter's 4.2 to 4.7 MB free, the forced scan's 15 to 20 s without CarPlay, M2's 180 s and 60 s, the band trial's 180 s.
 A dry build of the package at 30aa391 with the benched 8a8c92d programs (`--from` the published v2.7.1 package's sums):
 "3.0.0 ocbm 30aa391", FROM_MIN 2.7.1, 14 files (13 plus retired.list), need_kb 1974, trial=no; its SHA256SUMS equal
-the payload sums of the benched 8a8c92d image, file for file.
+the payload sums of the benched 8a8c92d image, file for file. The release review's fixes change the sums of four of
+those scripts (ocbm_dispatch.sh, radio_hal.sh, ocbm_revert.sh, stock_restore_box.sh), none of the programs'. A dry
+build on 2 Dec at the fixes' head, with the same programs (all six byte-identical to bench_wifi24's): the package from
+2.7.1 still 14 files, need_kb 1977 (was 1974), 1,134,218 B (was 1,132,239); the image's BUDGET 3,257 KB (was 3,255),
+2,722,467 B; the bench package from every published version 3,927 KB (was 3,924), under final_kb 3,950.
 
 ## Upgrade notes
 
@@ -126,12 +157,13 @@ the payload sums of the benched 8a8c92d image, file for file.
   one step from any version (about 3.9 MB from 1.0.x, 3.5 MB from 2.0.0 to 2.7.0, 2 MB from 2.7.1).
 - **The link's files on flash:** /etc/ocbm/wifi_link (the link key; the hotspot's name and its WPA key's hash, or mode
   ap's band), wifi_link_channel, wifi_link_bssid, wifi_link_sta and wifi_session.yaml (the last host's config, for M2).
-  Going back to stock removes them; OCBM_WIFI_RESET on a stick removes the link and offers M3 at the next power-up.
-  /etc/ocbm/wifi_selfstart_off turns M2 off.
+  Going back to stock removes them; OCBM_WIFI_RESET on a stick removes the link, and offers no set-up network after it
+  (the link is set up again over USB). /etc/ocbm/wifi_selfstart_off turns M2 off. /etc/ocbm/wifi_setup_off, written at
+  every start, keeps the set-up network off.
 - **2.4 GHz:** with a link set up, IW416 adapters run with the radio's energy detect off (`ocbmd edmac`, once per driver
   load). For US vehicles only: the owner's scope of 1 Dec. Adapters with no link keep the firmware's default.
 - **With no link set up** nothing of the link runs, but a scan from Carlink 4.00's picker (FORCE) restarts CarPlay for
-  about 15 to 20 s, and a never-used adapter offers M3's set-up network 20 s into a start with no host.
+  about 15 to 20 s. No adapter offers M3's set-up network (off in 3.0.0).
 - **Going back to stock from a finished adapter wipes its paired phones.** Forget the adapter (CarLink-xxxx) on each phone
   first, and pair them again afterwards.
 
@@ -158,8 +190,19 @@ the payload sums of the benched 8a8c92d image, file for file.
   not placed (0 KB on flash; the image about 2.2 KB larger; the packages unchanged). ocbmd, btd, carplayd and the
   supplicant link zig 0.17.0's musl (their .comment: its clang and LLD 22.1.8, no object of Rust's own musl libc.a);
   iap2d and iap_role_switch are 2.0.0's builds, made with another zig (their .comment: clang and LLD 21.1.0), whose
-  musl version is not recorded here. At publishing: the image holds tmp/ocbm/NOTICE.wpa_supplicant and
-  tmp/ocbm/NOTICE.musl, and both source archives are attached to both releases, as listed above.
+  musl version is not recorded here. The Rust programs' notice (86dedc0, f3f387e, bee9056): ccpa/rust/rust.NOTICE, the
+  image's tmp/ocbm/NOTICE.rust, not placed. At publishing: the image holds tmp/ocbm/NOTICE.wpa_supplicant,
+  tmp/ocbm/NOTICE.musl and tmp/ocbm/NOTICE.rust, and both source archives and NOTICE.rust are attached to both releases,
+  as listed above.
+- [ ] A bench of the release review's script fixes (<REVIEW_FIXES>; no program changed): a fresh install's first start
+  and the update's first trial start from 2.7.1 each write /etc/ocbm/wifi_setup_off, no set-up network
+  (`[ocbmd] setup: no set-up network (/etc/ocbm/wifi_setup_off)`), and OCBM_WIFI_RESET from a writable stick and from
+  one mounted read-only (one line, no repeats).
+- [ ] The owner's decision on the installer image's room on a stock adapter (installer-3.0.0.md, Known limits): once.sh
+  counts the extras it removes at 0.7 of their size, and on the one stock adapter measured that count (about 3,470 KB
+  in all) falls short of the 3,641 KB the image needs (BUDGET 3,257 plus the 384 spare), though the room really there
+  after the removal (3,760 KB) fits. A dry build's own once.sh, run at that adapter's figures (1,680 KB free, its prune
+  at 2,560 KB by du), refuses it, the benched payload's image (3,255) as well: a stock install of 3.0.0 is unbenched.
 - [x] The docs that called the 2.4 GHz energy detect "the owner's decision before any release" record the 1 Dec decision
   (shipped as is, US vehicles only, no regional variants): wifi-link 45c6284, with one sentence in its README; both OCBM
   release texts here say it in one sentence too.

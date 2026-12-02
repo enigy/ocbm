@@ -20,7 +20,12 @@ The image also updates an adapter already on any OCBM from 1.0.1 to 2.7.1 once i
 
 No install is guaranteed to succeed. Until you remove the stock firmware, the adapter goes back to it by itself if OCBM fails its start-up self-test.
 
-Files on this release: A15W_Update.img and A15W_Update.img.sha256, and the source of the third-party software in the image (below): fdk-aac-2.0.3.tar.gz, wpa_supplicant-2.11.tar.gz and libnl-3.12.0.tar.gz.
+**Known limits:**
+
+- **In Hotspot mode, other devices on the hotspot can reach the adapter.** The adapter joins the hotspot as one more device, and its CarPlay receiver answers on that network too, not only on the adapter's own Wi-Fi. Another device on the same hotspot could keep CarPlay from starting, or pair itself with the adapter. Share the hotspot's password only with people you trust. A later version limits the receiver to the adapter's own Wi-Fi.
+- **Flash on a stock adapter.** OCBM 3.0.0 needs about 3,257 KB of flash plus 384 KB kept spare, once the install has removed HiCar, the Android Mirror helper and the web pages. Before it removes them, the install counts what they will free at 0.7 of their size, and an adapter that count puts short is refused with nothing changed (OCBM_RESULT.txt: REFUSED, not enough flash). On the one stock adapter measured (28 Oct 2026, 1,680 KB free) that count came to about 1,790 KB, so about 3,470 KB in all against the 3,641 KB this image needs: it would refuse that adapter, although removing those files really freed 2,080 KB there, 3,760 KB in all, about 120 KB more than the image needs.
+
+Files on this release: A15W_Update.img and A15W_Update.img.sha256, the source of the third-party software in the image (below): fdk-aac-2.0.3.tar.gz, wpa_supplicant-2.11.tar.gz and libnl-3.12.0.tar.gz, and NOTICE.rust (below).
 
 ## Third-party software in this image
 
@@ -35,9 +40,11 @@ ocbm-wpa_supplicant, the Wi-Fi station in this image (it joins the hotspot and r
 - wpa_supplicant: Copyright (c) 2002-2024, Jouni Malinen and contributors. Licence: the BSD licence, in full below. Source code: https://w1.fi/releases/wpa_supplicant-2.11.tar.gz, and attached to this release as wpa_supplicant-2.11.tar.gz.
 - libnl: libnl and its use in ocbm-wpa_supplicant are covered by the GNU Lesser General Public License, version 2.1, in full below. Source code: https://github.com/thom311/libnl/releases/download/libnl3_12_0/libnl-3.12.0.tar.gz, and attached to this release as libnl-3.12.0.tar.gz. tools/build_wpa_supplicant.sh in enigy/ocbm at <COMMIT> builds ocbm-wpa_supplicant from these two archives with zig 0.17.0, the compiler it was built with (the script pins the archives and the zig), so it can be rebuilt with a modified libnl: your libnl archive in place of libnl-3.12.0.tar.gz, and NL_SHA256 in the script set to its SHA-256 (the steps are in ccpa/wpa_supplicant/wpa_supplicant.NOTICE, which the installer image carries as NOTICE.wpa_supplicant).
 
-Every program in this image (ocbmd, btd, carplayd, iap2d, iap_role_switch and ocbm-wpa_supplicant) is statically linked with musl, the C standard library, which zig links into it as it is built.
+ocbmd, btd, carplayd and ocbm-wpa_supplicant are each statically linked with musl, the C standard library, which zig 0.17.0 links into them as they are built. iap2d and iap_role_switch are 2.0.0's builds, statically linked for the same musl target by an earlier toolchain (clang and LLD 21.1.0, by their own record), whose musl version is not recorded.
 
 - musl: Copyright © 2005-2020 Rich Felker, et al. Licence: the MIT licence, in full below with musl's other notices (its COPYRIGHT file, which this image carries as NOTICE.musl). Source code: in zig, which carries it (zig 0.17.0: musl 1.2.5, lib/libc/musl).
+
+ocbmd, btd and carplayd also include crates from crates.io, the Rust standard library, LLVM's libunwind and zig's runtime, each under its own licence (MIT, Apache-2.0, BSD-3-Clause and others): their notices and licence texts are in NOTICE.rust, which this image carries and this release attaches.
 
 <details>
 <summary>Software License for The Fraunhofer FDK AAC Codec Library for Android</summary>
