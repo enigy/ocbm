@@ -139,6 +139,11 @@ case "${2:-}" in
         nl=$(( $(cat "$R/state/name_looks" 2>/dev/null || echo 0) + 1 )); echo "$nl" > "$R/state/name_looks"
         [ -n "${NAME_SLOW:-}" ] && sleep "$NAME_SLOW"
         [ -e "$R/state/$d.up" ] && [ -e "$R/state/$d.answers" ] || exit 1
+        # NAME_MISS_FIRST: the first that many reads of a controller that is up go unanswered all the same.
+        if [ -n "${NAME_MISS_FIRST:-}" ]; then
+          nf=$(( $(cat "$R/state/name_misses" 2>/dev/null || echo 0) + 1 )); echo "$nf" > "$R/state/name_misses"
+          [ "$nf" -le "$NAME_MISS_FIRST" ] && exit 1
+        fi
         if [ -n "${NAME_MISS_AFTER:-}" ]; then
           nr=$(( $(cat "$R/state/name_reads" 2>/dev/null || echo 0) + 1 )); echo "$nr" > "$R/state/name_reads"
           [ "$nr" -gt "$NAME_MISS_AFTER" ] && exit 1
@@ -315,9 +320,10 @@ reboot_unit() {
   rm -rf "$R/tmp" "$R/state" "$R/sys/class/net/sta0" "$R/sys/class/bluetooth/hci0"
   mkdir -p "$R/tmp" "$R/state"; : > "$R/proc/modules"; echo "n_tty 0" > "$R/proc/tty/ldiscs"; : > "$R/calls"
 }
-# A verb, as the supervisor runs it: its output in $R/out.<verb>, its exit code in $R/rc.<verb>.
+# A verb, as the supervisor runs it: its output in $R/out.<verb>, its exit code in $R/rc.<verb>. ATTACH_POLLS: an
+# attach attempt's looks (RADIO_ATTACH_POLLS), 3 unless given.
 hal() {
-  env OCBM_TEST_PATH="$TESTPATH" STUB_R="$R" RADIO_ATTACH_POLLS=3 "$SH" "$R/script/radio_hal.sh" "$@" </dev/null > "$R/out.$1" 2>&1
+  env OCBM_TEST_PATH="$TESTPATH" STUB_R="$R" RADIO_ATTACH_POLLS="${ATTACH_POLLS:-3}" "$SH" "$R/script/radio_hal.sh" "$@" </dev/null > "$R/out.$1" 2>&1
   echo $? > "$R/rc.$1"
 }
 rc() { cat "$R/rc.$1" 2>/dev/null; }
@@ -1055,16 +1061,23 @@ case_round4() {
   # 2.7.0's path, the first of /tmp/bench_<name> and /etc/ocbm/bench_<name> that is there deciding --------------------
   echo "== $SH: round 4, attach_poll: hci0 looked at every 0.1 s by default"
   # The scratch clock is coarse and runs a little slow, so the two looks are compared with each other, not with a figure.
+  # It runs slower the busier the host (it is a loop of its own), and with one look to find hci0 up the two were at most
+  # 0.4 s apart by the wall, which the loaded CI runner's clock made none (dash, twice on 2 Dec 2026). So the controller
+  # leaves its first four name reads unanswered (NAME_MISS_FIRST) and both converge on their fifth look at hci0 up: four
+  # gaps 0.4 s longer, 1.6 s between the two whatever each look costs (10 looks an attempt, ATTACH_POLLS: 2.7.0's 3 hold
+  # no five).
   unit; echo off > "$R/etc/ocbm/bench_attach_poll"
-  WLAN_SECS=0.3 FW_SECS=0.2 hal preload
-  slow=$(( $(key hci_up) - $(key attach) ))
+  NAME_MISS_FIRST=4 ATTACH_POLLS=10 WLAN_SECS=0.3 FW_SECS=0.2 hal preload
+  slow=$(( $(key hci_up) - $(key attach) )); slow_reads=$(cat "$R/state/name_misses" 2>/dev/null)
   check '[ "$(rc preload)" = 0 ] && said preload "[bench] round4: attach_poll=off ($R/etc/ocbm/bench_attach_poll): hci0 looked at every 0.5 s as the attach converges, as in 2.7.0"' \
     "off on flash: the 0.5 s look, as in 2.7.0, said so"
   unit
-  WLAN_SECS=0.3 FW_SECS=0.2 hal preload
+  NAME_MISS_FIRST=4 ATTACH_POLLS=10 WLAN_SECS=0.3 FW_SECS=0.2 hal preload
   check '[ "$(rc preload)" = 0 ] && ! said preload "attach_poll" && ! said preload "round4"' \
     "no file: on, the preload converges, and no round-4 line"
-  check '[ $(( $(key hci_up) - $(key attach) )) -lt "$slow" ]' "  hci_up sooner after the attach than with the 0.5 s look"
+  fast=$(( $(key hci_up) - $(key attach) ))
+  check '[ "$slow_reads" -ge 5 ] && [ "$(cat "$R/state/name_misses" 2>/dev/null)" = "$slow_reads" ] && [ "$fast" -lt "$slow" ]' \
+    "  hci_up sooner after the attach than with the 0.5 s look ($fast ms against $slow by the scratch clock, as many name reads)"
   unit; : > "$R/etc/ocbm/bench_attach_poll"
   WLAN_SECS=0.3 FW_SECS=0.2 hal preload
   check '[ "$(rc preload)" = 0 ] && said preload "[bench] round4: attach_poll ($R/etc/ocbm/bench_attach_poll): hci0 looked at every 0.1 s"' \
