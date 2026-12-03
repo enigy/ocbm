@@ -201,8 +201,23 @@ fn handed_off_at(
     let ch = match link_channel(p, channel) {
         Ok(ch) => ch,
         Err(why) => {
-            // Said only where the AP is a link's: no line for a box with no hotspot.
-            if why != "no hotspot set up" {
+            // This 0x5703 handed the phone another AP than the link's: a watch on from an earlier one no longer stands
+            // (its time would end in a fallback for an AP the phone was not sent to), and is dropped as forget() drops
+            // one. Not where the answer is the boot's (a fallback, or one that lapsed): no watch is on then.
+            let dropped = if why == GIVEN_UP || why == NOT_AGAIN {
+                None
+            } else {
+                WATCH.lock().unwrap_or_else(|e| e.into_inner()).take()
+            };
+            if let Some(w) = dropped {
+                log(&format!(
+                    "this 0x5703 is not for the link's AP ({why}): the watch on the link's channel {} ({} s in) is \
+                     dropped",
+                    w.channel,
+                    now.saturating_duration_since(w.since).as_secs()
+                ));
+            } else if why != "no hotspot set up" {
+                // Said only where the AP is a link's: no line for a box with no hotspot.
                 log(&format!("no watch on this 0x5703 ({why})"));
             }
             return;
@@ -512,6 +527,42 @@ mod tests {
         handed_off_at(&p, Some(6), Some(PHONE), t0, no_file, || false);
         assert_eq!(missed_at(&p, t0 + Duration::from_secs(35), || false), Some(Some(PHONE)), "neither file: as before");
         assert!(take_due());
+        reset();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A watch on, and a later 0x5703 that hands the phone another AP than the link's (the AP back on its own channel,
+    /// a mode ap AP, another channel named, the link removed): the watch is dropped, and its time ends in no fallback.
+    /// An answer about the boot (the link given up already) leaves it.
+    #[test]
+    fn a_0x5703_for_another_ap_drops_the_watch() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let watching = || WATCH.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let (dir, p) = scratch("other");
+        let t0 = Instant::now();
+        let cases: [(&str, &dyn Fn(&Paths), Option<u8>); 4] = [
+            ("its own channel", &|p| std::fs::remove_file(&p.session_conf).unwrap(), Some(36)),
+            ("mode ap", &|p| std::fs::write(&p.mark, "5 149\n").unwrap(), Some(149)),
+            ("another channel named", &|_| {}, Some(11)),
+            ("the link removed", &|p| std::fs::remove_file(&p.link).unwrap(), Some(36)),
+        ];
+        for (what, change, named) in cases {
+            reset();
+            following(&p, 6);
+            handed_off_at(&p, Some(6), Some(PHONE), t0, no_file, || false);
+            assert!(watching(), "{what}: on");
+            change(&p);
+            handed_off_at(&p, named, Some(PHONE), t0 + Duration::from_secs(20), no_file, || false);
+            assert!(!watching(), "{what}: dropped");
+            assert_eq!(missed_at(&p, t0 + Duration::from_secs(35), || false), None, "{what}: no fallback");
+            assert!(!std::path::Path::new(&p.flag).exists() && !take_due(), "{what}: no flag");
+        }
+        reset();
+        following(&p, 6);
+        handed_off_at(&p, Some(6), Some(PHONE), t0, no_file, || false);
+        std::fs::write(&p.flag, "channel=6 after=35\n").unwrap();
+        handed_off_at(&p, Some(6), Some(PHONE), t0 + Duration::from_secs(20), no_file, || false);
+        assert!(watching(), "the boot's answer: left as it is");
         reset();
         let _ = std::fs::remove_dir_all(&dir);
     }
