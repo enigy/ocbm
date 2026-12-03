@@ -284,7 +284,9 @@ fn wait_for_ap_at(lock: &std::path::Path, max: std::time::Duration, abort: &dyn 
 // its configuration names, or a 0x5702 before any bring-up (all four were replied to, naming hostapd.conf's channel).
 // Now the reply waits for the AP layer's own word (radio_ap_up.sh's result line) and hostapd's (its AP-ENABLED in the box
 // log, after radio_ap_up.sh's mark for that start), and with no AP up and none coming up asks the seam's rescue itself:
-// the supervisor's own safety net looks only after a 0x5703, which no longer goes out first.
+// the supervisor's own safety net looks only after a 0x5703, which no longer goes out first. hostapd's word is waited
+// for up to the bound only: past it, with the AP layer's hostapd alive on that channel and no bring-up holding the lock,
+// the reply goes without it (a hostapd that writes no AP-ENABLED into the box log is no AP that is down).
 
 /// Where the AP layer, hostapd and the seam say and do what the reply waits on: the adapter's ([`ApSeam::adapter`]), or a
 /// test's scratch tree.
@@ -321,7 +323,8 @@ impl ApSeam {
 pub const START_MARK: &str = "[radio] hostapd starting on ";
 /// How much of the box log's end is read: hostapd's own lines come within seconds of the mark.
 const LOG_TAIL: u64 = 256 * 1024;
-/// How long a reply waits, once no bring-up holds the wlan lock, for hostapd's AP-ENABLED.
+/// How long a reply waits, once no bring-up holds the wlan lock, for hostapd's AP-ENABLED; past it the reply goes
+/// without it while the AP layer's hostapd lives on the channel.
 const ENABLE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long it waits for the AP a rescue it asked for brings up (a WLAN driver's load and hostapd's start).
 const RESCUE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -364,15 +367,16 @@ pub(crate) fn since_last_start(log: &str) -> (bool, &str) {
     }
 }
 
-/// hostapd's last word on the AP in `lines`: Some(true) its last `<iface>: AP-ENABLED`, Some(false) an
-/// `<iface>: AP-DISABLED` after it, None neither. Only hostapd's own lines: the AP layer's "AP up ... (AP-ENABLED N ms
-/// after ...)" and "no AP-ENABLED from it" never count.
+/// hostapd's last word on the AP in `lines`: Some(true) its last AP-ENABLED, Some(false) an AP-DISABLED after it, None
+/// neither. The word in any form radio_ap_up.sh's `ap_enabled_seen` takes (`<iface>: AP-ENABLED`, or bare, from a
+/// hostapd that names no interface); only the AP layer's own lines never count, which quote it ("AP up ... (AP-ENABLED
+/// N ms after ...)", "no AP-ENABLED from it").
 fn hostapd_word(lines: &str) -> Option<bool> {
     let mut last = None;
-    for l in lines.lines() {
-        if l.contains(": AP-ENABLED") {
+    for l in lines.lines().filter(|l| !l.contains("[radio_ap_up]")) {
+        if l.contains("AP-ENABLED") {
             last = Some(true);
-        } else if l.contains(": AP-DISABLED") {
+        } else if l.contains("AP-DISABLED") {
             last = Some(false);
         }
     }
@@ -503,7 +507,8 @@ pub(crate) fn run_seam(hal: &str, verb: &str, log: &str) -> std::io::Result<std:
 static RESCUED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// The AP's configuration for the 0x5703, once the AP is enabled on the channel it names ([`ApNow::Ready`]). Starting:
-/// waited for, [`ENABLE_WAIT`] at most. Down with no bring-up holding the wlan lock: the seam's rescue asked (at most
+/// waited for, [`ENABLE_WAIT`] at most, then replied to without hostapd's AP-ENABLED (said in the note) unless a
+/// bring-up still holds the wlan lock. Down with no bring-up holding the wlan lock: the seam's rescue asked (at most
 /// once in [`RESCUE_EVERY`]) and its AP waited for, [`RESCUE_WAIT`] at most; a bring-up holding the lock meanwhile is
 /// waited out within the same bound. Unknown, or a bench's own configuration file (`BOX_HOSTAPD_CONF`): the reply as
 /// before. Ok with a note for the log when the reply waited or is the old one; Err: why not to reply now (the phone asks
@@ -547,9 +552,24 @@ fn config_when_up_at(
             ApNow::Unknown => {
                 return Ok((cfg, Some("the AP layer says nothing of the hostapd that runs: replying as before".into())))
             }
-            ApNow::Starting if abort() || start.elapsed() >= bound => {
-                let what = if busy { "an AP bring-up still holds the wlan lock" } else { "hostapd has not said AP-ENABLED" };
-                return Err(format!("{what} on channel {ch} after {waited} ms"));
+            ApNow::Starting if busy && (abort() || start.elapsed() >= bound) => {
+                return Err(format!("an AP bring-up still holds the wlan lock on channel {ch} after {waited} ms"));
+            }
+            ApNow::Starting if abort() => {
+                return Err(format!("hostapd has not said AP-ENABLED on channel {ch} after {waited} ms"));
+            }
+            // The AP layer's result up on this channel, its hostapd alive, no bring-up holding the lock, and still no
+            // AP-ENABLED in the box log: a hostapd that writes none there is replied to at the bound, as the AP layer
+            // itself counts it up after its 2 s; never withheld for good (the 3.0.0 release review, 3 Dec 2026).
+            ApNow::Starting if start.elapsed() >= bound => {
+                let how = if asked.is_some() { ", brought up by the seam's rescue" } else { "" };
+                return Ok((
+                    cfg,
+                    Some(format!(
+                        "hostapd has not said AP-ENABLED on channel {ch} in {waited} ms, and the AP layer's hostapd lives \
+                         there (its result: up{how}): replying without AP-ENABLED"
+                    )),
+                ));
             }
             ApNow::Down(why) if abort() || start.elapsed() >= bound => {
                 return Err(format!("the AP is not up on channel {ch} after {waited} ms: {why}"))
@@ -790,6 +810,11 @@ mod tests {
         let layer = "[radio_ap_up] AP up: ch=6 if=wlan0 dhcp=yes (AP-ENABLED 650 ms after it was serving)\n\
                      [radio_ap_up] AP up: ch=6 if=wlan0 dhcp=yes (hostapd running; no AP-ENABLED from it in 2 s)\n";
         assert_eq!(hostapd_word(layer), None, "the AP layer's own lines");
+        assert_eq!(hostapd_word(&format!("wlan0: AP-ENABLED \n{layer}")), Some(true), "...which change no word either");
+        // Every form radio_ap_up.sh's ap_enabled_seen takes: a time before it, or the word bare (no interface named).
+        assert_eq!(hostapd_word("1764720000.123456: wlan0: AP-ENABLED \n"), Some(true));
+        assert_eq!(hostapd_word("AP-ENABLED \n"), Some(true));
+        assert_eq!(hostapd_word("AP-ENABLED\nAP-DISABLED\n"), Some(false));
 
         assert_eq!(stations_on(""), 0);
         let a = "wlan0: AP-STA-CONNECTED 02:00:00:00:00:0a\n";
@@ -915,6 +940,9 @@ mod tests {
         let r = config_when_up_at(&s, &|| false, || Some(cfg(6)), &no_rescue, &mut || naps += 1);
         assert_eq!(r, Ok((cfg(6), None)), "enabled at the first look: no note, no wait");
         assert_eq!(naps, 0);
+        std::fs::write(&s.box_log, format!("{START_MARK}wlan0\nAP-ENABLED \n")).unwrap();
+        let r = config_when_up_at(&s, &|| false, || Some(cfg(6)), &no_rescue, &mut || naps += 1);
+        assert_eq!((r, naps), (Ok((cfg(6), None)), 0), "hostapd's word bare (no interface named): the same");
 
         // A start under way: its mark, no word from hostapd yet. The reply waits; hostapd's AP-ENABLED ends the wait.
         std::fs::write(&s.box_log, format!("wlan0: AP-ENABLED \n{START_MARK}wlan0\n")).unwrap();
@@ -930,7 +958,8 @@ mod tests {
         assert_eq!((c, naps), (cfg(6), 3));
         assert!(note.unwrap().contains("for the AP enabled on channel 6"), "the wait said");
 
-        // No AP-ENABLED: no reply (the phone asks again), and why.
+        // No AP-ENABLED yet and the session ending (an abort) before the bound: no reply, and why. At the bound, with
+        // the AP layer's hostapd alive, the reply goes without it (the_bound_replies_without_ap_enabled_*).
         let naps = std::cell::Cell::new(0);
         std::fs::write(&s.box_log, format!("{START_MARK}wlan0\n")).unwrap();
         let r = config_when_up_at(&s, &|| naps.get() >= 2, || Some(cfg(6)), &no_rescue, &mut || naps.set(naps.get() + 1));
@@ -944,6 +973,76 @@ mod tests {
         let naps = std::cell::Cell::new(0);
         let r = config_when_up_at(&s, &|| naps.get() >= 2, || Some(cfg(6)), &no_rescue, &mut || naps.set(naps.get() + 1));
         assert!(r.unwrap_err().starts_with("an AP bring-up still holds the wlan lock on channel 6"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A nap as the adapter's: the bound is real time.
+    fn real_nap() {
+        std::thread::sleep(std::time::Duration::from_millis(100))
+    }
+
+    /// A hostapd that writes no AP-ENABLED into the box log (its own build, or its line lost) is no AP that is down: at
+    /// the bound, with the AP layer's result up on the channel named, that hostapd alive and no bring-up holding the
+    /// wlan lock, the reply goes without it, and the note says so. Never withheld for good (the 3.0.0 release review).
+    #[test]
+    fn the_bound_replies_without_ap_enabled_to_a_live_hostapd_on_the_channel() {
+        let (dir, s) = seam("bound_live");
+        std::fs::write(&s.result, "up 6 4242 launched\n").unwrap();
+        std::fs::write(&s.box_log, format!("{START_MARK}wlan0\n")).unwrap();
+        let t = std::time::Instant::now();
+        let r = config_when_up_at(&s, &|| false, || Some(cfg(6)), &no_rescue, &mut real_nap);
+        assert!(t.elapsed() >= ENABLE_WAIT, "hostapd's word waited for to the bound first");
+        let (c, note) = r.unwrap();
+        assert_eq!(c, cfg(6));
+        let note = note.unwrap();
+        assert!(note.starts_with("hostapd has not said AP-ENABLED on channel 6 in "), "{note}");
+        assert!(note.ends_with("hostapd lives there (its result: up): replying without AP-ENABLED"), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ...but not while a bring-up holds the wlan lock: at the bound, still no reply.
+    #[test]
+    fn the_bound_replies_without_ap_enabled_never_while_a_bring_up_holds_the_lock() {
+        let (dir, s) = seam("bound_busy");
+        std::fs::write(&s.result, "up 6 4242 launched\n").unwrap();
+        std::fs::write(&s.box_log, format!("{START_MARK}wlan0\n")).unwrap();
+        std::fs::create_dir(&s.lock).unwrap();
+        std::fs::write(format!("{}/pid", s.lock), std::process::id().to_string()).unwrap();
+        let t = std::time::Instant::now();
+        let r = config_when_up_at(&s, &|| false, || Some(cfg(6)), &no_rescue, &mut real_nap);
+        assert!(t.elapsed() >= ENABLE_WAIT);
+        let e = r.unwrap_err();
+        assert!(e.starts_with("an AP bring-up still holds the wlan lock on channel 6 after "), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ...nor to an AP that is down: its hostapd gone while the reply waits for its word, the AP layer's start failed,
+    /// or its result up on another channel. Each is no reply, as before (the rescue's path; asked moments ago here).
+    #[test]
+    fn the_bound_replies_without_ap_enabled_never_to_an_ap_that_is_down() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        *RESCUED_AT.lock().unwrap() = Some(std::time::Instant::now());
+        let (dir, s) = seam("bound_down");
+        std::fs::write(&s.result, "up 6 4242 launched\n").unwrap();
+        std::fs::write(&s.box_log, format!("{START_MARK}wlan0\n")).unwrap();
+        let stat = dir.join("proc/4242/stat");
+        let mut naps = 0;
+        let r = config_when_up_at(&s, &|| false, || Some(cfg(6)), &no_rescue, &mut || {
+            naps += 1;
+            if naps == 2 {
+                std::fs::remove_file(&stat).unwrap();
+            }
+        });
+        let e = r.unwrap_err();
+        assert!(e.contains("the hostapd the AP layer started on channel 6 is gone"), "{e}");
+        std::fs::write(&s.result, "fail 6 hostapd-exited\n").unwrap();
+        let e = config_when_up_at(&s, &|| false, || Some(cfg(6)), &no_rescue, &mut || {}).unwrap_err();
+        assert!(e.contains("the AP's last start failed on channel 6 (hostapd-exited)"), "{e}");
+        std::fs::write(&stat, "4242 (hostapd) S 1 4242 4242 0 -1\n").unwrap();
+        std::fs::write(&s.result, "up 36 4242 launched\n").unwrap();
+        let e = config_when_up_at(&s, &|| false, || Some(cfg(6)), &no_rescue, &mut || {}).unwrap_err();
+        assert!(e.contains("the AP runs on channel 36, and its configuration names 6 now"), "{e}");
+        *RESCUED_AT.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
