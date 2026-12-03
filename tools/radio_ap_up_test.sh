@@ -464,6 +464,17 @@ EOF
       "$sh" -c '. "$1"; ch=36; ap_follow "$2" > "$2.out" 2>&1; echo "$ch $_hrun"' sh "$AP" "$F"
   }
   logged() { grep -q "$1" "$F/tmp/box.log"; }
+  # The poll's nap, stood in for (first on the PATH, the host's sleep after it): each one's argument noted in
+  # $NAP_N.args and their count in $NAP_N, and at the NAP_AT-th the file NAP_FROM moved to NAP_TO, so what appears
+  # during a wait does so after that many polls, whatever the host's load.
+  NB="$T/napbin"; mkdir -p "$NB"
+  cat > "$NB/sleep" <<EOF
+#!/bin/sh
+n=\$(( \$(cat "\$NAP_N" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "\$NAP_N"; echo "\$*" >> "\$NAP_N.args"
+[ "\$n" = "\${NAP_AT:-}" ] && mv -f "\$NAP_FROM" "\$NAP_TO"
+exec "$(command -v sleep)" "\$@"
+EOF
+  chmod 755 "$NB/sleep"
   park; st joining 0 "seen=6 12"; last_ch 149; r=$(pfol 0 40)
   check '[ "$r" = "6 $SC" ] && grep -qx "channel=6" "$SC" && grep -qx "hw_mode=g" "$SC" && logged "own session: channel 6, heard there by the station.s look (waited 0 ms"' \
     "the look heard the hotspot on 6: the AP takes 6 at once, 2.4 GHz (not the last channel, 149)"
@@ -473,9 +484,13 @@ EOF
   park; st joining 0 "seen=0 12"; last_ch 100; r=$(pfol 0 40)
   check '[ "$r" = "36 $F/etc/hostapd.conf" ] && logged "the hotspot not heard and no last channel" && logged "not on the hotspot - the AP keeps its own channel 36"' \
     "  a last channel no AP may use (100): the AP's own, 36"
-  park; last_ch 6; ( sleep 0.6; st joining 0 "seen=1 13" ) & r=$(pfol 0 40); wait
-  check '[ "$r" = "1 $SC" ] && logged "channel 1, heard there by the station.s look (waited [4-9]00 ms"' \
-    "no look yet: the AP waits for it (0.6 s), then takes what it heard (1)"
+  # The look written in the AP's sixth nap, so it waits six polls. Written 0.6 s on by the clock, as it was, a loaded
+  # host's start-up and polls ate into that: fewer than four polls on the CI runner under sh (29 Nov and 2 Dec 2026),
+  # three here under 40 load jobs.
+  park; last_ch 6; printf 'iface=sta0\nstate=joining\nchannel=0\nseen=1 13\n' > "$F.look"; rm -f "$F.naps" "$F.naps.args"
+  r=$(NAP_N="$F.naps" NAP_AT=6 NAP_FROM="$F.look" NAP_TO="$F/tmp/wifi_link_state" OCBM_TEST_PATH="$NB${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" pfol 0 40)
+  check '[ "$r" = "1 $SC" ] && logged "channel 1, heard there by the station.s look (waited 600 ms" && [ "$(cat "$F.naps")" = 6 ] && [ "$(sort -u "$F.naps.args")" = 0.1 ]' \
+    "no look yet: the AP waits for it (six polls 0.1 s apart), then takes what it heard (1)"
   park; last_ch 6; st joining 0; ( sleep 0.3; st joined 11 "seen=11 13" ) & r=$(pfol 0 40); wait
   check '[ "$r" = "11 $SC" ] && logged "channel 11, the station joined the hotspot there"' "  the station joins meanwhile: its channel"
   park; last_ch 6; r=$(pfol 0 5)
