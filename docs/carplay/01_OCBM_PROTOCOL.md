@@ -659,7 +659,8 @@ Setting the Wi-Fi link up again forgets the old address. Since 2 Dec 2026 the AP
 channel than its own is named for that channel (`CarLink-xxxx-Ch6`, the same passphrase; the plain name everywhere
 else), and a phone that does not join it within 35 s of its 0x5703 has the adapter give the link up until its next
 start: the station stops, the AP comes back as with no link and the phone is paged again, so a host linked over the
-hotspot loses its link and goes to USB by its own rules. MGMT_INFO then reads `"state":"joining"`, `"channel":0` and
+hotspot loses its link and goes to USB by its own rules (Carlink only through its USB bridge; without the bridge it
+keeps looking on Wi-Fi). MGMT_INFO then reads `"state":"joining"`, `"channel":0` and
 the AP's own `ap_channel`; a host's `CT_STOP` or a new `MGMT_WIFI_LINK` tries the link again
 (docs/wireless/01_BT_AND_RADIO.md, "The hotspot mode's fallback"). `/script/wifi_sta.sh` (the station keeper) and
 ocbmd `src/wifi.rs`, `src/wpa.rs` have the rest.
@@ -764,7 +765,10 @@ was silent only by that accident: the set-up network runs on 2.4 GHz channel 6 w
 energy-detect fix (above), and that radio then sends nothing at 2.4 GHz, not a beacon (docs/wireless/01_BT_AND_RADIO.md,
 "The IW416's 2.4 GHz energy detect"; M3 itself never benched); a Realtek RTL8822CS unit, which the installer also
 accepts (0xc822), would have put it on the air. Every first set-up goes over USB: Carlink 4.00 hides its "Set up over
-the adapter's Wi-Fi" row (`SETUP_NETWORK_OFFERED = false`), and its README says the first set-up needs USB.
+the adapter's Wi-Fi" row (`SETUP_NETWORK_OFFERED = false`), and its README says the first set-up needs USB. That USB is
+Carlink's USB bridge, or USB direct: Carlink's own `UsbManager.requestPermission()`, whose prompt the GM head unit shows
+(the owner's truck, 3 Dec 2026, Carlink 3.37: Android asked once, the link was set up over that session, then CarPlay
+ran over Wi-Fi with no USB).
 
 The set-up code (ADDENDUM 5 of the hand-off plan, 24 Nov 2026; not benched): 4 decimal digits, zero-padded, of the first
 4 bytes of SHA-256(`"OCBS v1 code"` | host_pub | box_pub) read as a big-endian u32, modulo 10000

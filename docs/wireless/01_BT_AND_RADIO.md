@@ -1097,9 +1097,12 @@ their description is in git (this document at d100800).
     needs one of the events above.
   - *What Carlink sees* (read from Carlink's code, not benched). Linked over the hotspot, its link goes silent when the
     station stops; both ends drop it after 6 s, and Carlink goes to USB through the bridge by its own rules (20 s for
-    the Wi-Fi link to come back first, on the link's network). MGMT_INFO's `wifi_link` keeps its shape and reads
-    `{"mode":"hotspot","state":"joining","channel":0,"ap_channel":36}` while the link is given up (the keeper's state
-    file goes with it). On a unit whose USB driver serializes reads and writes (the truck's), Carlink's USB HELLO then
+    the Wi-Fi link to come back first, on the link's network). Without the bridge Carlink has no USB to go to: it keeps
+    looking on the link's network, and with no session it sends no `CT_STOP`, so the head unit shows no CarPlay and only
+    a reboot ends the fallback, unless USB direct is chosen in Carlink (Android's own USB prompt): that session shows
+    CarPlay, and its `CT_STOP` or a link set-up sent over it ends the fallback as above. MGMT_INFO's `wifi_link` keeps
+    its shape and reads `{"mode":"hotspot","state":"joining","channel":0,"ap_channel":36}` while the link is given up
+    (the keeper's state file goes with it). On a unit whose USB driver serializes reads and writes (the truck's), Carlink's USB HELLO then
     restarts ocbmd for one USB-only start, as any switch from Wi-Fi to USB does there, and that restart's presence edge
     ends a CarPlay session the phone may already have on the AP on 36; it comes back with the next session (not
     benched).

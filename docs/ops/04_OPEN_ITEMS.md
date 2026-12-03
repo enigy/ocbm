@@ -892,8 +892,9 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   node, ocbmd, the radio descriptor) and the dispatcher's `answer_watch` (ocbm_dispatch.sh: a host's HELLO and its
   answer, `/tmp/ocbmd_heard` and `/tmp/ocbmd_answered`, then btd) look only at what a USB host also shows, and a start
   that hears no host keeps the trial open. So such a version waits in its trial until a USB session reaches it, whose
-  answer then commits it, its Wi-Fi still dead; with no USB path (no bridge) it stays in its trial. 3.0.0's own update
-  comes from 2.7.1 over USB and is unaffected, and its release text says so; the fix (a trial that came over Wi-Fi
+  answer then commits it, its Wi-Fi still dead; with no USB session (without the bridge, until USB direct is chosen in
+  Carlink, Android's own USB prompt) it stays in its trial. 3.0.0's own update comes from 2.7.1 over USB and is
+  unaffected, and its release text says so; the fix (a trial that came over Wi-Fi
   waiting for a Wi-Fi host, or rolled back without one) can ship with the next package; (10) in the Hotspot mode
   carplayd's receiver is reachable from every device on the hotspot (the release review, 2 Dec 2026). It listens on
   `[::]:5000`, every interface (`run_pairing_server`, ccpa/carplayd/src/main.rs, about line 1656; its fixed setup code
@@ -1688,6 +1689,10 @@ still open is §4 of this file, not this list.
   correction (`0x81/0x01`, not `0x83/0x02`):
   [`../host/01_ANDROID_AND_AAOS.md`](https://github.com/enigy/carlink/blob/main/docs/ANDROID_AND_AAOS.md).
   Adapter side needs no change (the `0x1314:0x2d00` identity is already correct — docs/carplay/00_ARCHITECTURE.md).
+  **3 Dec 2026, the owner's truck (Carlink 3.37, USB direct):** Android's own prompt came up for Carlink's
+  `requestPermission()`, one OK opened the adapter, and the Wi-Fi link was set up over that session, then used with no
+  USB. The silent grant above is the USB bridge's, and Carlink's README now calls the bridge optional (Carlink's
+  ANDROID_AND_AAOS.md, "The 3 Dec 2026 vehicle test: USB direct, then Wi-Fi").
 
 ### Android host app (`host/CarlinkAndroid`) — 2026-09-18 session
 
