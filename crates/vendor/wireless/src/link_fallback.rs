@@ -7,7 +7,8 @@
 //! link's channel) and no station has joined the AP [`JOIN_SECS`] later (the phone's own wait is 30 s; a bench sets it
 //! with `link_join_secs`), btd gives the link up for this boot:
 //!
-//! 1. it writes [`FLAG`] and says why, in its log and the box log;
+//! 1. it writes [`FLAG`] and says why, in its log and the box log (a flag it cannot write: no fallback, the session's
+//!    own 90 s rule stays in charge, and no watch again in that run of btd);
 //! 2. it ends the phone's Bluetooth session, holding the box for that phone and asking for it, as `Control::carplay_lost`
 //!    does (`Control::link_join_missed`);
 //! 3. once that session's teardown is over, before the next one starts, it runs `radio_hal.sh wifi_link_fallback`, which
@@ -175,6 +176,8 @@ struct Watch {
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 /// The fallback is decided and its verb not run yet: the teardown runs it ([`take_due`]).
 static DUE: AtomicBool = AtomicBool::new(false);
+/// The flag could not be written once in this run of btd: no fallback then, and no watch again until btd starts anew.
+static NO_FLAG: AtomicBool = AtomicBool::new(false);
 
 /// btd wrote `phone` its Bluetooth session's first 0x5703, naming `channel`: on watch when that is the channel of the AP
 /// following the link's station (and no station is on the AP yet). A watch on already (an earlier session's, not joined)
@@ -223,6 +226,10 @@ fn handed_off_at(
             return;
         }
     };
+    if NO_FLAG.load(Ordering::Acquire) {
+        log("no watch on this 0x5703: the fallback's flag could not be written in this run of btd");
+        return;
+    }
     let mut w = WATCH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(watch) = w.as_mut() {
         watch.phone = phone.or(watch.phone);
@@ -289,7 +296,21 @@ fn missed_at(p: &Paths, now: Instant, carplay_up: impl Fn() -> bool) -> Option<O
     }
     let watch = w.take()?;
     drop(w);
-    let _ = std::fs::write(&p.flag, format!("channel={} after={}\n", watch.channel, watch.limit.as_secs()));
+    // No flag, no fallback: without it the next AP start, the keeper and ocbmd would not know the link is given up.
+    // The session goes on, the session's own no-CarPlay rule (90 s) in charge, and no watch again in this run of btd.
+    if let Err(e) = std::fs::write(&p.flag, format!("channel={} after={}\n", watch.channel, watch.limit.as_secs())) {
+        NO_FLAG.store(true, Ordering::Release);
+        say(
+            &p.box_log,
+            &format!(
+                "no station joined the AP in {} s since the 0x5703 named the Wi-Fi link's channel {}, but the \
+                 fallback's flag could not be written ({e}): no fallback, and no watch again in this run of btd",
+                watch.limit.as_secs(),
+                watch.channel
+            ),
+        );
+        return None;
+    }
     DUE.store(true, Ordering::Release);
     say(
         &p.box_log,
@@ -425,6 +446,7 @@ mod tests {
     fn reset() {
         *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
         DUE.store(false, Ordering::Release);
+        NO_FLAG.store(false, Ordering::Release);
     }
 
     fn no_file(_: &str) -> Option<(String, String)> {
@@ -563,6 +585,28 @@ mod tests {
         std::fs::write(&p.flag, "channel=6 after=35\n").unwrap();
         handed_off_at(&p, Some(6), Some(PHONE), t0 + Duration::from_secs(20), no_file, || false);
         assert!(watching(), "the boot's answer: left as it is");
+        reset();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The flag cannot be written (here, its directory missing): no fallback (the session is not ended, no verb due),
+    /// said in the box log, and no watch again in this run of btd; the session's own 90 s rule stays in charge.
+    #[test]
+    fn a_flag_that_cannot_be_written_is_no_fallback() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let (dir, mut p) = scratch("unwritable");
+        following(&p, 6);
+        p.flag = dir.join("no_such_dir/wifi_link_fallback").to_str().unwrap().to_string();
+        let t0 = Instant::now();
+        handed_off_at(&p, Some(6), Some(PHONE), t0, no_file, || false);
+        assert_eq!(missed_at(&p, t0 + Duration::from_secs(35), || false), None, "the session goes on");
+        assert!(!take_due(), "no verb due");
+        assert!(std::fs::read_to_string(&p.box_log).unwrap().contains("the fallback's flag could not be written"));
+        handed_off_at(&p, Some(6), Some(PHONE), t0 + Duration::from_secs(60), no_file, || false);
+        assert!(WATCH.lock().unwrap_or_else(|e| e.into_inner()).is_none(), "no watch again in this run");
+        assert_eq!(missed_at(&p, t0 + Duration::from_secs(300), || false), None);
+        assert!(!take_due() && !std::path::Path::new(&p.flag).exists());
         reset();
         let _ = std::fs::remove_dir_all(&dir);
     }
