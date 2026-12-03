@@ -12,7 +12,7 @@ The adapter must be a Carlinkit CPC200-CCPA (A15W) on the stock 2025.10.15.1127 
 4. The adapter restarts on OCBM. OCBM_RESULT.txt on the stick says INSTALLED, or REFUSED or STOPPED and why.
 5. Take the stick out and keep it: OCBM_BACKUP on it is the adapter's factory flash, and the only copy. It holds the adapter's Wi-Fi password and Bluetooth keys, so keep it private.
 
-Carlink 4.00 can also write this image to a stick in the adapter for you (each Carlink writes the image it was released with). Stock firmware stays on the adapter as a failsafe until you remove it in Carlink (Settings > Adapter Config).
+Carlink 4.00 can also write this image to a stick in the adapter for you, through its USB bridge (each Carlink writes the image it was released with). Stock firmware stays on the adapter as a failsafe until you remove it in Carlink (Settings > Adapter Config).
 
 Going back to stock from a finished adapter (stock firmware removed) wipes its paired phones: forget the adapter (CarLink-xxxx) on each phone first, and pair them again afterwards.
 
