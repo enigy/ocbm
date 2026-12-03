@@ -1231,10 +1231,21 @@ case_apword() {
   check '[ "$(rc wifi_ap_on)" = 2 ] && [ "$(count "ap start")" = 1 ] && grep -q "wifi_ap_on asked at up [0-9.]*: already converged, hostapd running (pid [0-9][0-9]*): none launched$" "$R/tmp/box.log"' \
     "  asked again with hostapd up: nothing started, said with hostapd's pid"
   hal wifi_ap_off; rm -f "$R/state/ps.extra"; : > "$R/tmp/box.log"
-  # A bring-up that waits for the wlan lock (the boot preload's, on the truck about 4 s): when it had it, said too.
-  mkdir "$R/tmp/.radio_lock_wlan"; ( sleep 0.6; rm -rf "$R/tmp/.radio_lock_wlan" ) & lw=$!
-  hal wifi_ap_on; wait "$lw"
-  check '[ "$(rc wifi_ap_on)" = 0 ] && grep -q "wifi_ap_on asked at up [0-9.]*, the wlan lock taken at up [0-9.]*: started, the AP serving on sta0, channel 36$" "$R/tmp/box.log"' \
+  # A bring-up that waits for the wlan lock (the boot preload's, on the truck about 4 s): when it had it, said too. The
+  # lock goes in the verb's first nap (a stand-in sleep first on its PATH, the host's sleep after it), so it has waited
+  # whatever the host's load: let go 0.6 s on by the clock, as it was, a loaded host's start-up took most of that before
+  # the verb looked (40 load jobs here: 100-250 ms of the scratch clock's left of 500).
+  NB="$T/napbin"; mkdir -p "$NB"
+  cat > "$NB/sleep" <<EOF
+#!/bin/sh
+n=\$(( \$(cat "\$NAP_N" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "\$NAP_N"
+[ "\$n" = 1 ] && rm -rf "\$NAP_RM"
+exec "$(command -v sleep)" "\$@"
+EOF
+  chmod 755 "$NB/sleep"
+  mkdir "$R/tmp/.radio_lock_wlan"
+  NAP_N="$R/naps" NAP_RM="$R/tmp/.radio_lock_wlan" TESTPATH="$NB:$TESTPATH" hal wifi_ap_on
+  check '[ "$(rc wifi_ap_on)" = 0 ] && grep -q "wifi_ap_on asked at up [0-9.]*, the wlan lock taken at up [0-9.]*: started, the AP serving on sta0, channel 36$" "$R/tmp/box.log" && said wifi_ap_on "the wlan lock taken after about 50 ms of waiting"' \
     "  one that waited for the wlan lock: when it was taken, in the same line"
   check '! grep -q -e "CarLink-" -e "ssid" -e "passphrase" -e "psk" "$R/tmp/box.log"' "  never the network's name or key"
   # 30 Nov 2026 (bench_wifi15's B): the configuration written ahead and hostapd up already: the fast path launches
