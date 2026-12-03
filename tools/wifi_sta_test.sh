@@ -786,16 +786,28 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   kill "$BG" 2>/dev/null; wait "$BG" 2>/dev/null; BG=""
   # The station stopped from outside first (an AP's start or a scan with no hotspot stored: radio_hal.sh sta_left_stop,
   # its DHCP client's own release clearing the address): the keeper's stop after it leaves the interface's address
-  # alone, which an AP may serve by now.
+  # alone, which an AP may serve by now. Both gone before that stop, as sta_left_stop leaves them: each pid file waited
+  # for, then the supplicant stopped, and the keeper's pass that finds it gone waited for (it starts nothing then: its
+  # next start is 30 s on), then the DHCP client. Both at once, then half a second, as this case had it, failed on the CI
+  # runner under both shells (2 Dec 2026): a DHCP pid file not written yet leaves that client running, and a pass that
+  # finds the supplicant still going and its DHCP client gone rightly starts that client again (its hotspot is still
+  # stored here); either way the keeper's stop then clears that client's address, as it should.
   R="$T/gone3"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=COMPLETED\nfreq=2412\n' > "$R/wpa_status"
   env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
     "$sh" "$KEEPER" >/dev/null 2>&1 &
   BG=$!
-  n=0; while [ "$n" -lt 100 ] && ! grep -q "^udhcpc " "$R/calls" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
-  kill "$(cat "$R/var/run/udhcpc_sta.pid")" "$(cat "$R/var/run/wpa_sta.pid")" 2>/dev/null; sleep 0.5
+  live() { _lv=$(cat "$1" 2>/dev/null) && [ -n "$_lv" ] && kill -0 "$_lv" 2>/dev/null; }
+  n=0; while [ "$n" -lt 100 ] && ! { live "$R/var/run/udhcpc_sta.pid" && live "$R/var/run/wpa_sta.pid"; }; do n=$((n + 1)); sleep 0.1; done
+  wp=$(cat "$R/var/run/wpa_sta.pid" 2>/dev/null); dp=$(cat "$R/var/run/udhcpc_sta.pid" 2>/dev/null)
+  kill "$wp" 2>/dev/null
+  n=0; while [ "$n" -lt 100 ] && { kill -0 "$wp" 2>/dev/null || ! grep -q "the supplicant did not start, or did not stay" "$R/tmp/box.log"; }; do
+    n=$((n + 1)); sleep 0.1
+  done
+  kill "$dp" 2>/dev/null
+  n=0; while [ "$n" -lt 100 ] && kill -0 "$dp" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
   n0=$(wc -l < "$R/calls")
   kill "$BG"; wait "$BG" 2>/dev/null; BG=""
-  check '! tail -n +$((n0 + 1)) "$R/calls" | grep -q "^ifconfig sta0 0.0.0.0$" && grep -q "\] stopped: its supplicant" "$R/tmp/box.log"' \
+  check '! tail -n +$((n0 + 1)) "$R/calls" | grep -q "^ifconfig sta0 0.0.0.0$" && grep -q "\] stopped: its supplicant" "$R/tmp/box.log" && [ "$(grep -c "^udhcpc " "$R/calls")" = 1 ]' \
     "the station stopped from outside first (the seam): the keeper's stop leaves the interface's address alone"
 
   # 2 Dec 2026, the hotspot mode's fallback (btd's link_fallback.rs): with its flag there the keeper keeps nothing. One
