@@ -1088,16 +1088,19 @@ case_round4() {
     "off in /tmp over the flash's on: off (the first file there decides)"
 
   echo "== $SH: round 4, attach_poll: an attempt bounded by its time, against a controller whose name reads are slow"
-  # A wedged controller: hci0 there (0.1 s after the attach), never answering, each name read 0.4 s. RADIO_ATTACH_POLLS
+  # A wedged controller: hci0 there (0.1 s after the attach), never answering, each name read 1 s. RADIO_ATTACH_POLLS
   # =3 (hal): 2.7.0's attempt is 3 looks 0.5 s apart and one last look, the first before hci0 is there, so 3 reads; by
   # the count of its looks (15) attach_poll's made 14, by its uptime (1.5 s, 2.7.0's budget) about as many as 2.7.0's.
+  # The budget is the scratch clock's, which runs slower the busier the host, so it lasts longer by the wall there: with
+  # reads of 0.4 s the CI runner's made 6 and 7 of the 8 allowed, and 9 and 10 under 40 load jobs here (3 Dec 2026);
+  # reads of 1 s keep that below 8 until the clock runs at a fifth of its speed.
   unit; echo off > "$R/etc/ocbm/bench_attach_poll"
-  ATTACH_STUCK=1 NAME_SLOW=0.4 WLAN_SECS=0.2 FW_SECS=0.2 hal preload
+  ATTACH_STUCK=1 NAME_SLOW=1 WLAN_SECS=0.2 FW_SECS=0.2 hal preload
   off_reads=$(cat "$R/state/name_looks" 2>/dev/null)
   check '[ "$(rc preload)" = 1 ] && [ "$off_reads" -le 4 ] && said preload "attempt 1 did not converge"' \
     "off: 2.7.0's attempt by its count of looks, $off_reads name reads, the attach failed"
   unit
-  ATTACH_STUCK=1 NAME_SLOW=0.4 WLAN_SECS=0.2 FW_SECS=0.2 hal preload
+  ATTACH_STUCK=1 NAME_SLOW=1 WLAN_SECS=0.2 FW_SECS=0.2 hal preload
   on_reads=$(cat "$R/state/name_looks" 2>/dev/null)
   check '[ "$(rc preload)" = 1 ] && [ "$on_reads" -le 8 ] && said preload "attempt 1 did not converge"' \
     "the default: bounded by its uptime, $on_reads name reads, not the 14 a count of its looks made"
