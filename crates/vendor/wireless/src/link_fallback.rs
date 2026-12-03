@@ -19,6 +19,11 @@
 //! or a new link set-up (ocbmd). While it is there no 0x5703 names a link's channel, so nothing arms the watch again: the
 //! fallback cannot loop. A station on the AP (`AP-STA-CONNECTED`), a DHCP lease (`sending ACK to`) or a CarPlay session
 //! (carplayd's) since the 0x5703 is a join; none of them tells the phone from another station.
+//!
+//! With no host subscribed on any transport for 60 s from the flag's time, ocbmd ends the fallback by itself (a Carlink
+//! with no USB bridge reaches the adapter only over the hotspot link, and could never send that CT_STOP): it writes
+//! [`LAPSED`] and removes the flag, and the station keeper goes back to the hotspot. While [`LAPSED`] is there no watch
+//! is armed, so the link is given up no more this boot; a reboot or a new link set-up removes it, a CT_STOP does not.
 
 use crate::ap_watch::Follow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +32,11 @@ use std::time::{Duration, Instant};
 
 /// btd's word that the link is given up for this boot (box_common::flags).
 pub const FLAG: &str = box_common::flags::WIFI_LINK_FALLBACK;
+/// ocbmd's word that a fallback lapsed this boot, no host having come (box_common::flags): no watch again.
+pub const LAPSED: &str = box_common::flags::WIFI_LINK_FALLBACK_LAPSED;
+/// [`link_channel`]'s answers that are about this boot, not about the 0x5703's AP.
+const GIVEN_UP: &str = "the link is given up for this boot already";
+const NOT_AGAIN: &str = "the link's fallback lapsed this boot with no host: the link is given up no more";
 /// How long after the 0x5703 a phone has to join the AP, by default: the phone's own wait (30 s) and a little more.
 pub const JOIN_SECS: u64 = 35;
 /// The bench's bounds for `link_join_secs`.
@@ -39,6 +49,8 @@ const VERB_MAX: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug)]
 pub(crate) struct Paths {
     pub flag: String,
+    /// ocbmd's lapse marker ([`LAPSED`]).
+    pub lapsed: String,
     /// radio_ap_up.sh's mark of the AP that runs: `sta <channel>` in STA mode (also where the AP kept its own
     /// channel), `<band> <channel>` in mode ap.
     pub mark: String,
@@ -55,6 +67,7 @@ impl Paths {
     pub(crate) fn adapter() -> Paths {
         Paths {
             flag: FLAG.into(),
+            lapsed: LAPSED.into(),
             mark: "/tmp/.radio_ap_link".into(),
             session_conf: "/tmp/hostapd_session.conf".into(),
             link: "/etc/ocbm/wifi_link".into(),
@@ -117,10 +130,13 @@ fn join_limit(over: impl Fn(&str) -> Option<(String, String)>) -> (Option<Durati
 
 /// The channel of the AP that follows the link's station, when the 0x5703 just sent (naming `channel`) handed a phone
 /// that AP: STA mode's mark `sta <ch>`, its session configuration there and on the same channel, a hotspot in the link
-/// file, and no fallback already. Err: why not, for the log.
+/// file, and no fallback already, nor one lapsed this boot. Err: why not, for the log.
 fn link_channel(p: &Paths, channel: Option<u8>) -> Result<u8, &'static str> {
     if std::path::Path::new(&p.flag).exists() {
-        return Err("the link is given up for this boot already");
+        return Err(GIVEN_UP);
+    }
+    if std::path::Path::new(&p.lapsed).exists() {
+        return Err(NOT_AGAIN);
     }
     let hotspot = std::fs::read_to_string(&p.link).is_ok_and(|t| t.lines().any(|l| l.starts_with("ssid_hex=")));
     if !hotspot {
@@ -367,6 +383,7 @@ mod tests {
         let at = |f: &str| dir.join(f).to_str().unwrap().to_string();
         let p = Paths {
             flag: at("wifi_link_fallback"),
+            lapsed: at("wifi_link_fallback_lapsed"),
             mark: at("radio_ap_link"),
             session_conf: at("hostapd_session.conf"),
             link: at("wifi_link"),
@@ -440,6 +457,10 @@ mod tests {
         std::fs::write(&p.flag, "channel=149 after=35\n").unwrap();
         assert_eq!(link_channel(&p, Some(149)), Err("the link is given up for this boot already"), "no second fallback");
         std::fs::remove_file(&p.flag).unwrap();
+        std::fs::write(&p.lapsed, "").unwrap();
+        assert_eq!(link_channel(&p, Some(149)), Err(NOT_AGAIN), "the fallback lapsed this boot: none again");
+        std::fs::remove_file(&p.lapsed).unwrap();
+        assert_eq!(link_channel(&p, Some(149)), Ok(149), "neither file (a reboot): watched as before");
         std::fs::write(&p.link, "key=00\nmode=ap\nband=5\n").unwrap();
         assert_eq!(link_channel(&p, Some(149)), Err("no hotspot set up"), "mode ap's link file");
         let _ = std::fs::remove_dir_all(&dir);
@@ -469,6 +490,28 @@ mod tests {
         // The flag stands: the next 0x5703 (the AP as with no link, or a link's AP again) is never watched.
         handed_off_at(&p, Some(6), Some(PHONE), t0 + Duration::from_secs(80), no_file, || false);
         assert_eq!(missed_at(&p, t0 + Duration::from_secs(200), never), None, "no loop");
+        reset();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fallback lapsed this boot (ocbmd's marker, no host having come in 60 s): the link's next 0x5703 arms no
+    /// watch and nothing fires, however long no station joins. A reboot (neither file) is a clean start: as before.
+    #[test]
+    fn after_a_lapse_no_watch_is_armed_this_boot() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let (dir, p) = scratch("lapsed");
+        following(&p, 6);
+        std::fs::write(&p.lapsed, "").unwrap();
+        let t0 = Instant::now();
+        handed_off_at(&p, Some(6), Some(PHONE), t0, no_file, || false);
+        assert!(WATCH.lock().unwrap_or_else(|e| e.into_inner()).is_none(), "no watch");
+        assert_eq!(missed_at(&p, t0 + Duration::from_secs(300), || false), None, "nothing fires");
+        assert!(!std::path::Path::new(&p.flag).exists() && !take_due(), "no second fallback");
+        std::fs::remove_file(&p.lapsed).unwrap();
+        handed_off_at(&p, Some(6), Some(PHONE), t0, no_file, || false);
+        assert_eq!(missed_at(&p, t0 + Duration::from_secs(35), || false), Some(Some(PHONE)), "neither file: as before");
+        assert!(take_due());
         reset();
         let _ = std::fs::remove_dir_all(&dir);
     }

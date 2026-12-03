@@ -4067,6 +4067,17 @@ impl Daemon {
                         "[ocbmd] session: SUBSCRIBE ({} B config, cfg_changed={cfg_changed} replaced={replaced} reattached={reattached})",
                         self.cfg.len()
                     );
+                    // The hotspot mode's fallback (btd's link_fallback.rs): a host attaching while its flag stands,
+                    // over any transport, holds it: it does not lapse (Daemon::keeper_tick). A link stored: one stat.
+                    if self.wifi.conf.is_some() {
+                        if let Some(flag) = wifi::fallback_since(&self.wifi.keeper) {
+                            let now = Instant::now();
+                            let up = now.saturating_duration_since(self.wifi.started);
+                            if self.wifi.kw.hold(now, std::time::SystemTime::now(), up, flag) {
+                                eprintln!("[ocbmd] wifi: a host attached while btd's fallback stands: it stays");
+                            }
+                        }
+                    }
                     // M2: a host attaching to the session this adapter started (or kept after its last host left), or
                     // replacing the one attached. Its config is kept for the next power-up's session.
                     let m2 = self.selfs.as_ref().map(|ss| (!ss.attached || replaced, ss.cfg.as_slice() != &pl[1..]));
@@ -4213,6 +4224,8 @@ impl Daemon {
                     // The hotspot mode's fallback (btd's link_fallback.rs): a host that ends its session (Reset
                     // connection, Close app, the display off) asks for the hotspot link again. Its flag goes and a
                     // keeper starts; the AP follows the station from its next start, never in the middle of a session.
+                    // A lapse marker stays (wifi::lapsed_clear only at a new set-up): a Reset connection over the
+                    // hotspot link must not let btd give the link up again and strand that host once more.
                     if wifi::fallback_clear(&self.wifi.keeper, "a host's CT_STOP") {
                         wifi::keeper_ensure(self.wifi.keeper.clone());
                     }
@@ -4707,13 +4720,27 @@ impl Daemon {
             return;
         }
         // btd's fallback (its link_fallback.rs): the hotspot link given up for this boot. No keeper is started until a
-        // host's CT_STOP or a new link set-up removes the flag; one still running stops itself at its next pass.
-        if wifi::fallback_on(&self.wifi.keeper) {
+        // host's CT_STOP or a new link set-up removes the flag; one still running stops itself at its next pass. With
+        // no host attached in wifi::LAPSE from the flag's time it lapses: ended here as a CT_STOP ends it (3 Dec 2026).
+        if let Some(flag) = wifi::fallback_since(&self.wifi.keeper) {
             if self.wifi.kw.parked_at(now) {
                 eprintln!(
                     "[ocbmd] wifi: the hotspot link is given up for this boot (btd's fallback: a phone did not join the AP \
-                     on the link's channel): no station keeper until a host's CT_STOP or a new link set-up"
+                     on the link's channel): no station keeper until a host's CT_STOP or a new link set-up, or {} s \
+                     with no host attached",
+                    wifi::LAPSE.as_secs()
                 );
+            }
+            let (wall, up) = (std::time::SystemTime::now(), now.saturating_duration_since(self.wifi.started));
+            // A host subscribed over USB holds it (the bridge's case). A Wi-Fi host subscribed from before the flag is
+            // the one whose link the fallback cut (its subscription lingers until the heartbeat watchdog ends it):
+            // only a CT_SUBSCRIBE while the flag stands holds it for Wi-Fi (the CT_SUBSCRIBE handler).
+            let usb_host = self.subscribed && (!self.wifi.on || self.wifi.via == Some(Via::Usb));
+            if usb_host && self.wifi.kw.hold(now, wall, up, flag) {
+                eprintln!("[ocbmd] wifi: a host is subscribed over USB while btd's fallback stands: it stays");
+            }
+            if self.wifi.kw.lapse_due(now, wall, up, flag) {
+                self.fallback_lapse();
             }
             return;
         }
@@ -4730,6 +4757,30 @@ impl Daemon {
         }
     }
 
+    /// btd's fallback stood wifi::LAPSE from its flag's time with no host attached (wifi::KeeperWatch::lapse_due): a
+    /// Carlink with no USB bridge reaches the adapter only over the hotspot link the fallback cut, and could never send
+    /// the CT_STOP that ends it. Ended here as a host's CT_STOP ends it (the flag removed, a keeper started: the
+    /// station goes back to the hotspot), its lapse marked first, so btd gives the link up no more this boot. With no
+    /// marker written the fallback stays, as before.
+    fn fallback_lapse(&mut self) {
+        if let Err(e) = wifi::lapsed_mark(&self.wifi.keeper) {
+            eprintln!(
+                "[ocbmd] wifi: btd's fallback stood {} s with no host attached, but its lapse could not be marked \
+                 ({e}): the fallback stays",
+                wifi::LAPSE.as_secs()
+            );
+            return;
+        }
+        let why = format!(
+            "no host attached in the {} s since btd gave the link up: it lapses, and btd gives the link up no more \
+             this boot",
+            wifi::LAPSE.as_secs()
+        );
+        if wifi::fallback_clear(&self.wifi.keeper, &why) {
+            wifi::keeper_ensure(self.wifi.keeper.clone());
+        }
+    }
+
     /// Apply the link as stored: start or stop taking Wi-Fi hosts, hand the listener a new key, restart the station
     /// keeper for a new hotspot; and when the request came over a Wi-Fi link that the change cuts (a new key, a new
     /// hotspot, a new mode or band, the link removed), close that link: its host reconnects. Mode `ap` (v2): the
@@ -4737,8 +4788,10 @@ impl Daemon {
     /// band change on trial starts its wifi::BAND_TRIAL now (a band that moved again starts it afresh); the band before
     /// asked again, the hotspot mode set up, or the link removed, ends it.
     fn wifi_apply(&mut self, came: Option<Via>, before: Option<wifi::LinkConf>, now: Instant, direct_io: bool) {
-        // A new link set-up asks for the link again: btd's fallback for this boot is over (as at a host's CT_STOP).
+        // A new link set-up asks for the link again: btd's fallback for this boot is over (as at a host's CT_STOP), and
+        // one that lapsed this boot no longer keeps btd from giving the link up again (the driver changed something).
         let unparked = wifi::fallback_clear(&self.wifi.keeper, "a new link set-up");
+        wifi::lapsed_clear(&self.wifi.keeper, "a new link set-up");
         let mut keeper_restarted = false;
         let conf = wifi::read_link_conf(wifi::LINK_FILE);
         let key_changed = before.as_ref().map(|c| &c.key) != conf.as_ref().map(|c| &c.key);
@@ -8756,8 +8809,133 @@ mod tests {
         wifi::keeper_scratch_end(&k);
     }
 
-    /// A new link set-up asks for the link again (2 Dec 2026): applying it removes btd's fallback flag; stored and not
-    /// yet applied, the flag stands.
+    /// btd's fallback flag in the scratch adapter `k`, written `ago` before now (its mtime: the flag's time).
+    fn give_up_ago(k: &wifi::KeeperAt, ago: Duration) {
+        std::fs::write(&k.fallback, "channel=6 after=35\n").unwrap();
+        let f = std::fs::File::options().write(true).open(&k.fallback).unwrap();
+        f.set_modified(std::time::SystemTime::now() - ago).unwrap();
+    }
+
+    /// A scratch adapter in the hotspot mode for the fallback's lapse, this start of ocbmd beginning at `t0`.
+    fn lapse_scratch(name: &str, t0: Instant) -> (Daemon, wifi::KeeperAt) {
+        let mut d = td();
+        let k = wifi::keeper_scratch(name, "Example Hotspot", "0.2");
+        d.wifi.keeper = k.clone();
+        let key = ocbm_link::LinkKey([0x4b; 32]);
+        d.wifi.conf = Some(wifi::LinkConf::on_hotspot(key, "Example Hotspot", &"cd".repeat(32)));
+        d.wifi.started = t0;
+        (d, k)
+    }
+
+    /// The fallback's lapse (3 Dec 2026): btd's flag stands 60 s from its time with no host attached on any transport,
+    /// and ocbmd ends it as a host's CT_STOP would (the flag gone, a keeper started), marked lapsed first. The Carlink
+    /// with no USB bridge, subscribed over the hotspot link from before the flag (the link the fallback cut, its
+    /// subscription lingering until the heartbeat watchdog), holds nothing. A host's CT_STOP after leaves the marker.
+    #[test]
+    fn the_links_fallback_lapses_60_s_from_its_flag_with_no_host() {
+        let _flag = presence_flag_lock();
+        let wait = |cond: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end && !cond() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            cond()
+        };
+        let t0 = Instant::now();
+        let (mut d, k) = lapse_scratch("lapse", t0);
+        let lapsed = || std::path::Path::new(&k.lapsed).exists();
+        d.wifi.on = true;
+        d.wifi.via = Some(wifi::Via::Wifi(1));
+        d.subscribed = true;
+        give_up_ago(&k, Duration::from_secs(20));
+        d.keeper_tick(t0);
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST);
+        assert!(d.wifi.kw.parked && wifi::fallback_on(&k), "the first look, 20 s from the flag's time: parked");
+        for s in [40, 50, 60, 69] {
+            d.keeper_tick(t0 + Duration::from_secs(s));
+        }
+        assert!(wifi::fallback_on(&k) && !lapsed(), "59 s from the flag's time: it stands");
+        assert!(wifi::keepers_running(&k).is_empty(), "and no keeper");
+        d.keeper_tick(t0 + Duration::from_secs(70));
+        assert!(!wifi::fallback_on(&k) && lapsed(), "60 s from the flag's time: lapsed, marked, the flag gone");
+        assert!(wait(&|| matches!(wifi::keeper_at(&k), wifi::Keeper::Running(_))), "a keeper: back to the hotspot");
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(lapsed(), "a host's CT_STOP leaves the marker: btd gives the link up no more this boot");
+        wifi::keeper_scratch_end(&k);
+    }
+
+    /// ...but a host that attaches while the flag stands holds it, and the fallback stays as before (until a host's
+    /// CT_STOP, a new set-up or a reboot): its CT_SUBSCRIBE over USB (the bridge's case; its heartbeat lost after) or
+    /// over Wi-Fi, or one subscribed over USB at a look.
+    #[test]
+    fn a_host_attached_while_the_links_fallback_stands_holds_it() {
+        let _flag = presence_flag_lock();
+        for how in ["usb_subscribe", "usb_at_a_look", "wifi_subscribe"] {
+            let t0 = Instant::now();
+            let (mut d, k) = lapse_scratch(how, t0);
+            give_up_ago(&k, Duration::from_secs(20));
+            d.keeper_tick(t0);
+            d.keeper_tick(t0 + wifi::KEEPER_FIRST);
+            match how {
+                "usb_subscribe" => {
+                    d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_SUBSCRIBE]);
+                    d.subscribed = false;
+                }
+                "usb_at_a_look" => d.subscribed = true,
+                _ => {
+                    d.wifi.on = true;
+                    d.wifi.via = Some(wifi::Via::Wifi(1));
+                    d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_SUBSCRIBE]);
+                    d.subscribed = false;
+                }
+            }
+            for s in (40..=400).step_by(5) {
+                d.keeper_tick(t0 + Duration::from_secs(s));
+            }
+            assert!(wifi::fallback_on(&k) && !std::path::Path::new(&k.lapsed).exists(), "{how}: the fallback stays");
+            wifi::keeper_scratch_end(&k);
+        }
+    }
+
+    /// No flag: nothing of a lapse (no marker), the keeper watch as before. A flag older than this start of ocbmd (it
+    /// restarted while the fallback stood): this start saw only part of the window, and a host may have attached before
+    /// it, so no lapse; the same flag with this ocbmd running all along: the lapse at its first look. A marker that
+    /// cannot be written: the fallback stays, tried once.
+    #[test]
+    fn no_lapse_with_no_flag_nor_for_a_flag_older_than_this_ocbmd() {
+        let t0 = Instant::now();
+        let (mut d, k) = lapse_scratch("noflag", t0);
+        for s in (0..=400).step_by(5) {
+            d.keeper_tick(t0 + Duration::from_secs(s));
+        }
+        assert!(!d.wifi.kw.parked && !std::path::Path::new(&k.lapsed).exists(), "no flag: no lapse, no marker");
+        wifi::keeper_scratch_end(&k);
+        for (up, lapses) in [(wifi::KEEPER_FIRST, false), (Duration::from_secs(600), true)] {
+            let (mut d, k) = lapse_scratch(&format!("old{}", up.as_secs()), t0);
+            give_up_ago(&k, Duration::from_secs(120));
+            d.keeper_tick(t0 + up - wifi::KEEPER_FIRST);
+            d.keeper_tick(t0 + up);
+            for s in 1..=12 {
+                d.keeper_tick(t0 + up + wifi::KEEPER_LOOK * s);
+            }
+            assert_eq!(!wifi::fallback_on(&k), lapses, "a flag 120 s old, ocbmd {} s: lapses {lapses}", up.as_secs());
+            assert_eq!(std::path::Path::new(&k.lapsed).exists(), lapses);
+            wifi::keeper_scratch_end(&k);
+        }
+        let (mut d, mut k) = lapse_scratch("nomark", t0);
+        k.lapsed = format!("{}/no_such_dir/wifi_link_fallback_lapsed", k.proc_dir);
+        d.wifi.keeper = k.clone();
+        give_up_ago(&k, Duration::from_secs(120));
+        d.keeper_tick(t0 + Duration::from_secs(570));
+        for s in 0..=12 {
+            d.keeper_tick(t0 + Duration::from_secs(600) + wifi::KEEPER_LOOK * s);
+        }
+        assert!(wifi::fallback_on(&k) && wifi::keepers_running(&k).is_empty(), "no marker: the fallback stays");
+        wifi::keeper_scratch_end(&k);
+    }
+
+    /// A new link set-up asks for the link again (2 Dec 2026): applying it removes btd's fallback flag, and the mark of
+    /// one that lapsed this boot (3 Dec 2026: the driver changed something); stored and not yet applied, both stand.
     #[test]
     fn a_new_link_set_up_ends_the_links_fallback() {
         let _l = wifi_file_lock();
@@ -8765,13 +8943,20 @@ mod tests {
         let r = format!("/tmp/ocbmd_selftest_fallback_{}", std::process::id());
         std::fs::create_dir_all(&r).unwrap();
         let mut d = td();
-        d.wifi.keeper = wifi::KeeperAt { fallback: format!("{r}/wifi_link_fallback"), ..wifi::KeeperAt::adapter() };
+        d.wifi.keeper = wifi::KeeperAt {
+            fallback: format!("{r}/wifi_link_fallback"),
+            lapsed: format!("{r}/wifi_link_fallback_lapsed"),
+            ..wifi::KeeperAt::adapter()
+        };
         std::fs::write(&d.wifi.keeper.fallback, "channel=6 after=35\n").unwrap();
+        std::fs::write(&d.wifi.keeper.lapsed, "1\n").unwrap();
+        let lapsed = |d: &Daemon| std::path::Path::new(&d.wifi.keeper.lapsed).exists();
         d.handle_mgmt(&v1(0x74, "net", &"cd".repeat(32)));
-        assert!(wifi::fallback_on(&d.wifi.keeper), "stored, not applied yet: the link still given up");
+        assert!(wifi::fallback_on(&d.wifi.keeper) && lapsed(&d), "stored, not applied yet: the link still given up");
         let (at, came, before) = d.wifi.pending.take().unwrap();
         d.wifi_apply(came, before, at, false);
         assert!(!wifi::fallback_on(&d.wifi.keeper), "applied: the link asked for again");
+        assert!(!lapsed(&d), "and btd may give it up again");
         d.wifi.stop();
         let _ = std::fs::remove_file(wifi::LINK_FILE);
         let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
