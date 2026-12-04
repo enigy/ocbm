@@ -828,7 +828,31 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
     "  given up while a keeper runs: it stops by itself at its next pass, said as a stop"
   check '[ ! -e "$R/var/run/wpa_sta.pid" ] && [ ! -e "$R/var/run/udhcpc_sta.pid" ] && [ ! -d "$R/tmp/.wifi_sta_lock" ] && [ "$(grep -c "^wpa_supplicant -B" "$R/calls")" = 1 ] && [ "$(grep -c "^udhcpc " "$R/calls")" = 1 ] && grep -q "^ssid_hex=" "$R/etc/ocbm/wifi_link"' \
     "  its supplicant, DHCP client and lock gone, neither started again; the link file kept"
+  check 'grep -qx "ifconfig sta0 0.0.0.0" "$R/calls"' "  no AP start under way (no wlan lock): the interface's address cleared with its DHCP client"
   kill "$BG" 2>/dev/null; wait "$BG" 2>/dev/null; BG=""
+  # 3 Dec 2026 (the 3.0.0 review): the fallback's verb stops the station and starts the AP under the seam's wlan lock
+  # (radio_hal.sh wifi_link_fallback), on this interface where it is the first (sta0 on the IW416). A keeper stopping
+  # meanwhile leaves the interface's address alone while a live pid holds that lock: it may be the AP's by then. A lock
+  # whose holder is gone holds nothing: the address cleared as before.
+  for lk in live dead; do
+    R="$T/fb3$lk"; unit "$R" "sta0 wlan0" "$HASH"; printf 'wpa_state=COMPLETED\nfreq=2437\n' > "$R/wpa_status"
+    env STUB_R="$R" WIFI_STA_ROOT="$R" WIFI_STA_TICK=0.2 WIFI_STA_HAL="$S/hal.sh" OCBM_TEST_PATH="$S${OCBM_TEST_PATH:+:$OCBM_TEST_PATH}" \
+      "$sh" "$KEEPER" >/dev/null 2>&1 &
+    BG=$!
+    n=0; while [ "$n" -lt 100 ] && ! grep -q "^udhcpc " "$R/calls" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+    lp=$$; [ "$lk" = dead ] && { ( exit 0 ) & lp=$!; wait "$lp"; }
+    mkdir "$R/tmp/.radio_lock_wlan"; echo "$lp" > "$R/tmp/.radio_lock_wlan/pid"
+    echo "channel=6 after=35" > "$R/tmp/wifi_link_fallback"
+    n=0; while [ "$n" -lt 50 ] && kill -0 "$BG" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+    check '! kill -0 "$BG" 2>/dev/null && grep -q "\] stopped: its supplicant" "$R/tmp/box.log" && [ ! -e "$R/var/run/udhcpc_sta.pid" ] && [ "$(cat "$R/tmp/.radio_lock_wlan/pid" 2>/dev/null)" = "$lp" ]' \
+      "  given up with the wlan lock held by a $lk pid: the keeper stops, the lock left as it was"
+    if [ "$lk" = live ]; then
+      check '! grep -qx "ifconfig sta0 0.0.0.0" "$R/calls"' "  an AP's start under way (a live pid holds the lock): the interface's address left alone"
+    else
+      check 'grep -qx "ifconfig sta0 0.0.0.0" "$R/calls"' "  a lock whose holder is gone: the interface's address cleared with its DHCP client"
+    fi
+    kill "$BG" 2>/dev/null; wait "$BG" 2>/dev/null; BG=""
+  done
 
   echo "== wifi_sta_dhcp.sh under $sh"
   B="$T/hook"; mkdir -p "$B/tmp"; : > "$B/calls"

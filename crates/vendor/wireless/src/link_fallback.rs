@@ -7,7 +7,8 @@
 //! link's channel) and no station has joined the AP [`JOIN_SECS`] later (the phone's own wait is 30 s; a bench sets it
 //! with `link_join_secs`), btd gives the link up for this boot:
 //!
-//! 1. it writes [`FLAG`] and says why, in its log and the box log;
+//! 1. it writes [`FLAG`] and says why, in its log and the box log (a flag it cannot write: no fallback, the session's
+//!    own 90 s rule stays in charge, and no watch again in that run of btd);
 //! 2. it ends the phone's Bluetooth session, holding the box for that phone and asking for it, as `Control::carplay_lost`
 //!    does (`Control::link_join_missed`);
 //! 3. once that session's teardown is over, before the next one starts, it runs `radio_hal.sh wifi_link_fallback`, which
@@ -19,6 +20,11 @@
 //! or a new link set-up (ocbmd). While it is there no 0x5703 names a link's channel, so nothing arms the watch again: the
 //! fallback cannot loop. A station on the AP (`AP-STA-CONNECTED`), a DHCP lease (`sending ACK to`) or a CarPlay session
 //! (carplayd's) since the 0x5703 is a join; none of them tells the phone from another station.
+//!
+//! With no host subscribed on any transport for 60 s from the flag's time, ocbmd ends the fallback by itself (a Carlink
+//! with no USB bridge reaches the adapter only over the hotspot link, and could never send that CT_STOP): it writes
+//! [`LAPSED`] and removes the flag, and the station keeper goes back to the hotspot. While [`LAPSED`] is there no watch
+//! is armed, so the link is given up no more this boot; a reboot or a new link set-up removes it, a CT_STOP does not.
 
 use crate::ap_watch::Follow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +33,11 @@ use std::time::{Duration, Instant};
 
 /// btd's word that the link is given up for this boot (box_common::flags).
 pub const FLAG: &str = box_common::flags::WIFI_LINK_FALLBACK;
+/// ocbmd's word that a fallback lapsed this boot, no host having come (box_common::flags): no watch again.
+pub const LAPSED: &str = box_common::flags::WIFI_LINK_FALLBACK_LAPSED;
+/// [`link_channel`]'s answers that are about this boot, not about the 0x5703's AP.
+const GIVEN_UP: &str = "the link is given up for this boot already";
+const NOT_AGAIN: &str = "the link's fallback lapsed this boot with no host: the link is given up no more";
 /// How long after the 0x5703 a phone has to join the AP, by default: the phone's own wait (30 s) and a little more.
 pub const JOIN_SECS: u64 = 35;
 /// The bench's bounds for `link_join_secs`.
@@ -39,6 +50,8 @@ const VERB_MAX: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug)]
 pub(crate) struct Paths {
     pub flag: String,
+    /// ocbmd's lapse marker ([`LAPSED`]).
+    pub lapsed: String,
     /// radio_ap_up.sh's mark of the AP that runs: `sta <channel>` in STA mode (also where the AP kept its own
     /// channel), `<band> <channel>` in mode ap.
     pub mark: String,
@@ -55,6 +68,7 @@ impl Paths {
     pub(crate) fn adapter() -> Paths {
         Paths {
             flag: FLAG.into(),
+            lapsed: LAPSED.into(),
             mark: "/tmp/.radio_ap_link".into(),
             session_conf: "/tmp/hostapd_session.conf".into(),
             link: "/etc/ocbm/wifi_link".into(),
@@ -117,10 +131,13 @@ fn join_limit(over: impl Fn(&str) -> Option<(String, String)>) -> (Option<Durati
 
 /// The channel of the AP that follows the link's station, when the 0x5703 just sent (naming `channel`) handed a phone
 /// that AP: STA mode's mark `sta <ch>`, its session configuration there and on the same channel, a hotspot in the link
-/// file, and no fallback already. Err: why not, for the log.
+/// file, and no fallback already, nor one lapsed this boot. Err: why not, for the log.
 fn link_channel(p: &Paths, channel: Option<u8>) -> Result<u8, &'static str> {
     if std::path::Path::new(&p.flag).exists() {
-        return Err("the link is given up for this boot already");
+        return Err(GIVEN_UP);
+    }
+    if std::path::Path::new(&p.lapsed).exists() {
+        return Err(NOT_AGAIN);
     }
     let hotspot = std::fs::read_to_string(&p.link).is_ok_and(|t| t.lines().any(|l| l.starts_with("ssid_hex=")));
     if !hotspot {
@@ -159,6 +176,8 @@ struct Watch {
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 /// The fallback is decided and its verb not run yet: the teardown runs it ([`take_due`]).
 static DUE: AtomicBool = AtomicBool::new(false);
+/// The flag could not be written once in this run of btd: no fallback then, and no watch again until btd starts anew.
+static NO_FLAG: AtomicBool = AtomicBool::new(false);
 
 /// btd wrote `phone` its Bluetooth session's first 0x5703, naming `channel`: on watch when that is the channel of the AP
 /// following the link's station (and no station is on the AP yet). A watch on already (an earlier session's, not joined)
@@ -185,13 +204,32 @@ fn handed_off_at(
     let ch = match link_channel(p, channel) {
         Ok(ch) => ch,
         Err(why) => {
-            // Said only where the AP is a link's: no line for a box with no hotspot.
-            if why != "no hotspot set up" {
+            // This 0x5703 handed the phone another AP than the link's: a watch on from an earlier one no longer stands
+            // (its time would end in a fallback for an AP the phone was not sent to), and is dropped as forget() drops
+            // one. Not where the answer is the boot's (a fallback, or one that lapsed): no watch is on then.
+            let dropped = if why == GIVEN_UP || why == NOT_AGAIN {
+                None
+            } else {
+                WATCH.lock().unwrap_or_else(|e| e.into_inner()).take()
+            };
+            if let Some(w) = dropped {
+                log(&format!(
+                    "this 0x5703 is not for the link's AP ({why}): the watch on the link's channel {} ({} s in) is \
+                     dropped",
+                    w.channel,
+                    now.saturating_duration_since(w.since).as_secs()
+                ));
+            } else if why != "no hotspot set up" {
+                // Said only where the AP is a link's: no line for a box with no hotspot.
                 log(&format!("no watch on this 0x5703 ({why})"));
             }
             return;
         }
     };
+    if NO_FLAG.load(Ordering::Acquire) {
+        log("no watch on this 0x5703: the fallback's flag could not be written in this run of btd");
+        return;
+    }
     let mut w = WATCH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(watch) = w.as_mut() {
         watch.phone = phone.or(watch.phone);
@@ -258,7 +296,21 @@ fn missed_at(p: &Paths, now: Instant, carplay_up: impl Fn() -> bool) -> Option<O
     }
     let watch = w.take()?;
     drop(w);
-    let _ = std::fs::write(&p.flag, format!("channel={} after={}\n", watch.channel, watch.limit.as_secs()));
+    // No flag, no fallback: without it the next AP start, the keeper and ocbmd would not know the link is given up.
+    // The session goes on, the session's own no-CarPlay rule (90 s) in charge, and no watch again in this run of btd.
+    if let Err(e) = std::fs::write(&p.flag, format!("channel={} after={}\n", watch.channel, watch.limit.as_secs())) {
+        NO_FLAG.store(true, Ordering::Release);
+        say(
+            &p.box_log,
+            &format!(
+                "no station joined the AP in {} s since the 0x5703 named the Wi-Fi link's channel {}, but the \
+                 fallback's flag could not be written ({e}): no fallback, and no watch again in this run of btd",
+                watch.limit.as_secs(),
+                watch.channel
+            ),
+        );
+        return None;
+    }
     DUE.store(true, Ordering::Release);
     say(
         &p.box_log,
@@ -367,6 +419,7 @@ mod tests {
         let at = |f: &str| dir.join(f).to_str().unwrap().to_string();
         let p = Paths {
             flag: at("wifi_link_fallback"),
+            lapsed: at("wifi_link_fallback_lapsed"),
             mark: at("radio_ap_link"),
             session_conf: at("hostapd_session.conf"),
             link: at("wifi_link"),
@@ -393,6 +446,7 @@ mod tests {
     fn reset() {
         *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
         DUE.store(false, Ordering::Release);
+        NO_FLAG.store(false, Ordering::Release);
     }
 
     fn no_file(_: &str) -> Option<(String, String)> {
@@ -440,6 +494,10 @@ mod tests {
         std::fs::write(&p.flag, "channel=149 after=35\n").unwrap();
         assert_eq!(link_channel(&p, Some(149)), Err("the link is given up for this boot already"), "no second fallback");
         std::fs::remove_file(&p.flag).unwrap();
+        std::fs::write(&p.lapsed, "").unwrap();
+        assert_eq!(link_channel(&p, Some(149)), Err(NOT_AGAIN), "the fallback lapsed this boot: none again");
+        std::fs::remove_file(&p.lapsed).unwrap();
+        assert_eq!(link_channel(&p, Some(149)), Ok(149), "neither file (a reboot): watched as before");
         std::fs::write(&p.link, "key=00\nmode=ap\nband=5\n").unwrap();
         assert_eq!(link_channel(&p, Some(149)), Err("no hotspot set up"), "mode ap's link file");
         let _ = std::fs::remove_dir_all(&dir);
@@ -469,6 +527,86 @@ mod tests {
         // The flag stands: the next 0x5703 (the AP as with no link, or a link's AP again) is never watched.
         handed_off_at(&p, Some(6), Some(PHONE), t0 + Duration::from_secs(80), no_file, || false);
         assert_eq!(missed_at(&p, t0 + Duration::from_secs(200), never), None, "no loop");
+        reset();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fallback lapsed this boot (ocbmd's marker, no host having come in 60 s): the link's next 0x5703 arms no
+    /// watch and nothing fires, however long no station joins. A reboot (neither file) is a clean start: as before.
+    #[test]
+    fn after_a_lapse_no_watch_is_armed_this_boot() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let (dir, p) = scratch("lapsed");
+        following(&p, 6);
+        std::fs::write(&p.lapsed, "").unwrap();
+        let t0 = Instant::now();
+        handed_off_at(&p, Some(6), Some(PHONE), t0, no_file, || false);
+        assert!(WATCH.lock().unwrap_or_else(|e| e.into_inner()).is_none(), "no watch");
+        assert_eq!(missed_at(&p, t0 + Duration::from_secs(300), || false), None, "nothing fires");
+        assert!(!std::path::Path::new(&p.flag).exists() && !take_due(), "no second fallback");
+        std::fs::remove_file(&p.lapsed).unwrap();
+        handed_off_at(&p, Some(6), Some(PHONE), t0, no_file, || false);
+        assert_eq!(missed_at(&p, t0 + Duration::from_secs(35), || false), Some(Some(PHONE)), "neither file: as before");
+        assert!(take_due());
+        reset();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A watch on, and a later 0x5703 that hands the phone another AP than the link's (the AP back on its own channel,
+    /// a mode ap AP, another channel named, the link removed): the watch is dropped, and its time ends in no fallback.
+    /// An answer about the boot (the link given up already) leaves it.
+    #[test]
+    fn a_0x5703_for_another_ap_drops_the_watch() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let watching = || WATCH.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let (dir, p) = scratch("other");
+        let t0 = Instant::now();
+        let cases: [(&str, &dyn Fn(&Paths), Option<u8>); 4] = [
+            ("its own channel", &|p| std::fs::remove_file(&p.session_conf).unwrap(), Some(36)),
+            ("mode ap", &|p| std::fs::write(&p.mark, "5 149\n").unwrap(), Some(149)),
+            ("another channel named", &|_| {}, Some(11)),
+            ("the link removed", &|p| std::fs::remove_file(&p.link).unwrap(), Some(36)),
+        ];
+        for (what, change, named) in cases {
+            reset();
+            following(&p, 6);
+            handed_off_at(&p, Some(6), Some(PHONE), t0, no_file, || false);
+            assert!(watching(), "{what}: on");
+            change(&p);
+            handed_off_at(&p, named, Some(PHONE), t0 + Duration::from_secs(20), no_file, || false);
+            assert!(!watching(), "{what}: dropped");
+            assert_eq!(missed_at(&p, t0 + Duration::from_secs(35), || false), None, "{what}: no fallback");
+            assert!(!std::path::Path::new(&p.flag).exists() && !take_due(), "{what}: no flag");
+        }
+        reset();
+        following(&p, 6);
+        handed_off_at(&p, Some(6), Some(PHONE), t0, no_file, || false);
+        std::fs::write(&p.flag, "channel=6 after=35\n").unwrap();
+        handed_off_at(&p, Some(6), Some(PHONE), t0 + Duration::from_secs(20), no_file, || false);
+        assert!(watching(), "the boot's answer: left as it is");
+        reset();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The flag cannot be written (here, its directory missing): no fallback (the session is not ended, no verb due),
+    /// said in the box log, and no watch again in this run of btd; the session's own 90 s rule stays in charge.
+    #[test]
+    fn a_flag_that_cannot_be_written_is_no_fallback() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let (dir, mut p) = scratch("unwritable");
+        following(&p, 6);
+        p.flag = dir.join("no_such_dir/wifi_link_fallback").to_str().unwrap().to_string();
+        let t0 = Instant::now();
+        handed_off_at(&p, Some(6), Some(PHONE), t0, no_file, || false);
+        assert_eq!(missed_at(&p, t0 + Duration::from_secs(35), || false), None, "the session goes on");
+        assert!(!take_due(), "no verb due");
+        assert!(std::fs::read_to_string(&p.box_log).unwrap().contains("the fallback's flag could not be written"));
+        handed_off_at(&p, Some(6), Some(PHONE), t0 + Duration::from_secs(60), no_file, || false);
+        assert!(WATCH.lock().unwrap_or_else(|e| e.into_inner()).is_none(), "no watch again in this run");
+        assert_eq!(missed_at(&p, t0 + Duration::from_secs(300), || false), None);
+        assert!(!take_due() && !std::path::Path::new(&p.flag).exists());
         reset();
         let _ = std::fs::remove_dir_all(&dir);
     }

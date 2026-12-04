@@ -33,6 +33,12 @@ pub const BTD_ARMED: &str = "/tmp/.btd_armed";
 /// ocbmd starts none. ocbmd removes it at a host's CT_STOP (Reset connection among them) and at a new link set-up;
 /// tmpfs, so a reboot forgets it. The link file itself is never touched.
 pub const WIFI_LINK_FALLBACK: &str = "/tmp/wifi_link_fallback";
+/// The fallback's lapse (3 Dec 2026): there once [`WIFI_LINK_FALLBACK`] has stood 60 s with no host subscribed on any
+/// transport and ocbmd ended it by itself (a Carlink with no USB bridge reaches the adapter only over the hotspot link,
+/// so it could never send the CT_STOP that ends it). While it is there btd gives the link up no more this boot
+/// (`link_fallback.rs` arms no watch): a second fallback would strand that host again. ocbmd writes it before it
+/// removes the flag, and removes it at a new link set-up; a host's CT_STOP leaves it. tmpfs, so a reboot forgets it.
+pub const WIFI_LINK_FALLBACK_LAPSED: &str = "/tmp/wifi_link_fallback_lapsed";
 
 /// The code in [`SETUP_CODE`]'s text: exactly four ASCII digits, whitespace around them ignored; anything else is none.
 pub fn setup_code(text: &str) -> Option<&str> {

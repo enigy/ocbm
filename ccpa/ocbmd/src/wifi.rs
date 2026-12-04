@@ -99,6 +99,13 @@ const KEEPER_LOCK: &str = "/tmp/ocbmd_selftest_no_such_wifi_sta_lock";
 const LINK_FALLBACK: &str = box_common::flags::WIFI_LINK_FALLBACK;
 #[cfg(test)]
 const LINK_FALLBACK: &str = "/tmp/ocbmd_selftest_no_such_wifi_link_fallback";
+/// The fallback's lapse (3 Dec 2026, `box_common::flags::WIFI_LINK_FALLBACK_LAPSED`): the flag stood [`LAPSE`] with no
+/// host subscribed on any transport, and ocbmd ended it by itself ([`KeeperWatch::lapse_due`]). While it is there btd
+/// gives the link up no more this boot; a new link set-up removes it ([`lapsed_clear`]), a host's CT_STOP does not.
+#[cfg(not(test))]
+const LINK_FALLBACK_LAPSED: &str = box_common::flags::WIFI_LINK_FALLBACK_LAPSED;
+#[cfg(test)]
+const LINK_FALLBACK_LAPSED: &str = "/tmp/ocbmd_selftest_no_such_wifi_link_fallback_lapsed";
 /// The AP's configuration, for its channel: [`AP_SESSION_CONF`] while the AP runs from it, else this flash file.
 pub const HOSTAPD_CONF: &str = "/etc/hostapd.conf";
 /// The configuration the AP runs from where it followed the station's channel (the hotspot mode, radio_ap_up.sh
@@ -480,6 +487,8 @@ pub struct KeeperAt {
     pub env: Vec<(String, String)>,
     /// btd's fallback flag ([`LINK_FALLBACK`]).
     pub fallback: String,
+    /// The fallback's lapse marker ([`LINK_FALLBACK_LAPSED`]).
+    pub lapsed: String,
 }
 
 impl KeeperAt {
@@ -494,6 +503,7 @@ impl KeeperAt {
             run: vec!["setsid".into(), "sh".into()],
             env: Vec::new(),
             fallback: LINK_FALLBACK.into(),
+            lapsed: LINK_FALLBACK_LAPSED.into(),
         }
     }
 }
@@ -512,6 +522,29 @@ pub fn fallback_clear(k: &KeeperAt, why: &str) -> bool {
                 "[ocbmd] wifi: the hotspot link's fallback for this boot is over ({why}): a station keeper may run again, \
                  and the AP follows the station from its next start"
             );
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// When btd wrote its fallback flag (its mtime, which also tells one flag from the next), if it is there. One stat.
+pub fn fallback_since(k: &KeeperAt) -> Option<std::time::SystemTime> {
+    let m = std::fs::metadata(&k.fallback).ok()?;
+    Some(m.modified().unwrap_or_else(|_| std::time::SystemTime::now()))
+}
+
+/// The fallback's lapse marked ([`LINK_FALLBACK_LAPSED`]), before its flag goes: btd gives the link up no more this
+/// boot.
+pub fn lapsed_mark(k: &KeeperAt) -> std::io::Result<()> {
+    std::fs::write(&k.lapsed, b"1\n")
+}
+
+/// The lapse marker removed (`why`: a new link set-up), said when there was one: the link may be given up again.
+pub fn lapsed_clear(k: &KeeperAt, why: &str) -> bool {
+    match std::fs::remove_file(&k.lapsed) {
+        Ok(()) => {
+            eprintln!("[ocbmd] wifi: the hotspot link's fallback had lapsed this boot; after {why} btd may give it up again");
             true
         }
         Err(_) => false,
@@ -674,11 +707,28 @@ pub struct KeeperWatch {
     pub off: bool,
     /// The hotspot link given up for this boot (btd's fallback) at the last look: said once, no keeper started.
     pub parked: bool,
+    /// btd's fallback flag as this start of ocbmd follows it for its lapse; None while no flag is seen.
+    fb: Option<FallbackWindow>,
 }
 
 pub const KEEPER_FIRST: Duration = Duration::from_secs(30);
 pub const KEEPER_LOOK: Duration = Duration::from_secs(10);
 const KEEPER_LOOK_MAX: Duration = Duration::from_secs(300);
+
+/// How long btd's fallback flag may stand with no host subscribed on any transport before ocbmd ends it by itself
+/// (3 Dec 2026): a Carlink with the USB bridge attaches within its own 6 s + 20 s search; one without it reaches the
+/// adapter only over the hotspot link, which the fallback cut, and can send no CT_STOP.
+pub const LAPSE: Duration = Duration::from_secs(60);
+
+/// btd's fallback flag as ocbmd follows it for its lapse: the flag's time (its mtime, which tells one flag from the
+/// next), when its [`LAPSE`] is over, whether a host held it (no lapse then), and whether its lapse was tried (once).
+#[derive(Clone, Copy, Debug)]
+struct FallbackWindow {
+    flag: std::time::SystemTime,
+    until: Instant,
+    held: bool,
+    tried: bool,
+}
 
 impl KeeperWatch {
     /// A look due now: a hotspot stored and its time come. With none, nothing until KEEPER_FIRST after one is.
@@ -696,11 +746,13 @@ impl KeeperWatch {
         }
     }
 
-    /// What a look found: a keeper running, or none (one is being started): the next look's time.
+    /// What a look found: a keeper running, or none (one is being started): the next look's time. No fallback flag
+    /// there: nothing of one is followed.
     pub fn seen(&mut self, now: Instant, running: bool) {
         self.starts = if running { 0 } else { self.starts.saturating_add(1) };
         let wait = if running { KEEPER_LOOK } else { (KEEPER_LOOK * (1u32 << self.starts.min(5))).min(KEEPER_LOOK_MAX) };
         self.next = Some(now + wait);
+        self.fb = None;
     }
 
     /// A look that found the link given up for this boot (btd's fallback): no keeper started, the next look in
@@ -710,6 +762,72 @@ impl KeeperWatch {
         self.next = Some(now + KEEPER_LOOK);
         self.starts = 0;
         !std::mem::replace(&mut self.parked, true)
+    }
+
+    /// The window of the fallback flag written at `flag`, begun at its first sight (`now`; `wall`: the wall clock then;
+    /// `up`: how long this start of ocbmd has run) and kept while that flag stands: over [`LAPSE`] after the flag's
+    /// time, whatever comes meanwhile. A flag older than this start begins held: this ocbmd saw only part of its
+    /// window, and a host may have attached before it began (its restart for a USB host's HELLO, or after one's
+    /// session).
+    fn window(
+        &mut self,
+        now: Instant,
+        wall: std::time::SystemTime,
+        up: Duration,
+        flag: std::time::SystemTime,
+    ) -> &mut FallbackWindow {
+        if self.fb.is_some_and(|w| w.flag != flag) {
+            self.fb = None;
+        }
+        self.fb.get_or_insert_with(|| {
+            let age = wall.duration_since(flag).unwrap_or(Duration::ZERO);
+            let held = age > up;
+            if held {
+                eprintln!(
+                    "[ocbmd] wifi: btd's fallback flag is {} s old and this start of ocbmd {} s: a host may have \
+                     attached before it, so the fallback does not lapse",
+                    age.as_secs(),
+                    up.as_secs()
+                );
+            }
+            FallbackWindow { flag, until: now + LAPSE.saturating_sub(age), held, tried: false }
+        })
+    }
+
+    /// A host attached while the fallback flag written at `flag` stands (its CT_SUBSCRIBE over any transport, or one
+    /// subscribed over USB at a look): its window is held, and the fallback stays as before, until a host's CT_STOP, a
+    /// new link set-up or a reboot. True the first time.
+    pub fn hold(
+        &mut self,
+        now: Instant,
+        wall: std::time::SystemTime,
+        up: Duration,
+        flag: std::time::SystemTime,
+    ) -> bool {
+        !std::mem::replace(&mut self.window(now, wall, up, flag).held, true)
+    }
+
+    /// A look that found the fallback flag written at `flag` (with [`KeeperWatch::parked_at`]): true once, when its
+    /// window is over and no host held it; the caller ends the fallback. Until then the next look comes at the
+    /// window's end at the latest, so the lapse is on time; nothing runs between looks.
+    pub fn lapse_due(
+        &mut self,
+        now: Instant,
+        wall: std::time::SystemTime,
+        up: Duration,
+        flag: std::time::SystemTime,
+    ) -> bool {
+        let w = self.window(now, wall, up, flag);
+        if w.held || w.tried {
+            return false;
+        }
+        if now >= w.until {
+            w.tried = true;
+            return true;
+        }
+        let until = w.until;
+        self.next = Some(self.next.map_or(until, |n| n.min(until)));
+        false
     }
 }
 
@@ -1942,6 +2060,7 @@ pub fn keeper_scratch(name: &str, ssid: &str, tick: &str) -> KeeperAt {
         run: vec!["sh".into()],
         env: vec![("WIFI_STA_ROOT".into(), r.clone()), ("WIFI_STA_TICK".into(), tick.into())],
         fallback: format!("{r}/tmp/wifi_link_fallback"),
+        lapsed: format!("{r}/tmp/wifi_link_fallback_lapsed"),
     };
     keeper_scratch_link(&k, ssid);
     k
@@ -2810,6 +2929,49 @@ mod tests {
         w.seen(t + KEEPER_LOOK * 2, false);
         assert!(w.due(t + KEEPER_LOOK * 4, true), "a start counted from 0: 20 s, no back-off from the parked looks");
         assert!(w.parked_at(t + KEEPER_LOOK * 4), "given up again: said again");
+    }
+
+    /// The fallback's lapse at the watch (3 Dec 2026): LAPSE from the flag's time, however the looks fall (the last one
+    /// comes at the window's end), once, with no host; a host's hold keeps it for good; a flag older than this start of
+    /// ocbmd begins held; another flag (another mtime) is a window of its own; a look with no flag forgets it.
+    #[test]
+    fn the_fallback_lapses_once_lapse_from_its_flags_time_with_no_host() {
+        let t0 = Instant::now();
+        let wall = std::time::SystemTime::now();
+        let flag = wall - Duration::from_secs(5);
+        let up = Duration::from_secs(600);
+        let run = |w: &mut KeeperWatch, flag: std::time::SystemTime, up: Duration, hold_at: Option<u64>| {
+            let mut lapses = Vec::new();
+            for ms in (0..=200_000u64).step_by(100) {
+                let (now, wall) = (t0 + Duration::from_millis(ms), wall + Duration::from_millis(ms));
+                if hold_at == Some(ms) {
+                    w.hold(now, wall, up, flag);
+                }
+                if w.due(now, true) {
+                    w.parked_at(now);
+                    if w.lapse_due(now, wall, up, flag) {
+                        lapses.push(ms);
+                    }
+                }
+            }
+            lapses
+        };
+        // The flag written 5 s before t0, first seen KEEPER_FIRST on (35 s from its time): lapsed 60 s from its time
+        // (t0 + 55 s), on time between the 10 s looks, once.
+        assert_eq!(run(&mut KeeperWatch::default(), flag, up, None), [55_000]);
+        let none: [u64; 0] = [];
+        assert_eq!(run(&mut KeeperWatch::default(), flag, up, Some(50_000)), none, "held 55 s in: never");
+        assert_eq!(run(&mut KeeperWatch::default(), flag, Duration::from_secs(3), None), none, "older than ocbmd");
+
+        let mut w = KeeperWatch::default();
+        assert!(!w.due(t0, true) && w.due(t0 + KEEPER_FIRST, true));
+        assert!(w.hold(t0 + KEEPER_FIRST, wall, up, flag) && !w.hold(t0 + KEEPER_FIRST, wall, up, flag), "said once");
+        let next = flag + Duration::from_secs(90);
+        assert!(!w.lapse_due(t0 + KEEPER_FIRST, wall, up, next), "another flag: a window of its own");
+        assert!(w.lapse_due(t0 + KEEPER_FIRST + LAPSE, wall, up, next), "...not held by the one before");
+        assert!(!w.lapse_due(t0 + KEEPER_FIRST + LAPSE * 2, wall, up, next), "once");
+        w.seen(t0 + KEEPER_FIRST * 4, true);
+        assert!(w.fb.is_none(), "a look with no flag: nothing followed");
     }
 
     /// The fallback's flag at the keeper (2 Dec 2026): while it is there neither the watch's start nor a restart starts
