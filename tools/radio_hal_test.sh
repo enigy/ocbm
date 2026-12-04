@@ -404,7 +404,11 @@ case_order() {
   # ---- the order: together on the IW416 shape, today's elsewhere ----------------------------------------------------
   echo "== $SH: the order Bluetooth and the Wi-Fi driver come up in"
   unit
-  WLAN_SECS=2.0 FW_SECS=0.3 hal bt_on
+  # The push goes on until the Wi-Fi driver's load has started (FW_UNTIL; 0.3 s at least, 8 s at most), so the two
+  # overlapping rests on bt_on starting both at once, not on the host's speed: under 20 and 40 load jobs here (3 Dec
+  # 2026) the driver's load started after a 0.3 s push had ended in 6 of 20 runs. A bt_on that loads the driver only
+  # after the push, or only before it, still fails the check.
+  WLAN_SECS=2.0 FW_SECS=0.3 FW_UNTIL="insmod moal start" hal bt_on
   check '[ "$(rc bt_on)" = 0 ] && said bt_on "radio order: together"' "IW416: bt_on brings Bluetooth up, together"
   check 'before "fw start" "insmod moal end" && before "insmod moal start" "fw end" && called "fw start iface=no"' \
     "the firmware pushed while the Wi-Fi driver loads (the two overlap)"
