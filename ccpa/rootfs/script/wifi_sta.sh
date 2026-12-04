@@ -190,12 +190,15 @@ IF=""
 stop_wpa() { stop_pidfile "$EV_PID"; stop_pidfile "$WPA_PID"; ev_next=0; wpa_next=0; }
 # The interface's address is its DHCP client's: cleared with that client, never where the client had gone already (an
 # AP's start or a scan with no hotspot stored stopped the station first, radio_hal.sh sta_left_stop, and an AP may serve
-# this interface by now: 1 Dec 2026), nor under an AP serving it.
+# this interface by now: 1 Dec 2026), nor under an AP serving it, nor while a live pid holds the seam's wlan lock (3 Dec
+# 2026): an AP's start under way, the fallback's on this interface among them, may have given it the AP's address
+# already, before its hostapd runs. The client's own release (-R, its hook's deconfig) clears the station's address then.
 cleanup() {
   _cdh=""; pid_of "$DHCP_PID" >/dev/null && _cdh=1
   stop_pidfile "$DHCP_PID"
   stop_wpa
-  [ -n "$IF" ] && [ -n "$_cdh" ] && ! { ap_up && [ "$(ap_iface_conf)" = "$IF" ]; } && ifconfig "$IF" 0.0.0.0 2>/dev/null
+  [ -n "$IF" ] && [ -n "$_cdh" ] && ! { ap_up && [ "$(ap_iface_conf)" = "$IF" ]; } && \
+    ! pid_of "$WLAN_LOCK/pid" >/dev/null && ifconfig "$IF" 0.0.0.0 2>/dev/null
   rm -f "$STATE" "$WPACONF" "$WPACONF.new"
   rm -rf "$LOCK"
 }
