@@ -472,9 +472,18 @@ given up for this boot ...`, the seam's `[radio_hal] [up N] wifi_link_fallback: 
 the AP serving on sta0, channel 36`), btd's `[link-fallback] radio_hal.sh wifi_link_fallback: ...` with the time it took,
 the keeper's `... given up for this boot (btd's fallback ...): stopping` and ocbmd's `wifi: the hotspot link is given up
 for this boot (...)` once. `cat /tmp/wifi_link_fallback` reads `channel=6 after=35` until a reboot, a host's `CT_STOP`
-(ocbmd: `wifi: the hotspot link's fallback for this boot is over (a host's CT_STOP) ...`) or a new link set-up; `rm
-/tmp/wifi_link_fallback` over the console does the same at the next AP start, with no keeper until ocbmd's next look
-starts one (10 s). The switch: `link_join_secs`, read as the watch starts (`/tmp/bench_link_join_secs`, then
+(ocbmd: `wifi: the hotspot link's fallback for this boot is over (a host's CT_STOP) ...`), a new link set-up, or its
+lapse; `rm /tmp/wifi_link_fallback` over the console does the same at the next AP start, with no keeper until ocbmd's
+next look starts one (10 s). The lapse (3 Dec 2026): no host attached on any transport within 60 s of the flag's
+time, then ocbmd's `wifi: the hotspot link's fallback for this boot is over (no host attached in the 60 s since btd
+gave the link up: it lapses, and btd gives the link up no more this boot) ...`, `/tmp/wifi_link_fallback_lapsed` until
+a reboot or a new link set-up, and btd's `[link-fallback] no watch on this 0x5703 (the link's fallback lapsed this
+boot with no host: ...)` at each 0x5703 after it. A host that attached in time: `wifi: a host attached while btd's
+fallback stands: it stays` (or `a host is subscribed over USB while ...`), and no lapse. The flag written over the
+console with no host attached (`echo channel=6 after=35 > /tmp/wifi_link_fallback`: no radio step, the AP stays as it
+is) starts the lapse alone: the keeper stops at its next pass, and 60 s after the write come ocbmd's line, the marker
+and a keeper again; `rm /tmp/wifi_link_fallback_lapsed` gives btd its watch back. The switch: `link_join_secs`, read as
+the watch starts (`/tmp/bench_link_join_secs`, then
 `/etc/ocbm/bench_link_join_secs`; `box_common::bench_override`): whole seconds 10-300 for the watch's time (default 35),
 or `off` for no fallback (the AP stays on the link's channel whatever the phone does), said in a `[link-fallback] [bench]
 link_fallback:` line at each watch; anything else is refused with a line, and 35 s stands. Provoking a miss needs a phone

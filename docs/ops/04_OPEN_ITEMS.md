@@ -911,13 +911,23 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
   hotspot mode's fallback"): the AP that follows the hotspot named for its channel (`CarLink-xxxx-Ch6`; the plain name
   with no link, on the AP's own channel and in mode `ap`, the owner's decision), no 0x5703 before the AP is enabled on
   the channel it names (btd asks the seam's rescue itself), and the fallback (no join 35 s after a 0x5703 that named
-  the link's channel: the link given up for the boot, the AP back as with no link, the phone paged at once; a host's
-  CT_STOP, a new link set-up or a reboot tries the link again). Owed at the bench: the truck's case at 2.4 GHz with the
-  phone on no Wi-Fi network (it should join `-Ch6` in time); the reply's wait on a cold boot (no later picture when the
-  AP is up first; its lines when not); the fallback end to end (its lines, CarPlay on the AP on 36 with Carlink on USB
-  through the bridge, Reset connection bringing the link back), for which a phone that does not join is needed and no
-  switch-free way to make one is known yet; on the truck's serializing USB driver, whether Carlink's USB HELLO after a
-  fallback ends a CarPlay session already up on the AP on 36 (the USB-only restart's presence edge, (7)); whether iOS
+  the link's channel: the link given up, the AP back as with no link, the phone paged at once; a host's CT_STOP, a new
+  link set-up or a reboot tries the link again). The 3.0.0 release review's fixes (3 Dec 2026, suites only as well):
+  past the 5 s bound the 0x5703 goes to a hostapd the AP layer counts up on its channel though it wrote no
+  `AP-ENABLED` to the box log (one that buffers its output, or never writes the line; the installer takes RTL8822CS
+  units, and no RTL8822CS unit's hostapd has been benched); the fallback lapses when no host attached on any transport
+  within 60 s of it (Carlink without the bridge reaches the adapter only over the link the fallback cut), the station
+  joining again, and the link is given up no more that boot (`/tmp/wifi_link_fallback_lapsed`, until a new link set-up
+  or a reboot); a 0x5703 for another AP drops the watch; a flag that cannot be written is no fallback. Owed at the
+  bench: the truck's case at 2.4 GHz with the phone on no Wi-Fi network (it should join `-Ch6` in time); the reply's
+  wait on a cold boot (no later picture when the AP is up first; its lines when not); the fallback end to end (its
+  lines, CarPlay on the AP on 36 with Carlink on USB through the bridge, Reset connection bringing the link back), for
+  which a phone that does not join is needed and no switch-free way to make one is known yet; the lapse (Carlink
+  without the bridge: the station back about 60 s after the fallback and Carlink attached over the hotspot, no second
+  fallback that boot; with the bridge, Carlink on USB within the 60 s holding it), which the flag written over the
+  console with no host attached also starts (docs/ops/02_TESTING.md); on the truck's serializing USB driver, whether
+  Carlink's USB HELLO after a fallback ends a CarPlay session already up on the AP on 36 (the USB-only restart's
+  presence edge, (7)); whether iOS
   keeps one known network per name, so one per channel the hotspot has used; and a phone whose memory of the plain
   name is on another channel than 36 (earlier builds ran the plain name on the hotspot's channels, and mode `ap` runs
   it on 6 at 2.4 GHz), which may miss the fallback's AP too while on no network (no watch then, so no loop: it fails

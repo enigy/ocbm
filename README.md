@@ -186,14 +186,18 @@ Wi-Fi lists near the car show that name while the AP runs. With no link, on its 
 mode, the AP keeps its plain name, `CarLink-xxxx`.
 
 **If the phone does not join.** Once the adapter has told the phone the AP's settings on the hotspot's channel, it
-waits 35 seconds (the phone itself waits 30) for a device to join that AP. If none does, it gives the hotspot link up
-until its next start: it stops its station, brings the AP back as with no link (its own channel and name) and calls the
-phone again at once, so CarPlay comes up as it would with no link set up, with Carlink on USB through its USB bridge.
-It does not try the link again by itself: the link stays stored, and Reset connection, Close app or the display going
-off in Carlink (each ends Carlink's session with the adapter), a new link set-up, or the adapter's next start tries it
-again. Without the bridge Carlink has no USB to go to and no session with the adapter to end: it keeps looking for the
-adapter on Wi-Fi, so the head unit shows no CarPlay until the adapter's next start tries the link again, or until USB
-direct is chosen in Carlink and USB access allowed when Android asks (read from Carlink's code, not benched).
+waits 35 seconds (the phone itself waits 30) for a device to join that AP. If none does, it gives the hotspot link up:
+it stops its station, brings the AP back as with no link (its own channel and name) and calls the phone again at once,
+so CarPlay comes up as it would with no link set up, with Carlink on USB through its USB bridge. The link stays stored,
+and Reset connection, Close app or the display going off in Carlink (each ends Carlink's session with the adapter), a
+new link set-up, or the adapter's next start tries it again. Without the bridge Carlink has no USB to go to and no
+session with the adapter to end: it keeps looking for the adapter on Wi-Fi. So when no Carlink has attached on any road
+within 60 seconds of the link being given up, the adapter takes it back by itself: its station joins the hotspot again,
+Carlink finds the adapter there, and the next CarPlay start follows the hotspot again. After that the adapter gives the
+link up no more until its next start or a new link set-up: a phone that misses the AP on the hotspot's channel again is
+called again about every 90 seconds, as before this fallback, and Carlink keeps its road to the adapter. USB direct,
+chosen in Carlink with USB access allowed when Android asks, also reaches the adapter meanwhile (read from Carlink's
+code). Neither the fallback nor its 60-second lapse has run on hardware yet.
 
 Detail: [`docs/wireless/01_BT_AND_RADIO.md`](docs/wireless/01_BT_AND_RADIO.md), "The Wi-Fi link's station beside the
 AP: the hotspot mode", with "The AP's name follows its channel" and "The hotspot mode's fallback".
