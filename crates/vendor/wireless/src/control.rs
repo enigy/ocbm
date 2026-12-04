@@ -934,6 +934,45 @@ impl Control {
         true
     }
 
+    /// The hotspot mode's fallback (truck, 2 Dec 2026; `link_fallback`): an iPhone handed the AP on the Wi-Fi link's
+    /// channel, and joined to no network, went to the channel where it last used a network of that name and never
+    /// joined.
+    ///
+    /// True once, when no station joined that AP in time ([`crate::link_fallback::missed`]). The box is then held for
+    /// that phone and the phone asked for, as [`Control::carplay_lost`] does, and the caller ends the session: its
+    /// teardown brings the AP up as with no link (`link_fallback::apply`), and the next session pages the phone at once
+    /// for a fresh handoff. Polled by `run_active_session`'s wait loop, once a second.
+    pub fn link_join_missed(&self) -> bool {
+        self.link_join_missed_with(crate::link_fallback::missed(), Instant::now())
+    }
+
+    fn link_join_missed_with(
+        &self,
+        missed: Option<Option<[u8; 6]>>,
+        now: Instant,
+    ) -> bool {
+        let Some(phone) = missed else { return false };
+        match phone {
+            Some(addr) => {
+                log(&format!(
+                    "{} did not join the AP on the Wi-Fi link's channel -- ending its Bluetooth session; the AP comes back \
+                     as with no link and the phone is paged again at once",
+                    fmt_addr(&addr)
+                ));
+                if let Ok(mut h) = self.switch_hold.lock() {
+                    *h = Some((addr, now + SWITCH_HOLD));
+                }
+                self.keep_hold(Some((addr, SWITCH_HOLD)));
+                self.request_connect(Some(addr));
+            }
+            None => {
+                log("a phone did not join the AP on the Wi-Fi link's channel -- ending the session; the AP comes back as with no link");
+                self.request_connect(None);
+            }
+        }
+        true
+    }
+
     /// `bonds` in the order a round pages them: as given, with a passed-over phone moved last.
     pub fn call_order(&self, bonds: Vec<[u8; 6]>) -> Vec<[u8; 6]> {
         pass_over_last(bonds, self.passed_over())
@@ -1558,6 +1597,26 @@ mod tests {
         assert!(!c.carplay_lost_at(again, || None));
         assert!(!c.carplay_lost_at(again + CARPLAY_LOST_GRACE - Duration::from_secs(1), || None), "the grace starts over");
         assert!(c.carplay_lost_at(again + CARPLAY_LOST_GRACE, || None));
+    }
+
+    /// The hotspot mode's fallback (2 Dec 2026): a phone that did not join the AP on the link's channel ends its session,
+    /// the box held for it and it paged again at once, as for a lost CarPlay; no phone named, a plain page.
+    #[test]
+    fn a_phone_that_missed_the_links_ap_is_paged_again_at_once() {
+        let t0 = Instant::now();
+        let c = live(PHONE_A);
+        assert!(!c.link_join_missed_with(None, t0), "no miss");
+        assert_eq!(c.take_request(), None);
+        assert!(c.link_join_missed_with(Some(Some(PHONE_A)), t0));
+        assert_eq!(c.take_request(), Some(Some(PHONE_A)), "the same phone is paged again");
+        let next = t0 + Duration::from_secs(1);
+        assert!(c.admits_at(PHONE_A, next));
+        assert!(!c.admits_at(PHONE_B, next), "held for it, as for a switch");
+        assert!(c.admits_at(PHONE_B, t0 + SWITCH_HOLD), "for the hold's time");
+        let c = live(PHONE_A);
+        assert!(c.link_join_missed_with(Some(None), t0));
+        assert_eq!(c.take_request(), Some(None), "no phone named: the bonded phones are paged");
+        assert!(c.admits_at(PHONE_B, t0 + Duration::from_secs(1)), "and no hold");
     }
 
     /// `/tmp/carplay_transport` saying "wireless", written now: a carplayd live for this session.

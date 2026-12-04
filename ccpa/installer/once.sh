@@ -384,7 +384,12 @@ for p in $targets; do
   under_root "$p" && prune_kb=$((prune_kb + $(du -sk "$p" | cut -f1)))
 done
 free=${FAKE_FREE_KB:-$(free_kb "$ROOT/")}
-gain=$((prune_kb * 7 / 10))   # JFFS2 holds these at ~0.8 of their size
+# What the prune frees, counted at 0.8 of its size by du (the owner's decision, 2 Dec 2026; 0.7 before). The one stock
+# adapter measured (28 Oct) freed 2,080 KB with a prune of 2,560 KB by du, 0.81 of it; at 0.7 the 3.0.0 image refused
+# it, though it needs 3,641 KB there and the prune left 3,760. A count above what a unit really frees never costs it
+# its stock start: make_room measures the room after the prune and, short of it, stops before anything is placed (the
+# start script untouched, the extras gone).
+gain=$((prune_kb * 8 / 10))
 say "flash: $free KB free, ~$gain KB more after making room, OCBM needs $need_kb KB + $RESERVE_KB KB spare"
 [ $((free + gain)) -ge $((need_kb + RESERVE_KB)) ] \
   || refuse "Not enough flash: $free KB free and about $gain KB more after making room, but OCBM needs $need_kb KB plus $RESERVE_KB KB spare."

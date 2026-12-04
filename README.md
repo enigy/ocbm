@@ -9,7 +9,10 @@ CarPlay, wired and wireless, over one open transport (OCBM), with the host app
 
 > **License:** [Unlicense](LICENSE) — public domain. The code is original; external projects
 > were reference points only, and what was consulted is recorded in [NOTICE.md](NOTICE.md). The
-> adapter's `carplayd` links libfdk-aac, which carries its own licence (see NOTICE.md).
+> adapter's `carplayd` links libfdk-aac, its `ocbm-wpa_supplicant` is wpa_supplicant (BSD) with
+> libnl (LGPL-2.1), every program on it links musl (MIT), the C library, and its Rust programs link
+> crates from crates.io, the Rust standard library and zig's runtime (MIT, Apache-2.0, BSD-3-Clause
+> and others): each carries its own licence (see NOTICE.md).
 
 > **Scope & authorization:** licensed Apple/MFi developer, genuine hardware, ordinary accessory development — not security work. See [docs/ops/07_AUTHORIZATION.md](docs/ops/07_AUTHORIZATION.md).
 
@@ -50,10 +53,27 @@ Everything above the kernel is rewritten open-source.
 | Step | Where |
 |---|---|
 | Build the box daemons and the host CLI | `./build.sh` — detail in [`docs/ops/00_BUILD_AND_DEPLOY.md`](docs/ops/00_BUILD_AND_DEPLOY.md) |
-| Install OCBM on a stock adapter | Carlink's adapter page, or the installer image (`tools/make_ocbm_installer.sh`) from a USB stick |
+| Install OCBM on a stock adapter | Carlink's adapter page (through Carlink's USB bridge), or the installer image (`tools/make_ocbm_installer.sh`) from a USB stick |
+| Update an adapter that runs OCBM | Carlink's adapter page, or the update package from a USB stick: [below](#updating-an-adapter-that-runs-ocbm) |
 | Move a hand-installed adapter to the one-file install (over-the-air updates) | [`MIGRATING.md`](MIGRATING.md) |
 | Recover a wedged or bricked box | [`docs/ops/01_RECOVERY.md`](docs/ops/01_RECOVERY.md) |
 | Verify a change before committing | `tools/run_tests.sh`, `python3 tools/docs_check.py`, and the test plans in [`docs/ops/02_TESTING.md`](docs/ops/02_TESTING.md) |
+
+## Updating an adapter that runs OCBM
+
+An update needs free flash while it runs: the files it replaces stay on the adapter until the new version has passed its
+trial, so that the adapter can go back to them, and the new files sit beside them (at about 0.7 of their size, with
+384 KB kept spare). A finished adapter (stock CarPlay removed) typically has about 4.2 to 4.7 MB free; one still in its
+install trial has about 1.2 MB (about 0.6 MB if the 3.0.0 image installed it), and finishes its install first.
+
+From OCBM 3.0.0, the update package updates from OCBM 2.7.1 only. An adapter on 2.7.0 or older updates in
+two steps: to 2.7.1 first, with the published v2.7.1 package (it needs about 2.5 to 3.3 MB free, depending on the version
+the adapter runs), then to 3.0.0 (about 2 MB). Each step is a trial of its own, and Carlink asks before each.
+From a USB stick that is two passes, one package on the stick at a time: v2.7.1's first, then 3.0.0's once
+`OCBM_RESULT.txt` says UPDATED. The installer image is still one step, on a stock adapter and on any OCBM version, given
+room for the whole update at once. Details and figures: [`MIGRATING.md`](MIGRATING.md), "After the migration: trial,
+final and updates"; for maintainers, [`docs/ops/00_BUILD_AND_DEPLOY.md`](docs/ops/00_BUILD_AND_DEPLOY.md), "Update
+packages".
 
 ## The one hard constraint (the vendor floor)
 
@@ -76,8 +96,8 @@ instrument-cluster stream. Wireless rides BT pair -> WiFi handoff -> AirPlay/RTS
 inbound iAP2 carrier is the RemoteControlSession DataStream, stream type 130.
 
 **Installs and updates from the head unit.** Carlink converts a stock adapter with the one-file
-install (a reversible trial, then a commit), updates it over USB with an update package, and can
-take it back to stock from its own flash backup.
+install (a reversible trial, then a commit; through Carlink's USB bridge), updates it with an update
+package over USB or the Wi-Fi link, and can take it back to stock from its own flash backup.
 
 **CarPlay only, since OCBM 1.0.5.** Android Auto, the Bluetooth headset profiles (HFP/HSP/SCO), the
 host MFi relay, the IP/Ethernet bridges and benches, the app-driven SETUP relay, the GM bridge role
@@ -129,6 +149,58 @@ persists it. [`docs/carplay/04_CAPABILITIES_AND_CONFIG.md`](docs/carplay/04_CAPA
 
 Rejected alternatives and why, so they are not re-litigated:
 [`docs/carplay/00_ARCHITECTURE.md`](docs/carplay/00_ARCHITECTURE.md).
+
+## The Wi-Fi link's hotspot mode: one radio, one channel
+
+Carlink can also reach the adapter over Wi-Fi (OCBM over TCP, [`docs/carplay/01_OCBM_PROTOCOL.md`](docs/carplay/01_OCBM_PROTOCOL.md)).
+The link's first set-up goes over USB (USB direct, where you allow USB access when Android asks, or Carlink's USB
+bridge); from then on Carlink reaches the adapter over Wi-Fi, and falls back to USB only through its USB bridge
+([Carlink](https://github.com/enigy/carlink)'s README, "Install for Wi-Fi"). In the hotspot mode the adapter joins the
+iPhone's Personal Hotspot as a client (the station keeper, `/script/wifi_sta.sh`) and so does the head unit, on the
+band set on the iPhone (Maximize Compatibility on: 2.4 GHz).
+The adapter has **one radio**, so its station and the access point the phone's CarPlay uses share one channel: each AP
+start takes the hotspot's channel where the station has joined or just heard it. Other devices on the hotspot can reach
+the adapter's CarPlay receiver too, so share the hotspot's password only with people you trust (a known limit of 3.0.0,
+in its release notes).
+
+OCBM is made for vehicles in the United States: its 2.4 GHz change, made whenever a Wi-Fi link is set up, turns off the
+radio's energy detect, which European rules require.
+
+**The hotspot on another channel while CarPlay streams** (it was off when CarPlay started on the AP's own channel, 5 GHz
+36 in the factory `hostapd.conf`, and then appears on 2.4 GHz; or it changes band mid-drive): by design no AP is moved
+under a phone's session, which would drop CarPlay for a few seconds. The Wi-Fi link stays down for that session, Carlink
+stays on USB through its USB bridge (without the bridge Carlink has no USB to go to: it waits for the adapter on Wi-Fi,
+with no host attached), and the next AP start, at the next CarPlay session or the adapter's next start, follows the
+hotspot. With no phone handed the AP's settings yet, the AP moves by itself once two looks a minute apart
+hear the hotspot elsewhere (about 2-3 minutes into a session); a session the adapter started itself, with no host
+attached, starts again once on the hotspot's channel. To avoid it, have the hotspot on before the adapter starts. A link
+set up while CarPlay runs takes effect from the adapter's next start. Carlink shows the road a session uses on Settings ›
+About and under Adapter connection: "Connected over Wi-Fi (hotspot)", "Connected over USB (bridge)" or "Connected over
+USB (direct)".
+
+**The AP's name follows its channel.** When the AP follows the hotspot onto a channel other than its own, its name ends
+with that channel: `CarLink-xxxx-Ch6` on channel 6, `CarLink-xxxx-Ch149` on channel 149, with the same password. An
+iPhone that is on no Wi-Fi network when CarPlay starts goes to the channel where it last used a network of that name,
+not always the one the adapter tells it, and then times out; one name per channel leaves it nothing else to remember.
+Wi-Fi lists near the car show that name while the AP runs. With no link, on its own channel, and in the Adapter's Wi-Fi
+mode, the AP keeps its plain name, `CarLink-xxxx`.
+
+**If the phone does not join.** Once the adapter has told the phone the AP's settings on the hotspot's channel, it
+waits 35 seconds (the phone itself waits 30) for a device to join that AP. If none does, it gives the hotspot link up:
+it stops its station, brings the AP back as with no link (its own channel and name) and calls the phone again at once,
+so CarPlay comes up as it would with no link set up, with Carlink on USB through its USB bridge. The link stays stored,
+and Reset connection, Close app or the display going off in Carlink (each ends Carlink's session with the adapter), a
+new link set-up, or the adapter's next start tries it again. Without the bridge Carlink has no USB to go to and no
+session with the adapter to end: it keeps looking for the adapter on Wi-Fi. So when no Carlink has attached on any road
+within 60 seconds of the link being given up, the adapter takes it back by itself: its station joins the hotspot again,
+Carlink finds the adapter there, and the next CarPlay start follows the hotspot again. After that the adapter gives the
+link up no more until its next start or a new link set-up: a phone that misses the AP on the hotspot's channel again is
+called again about every 90 seconds, as before this fallback, and Carlink keeps its road to the adapter. USB direct,
+chosen in Carlink with USB access allowed when Android asks, also reaches the adapter meanwhile (read from Carlink's
+code). Neither the fallback nor its 60-second lapse has run on hardware yet.
+
+Detail: [`docs/wireless/01_BT_AND_RADIO.md`](docs/wireless/01_BT_AND_RADIO.md), "The Wi-Fi link's station beside the
+AP: the hotspot mode", with "The AP's name follows its channel" and "The hotspot mode's fallback".
 
 ---
 

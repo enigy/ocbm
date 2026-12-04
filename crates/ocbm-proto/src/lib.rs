@@ -364,6 +364,56 @@ pub const MGMT_UPDATE: u8 = 0x0C;
 /// MGMT_CONNECT_DEVICE. Never ends a wired session: btd has none live then. MGMT_ACK status 1 = not a
 /// MAC, not bonded, or btd unreachable. Only on a box with CAP_PHONE_SWITCH.
 pub const MGMT_SWITCH_DEVICE: u8 = 0x0D;
+/// [MGMT_WIFI_LINK][ver 1][link key 32 B][ssid_len u8][ssid][psk_len u8][psk] -> set up the Wi-Fi link (OCBW v1,
+/// crate `ocbm-link`; ocbmd `src/wifi.rs`) in the hotspot mode: the box keeps the key and the phone hotspot's name and
+/// WPA key in `/etc/ocbm/wifi_link` (0600), joins that hotspot on its station interface, and listens on it. `psk` =
+/// the hotspot's WPA key as 64 hex digits (PBKDF2-SHA1(passphrase, ssid, 4096, 32), worked out on the head unit so the
+/// passphrase never reaches the box), or the passphrase itself (8..=63 printable ASCII, no `"`), or empty for an
+/// open network. An empty ssid (with an empty psk) keeps the key only: the listener runs on a station interface
+/// that already has an address, no hotspot is joined. [MGMT_WIFI_LINK] with no body removes the link. MGMT_ACK
+/// status 0 = stored ([MGMT_ACK][0x0E][0], no more); the box then applies it about half a second later, beside the
+/// session that asked: a USB session carries on, a Wi-Fi session's link is closed when the key, the hotspot or the
+/// mode changed (or the link was removed), and its host reconnects. Status 1 = malformed, not storable, or the file
+/// could not be written: nothing changed. (Retired on 27 Nov 2026, when a round-2 box answered a v1 with status 2,
+/// and restored on 28 Nov: status 2 is no longer sent.)
+/// Version 2 (Wi-Fi link plan, ADDENDUM 24: mode `ap`, the head unit joins the adapter's own AP; no hotspot, no
+/// station): [MGMT_WIFI_LINK][ver 2][link key 32 B][band u8], 35 B exactly, band 0x02 = 2.4 GHz, 0x05 = 5 GHz. Its
+/// MGMT_ACK status 0 carries the AP the head unit joins: [MGMT_ACK][0x0E][0][ssid_len u8][ssid][pass_len u8][pass]
+/// (the AP's name and WPA2 passphrase; never in MGMT_INFO). A changed band or mode (a first set-up too) restarts the
+/// AP on the band; a changed key, band or mode closes a Wi-Fi session's link. A band changed while a mode-ap link
+/// exists is on trial (27 Nov 2026): unless a Wi-Fi host completes the OCBW handshake on the new band within 180 s of
+/// the change's apply (or of the box's next start, which gives it the whole time again), the box goes back to the band
+/// before by itself; MGMT_INFO's `wifi_link` says `"band_pending":true` meanwhile. A mode change (from the hotspot
+/// mode) is no band change: no trial. Status 1 also when the AP is not nameable yet (try again in a moment).
+/// Only on a box with CAP_WIFI_LINK.
+pub const MGMT_WIFI_LINK: u8 = 0x0E;
+/// [MGMT_WIFI_SCAN][kind u8: WIFI_SCAN_LAST | WIFI_SCAN_FRESH | WIFI_SCAN_FORCE] -> the networks the adapter's station
+/// hears, for the hotspot mode's set-up (the owner, 30 Nov 2026). Answered at once with
+/// [MGMT_ACK][0x0F][status WIFI_SCAN_*][age u16 LE][count u8] and `count` (at most WIFI_SCAN_MAX) entries of
+/// [name_len 1..32][name][freq u16 LE MHz][signal i8 dBm][security WIFI_SEC_*][flags WIFI_NET_*]: one per name, hidden
+/// networks left out, the strongest first; `age` = seconds since the oldest entry was heard, 0xFFFF with no list.
+/// LAST never scans; FRESH starts a scan of every channel and answers WIFI_SCAN_SCANNING, its outcome then read with
+/// LAST. FORCE is FRESH, except where FRESH ends in WIFI_SCAN_BUSY_AP (the CarPlay AP on the station's interface, with
+/// no link, the key alone, or a link set up while it ran): there it restarts CarPlay around the scan (the owner's
+/// "Option B", 30 Nov 2026; never in a call); and a CarPlay start's quiet does not hold it (1 Dec 2026).
+/// Only on a box with CAP_WIFI_SCAN, never on a set-up link. docs/carplay/01_OCBM_PROTOCOL.md, "MGMT_WIFI_SCAN".
+pub const MGMT_WIFI_SCAN: u8 = 0x0F;
+pub const WIFI_SCAN_LAST: u8 = 0x00;
+pub const WIFI_SCAN_FRESH: u8 = 0x01;
+pub const WIFI_SCAN_FORCE: u8 = 0x02;
+pub const WIFI_SCAN_OK: u8 = 0;
+pub const WIFI_SCAN_BUSY: u8 = 1;
+pub const WIFI_SCAN_FAILED: u8 = 2;
+pub const WIFI_SCAN_NO_RADIO: u8 = 3;
+pub const WIFI_SCAN_SCANNING: u8 = 4;
+pub const WIFI_SCAN_BUSY_AP: u8 = 5; // refused only for the CarPlay AP on the station's interface: FORCE would scan
+pub const WIFI_SCAN_MAX: usize = 32;
+pub const WIFI_SEC_OPEN: u8 = 0;
+pub const WIFI_SEC_PSK: u8 = 1; // WPA2-PSK, and the WPA/WPA2 and WPA2/WPA3 mixed modes: what the station joins
+pub const WIFI_SEC_OTHER: u8 = 2; // WPA3-only, 802.1X, WEP, OWE: what it cannot
+pub const WIFI_NET_STORED: u8 = 0x01; // the hotspot the link holds
+pub const WIFI_NET_24: u8 = 0x02; // heard on 2.4 GHz
+pub const WIFI_NET_5: u8 = 0x04; // heard on 5 GHz
                                             //   Box->host:
 pub const MGMT_INFO: u8 = 0x81; // [MGMT_INFO][utf8 JSON] — identity + health + bonded-device snapshot
 pub const MGMT_ACK: u8 = 0x82; // [MGMT_ACK][verb u8][status u8] — 0 ok / 1 error, echoing the request verb
@@ -380,6 +430,8 @@ pub const CAP_PAIR_WINDOW: u32 = 0x0000_0080; // box takes MGMT_PAIR_WINDOW and 
 pub const CAP_INSTALL: u32 = 0x0000_0100; // box takes MGMT_INSTALL_CONFIRM / MGMT_GO_STOCK and reports "install" in MGMT_INFO
 pub const CAP_UPDATE: u32 = 0x0000_0200; // box takes MGMT_UPDATE and reports "update" in MGMT_INFO
 pub const CAP_PHONE_SWITCH: u32 = 0x0000_0400; // box takes MGMT_SWITCH_DEVICE: Connect may end another phone's wireless session
+pub const CAP_WIFI_LINK: u32 = 0x0000_0800; // box takes MGMT_WIFI_LINK and reports "wifi_link" in MGMT_INFO
+pub const CAP_WIFI_SCAN: u32 = 0x0000_1000; // box takes MGMT_WIFI_SCAN: the networks its station hears
 
 // OCBM_CH_FILE sub-frame types. Host pushes one file at a time to the box so binary
 // deploys ride the reliable accessory pipe instead of corruption-prone base64-over-UART.
@@ -1145,6 +1197,38 @@ mod tests {
         assert_eq!(CMD_VIEW_AREA, 0x11);
         assert_eq!(CMD_REQUEST_UI_URL, 0x12);
         assert_eq!(CMD_VIDEO_ALLOWED, 0x13);
+    }
+
+    /// MGMT_WIFI_SCAN (30 Nov 2026) takes the next verb and the next capability bit: no verb or bit in use, and none of
+    /// the retired bits (0x02, 0x04, 0x08, 0x20). Its numbers as the protocol document pins them; FORCE and BUSY_AP
+    /// (the owner's "Option B", the same day) the next kind and the next status, under the same bit.
+    #[test]
+    fn mgmt_wifi_scan_takes_a_fresh_verb_and_capability_bit() {
+        let mut verbs = vec![
+            MGMT_GET_INFO, MGMT_REBOOT, MGMT_FORGET_ALL, MGMT_FORGET_DEVICE, MGMT_RESTART_WIRELESS, MGMT_ENTER_NCM,
+            MGMT_SET_POLICY, MGMT_CONNECT_DEVICE, MGMT_PAIR_WINDOW, MGMT_INSTALL_CONFIRM, MGMT_GO_STOCK, MGMT_UPDATE,
+            MGMT_SWITCH_DEVICE, MGMT_WIFI_LINK, MGMT_WIFI_SCAN, MGMT_INFO, MGMT_ACK,
+        ];
+        let n = verbs.len();
+        verbs.sort_unstable();
+        verbs.dedup();
+        assert_eq!(verbs.len(), n, "duplicate MGMT_* verb");
+        let caps = [
+            CAP_CONSOLE, CAP_FILE, CAP_PHONE_POLICY, CAP_PAIR_WINDOW, CAP_INSTALL, CAP_UPDATE, CAP_PHONE_SWITCH,
+            CAP_WIFI_LINK, CAP_WIFI_SCAN,
+        ];
+        let all = caps.iter().fold(0u32, |a, c| {
+            assert_eq!(c.count_ones(), 1);
+            assert_eq!(a & c, 0, "a capability bit used twice");
+            a | c
+        });
+        assert_eq!(all & 0x2e, 0, "a retired capability bit reused");
+        assert_eq!((MGMT_WIFI_SCAN, CAP_WIFI_SCAN, WIFI_SCAN_MAX), (0x0F, 0x1000, 32));
+        assert_eq!((WIFI_SCAN_LAST, WIFI_SCAN_FRESH, WIFI_SCAN_FORCE), (0, 1, 2));
+        let st = [WIFI_SCAN_OK, WIFI_SCAN_BUSY, WIFI_SCAN_FAILED, WIFI_SCAN_NO_RADIO, WIFI_SCAN_SCANNING, WIFI_SCAN_BUSY_AP];
+        assert_eq!(st, [0, 1, 2, 3, 4, 5]);
+        assert_eq!([WIFI_SEC_OPEN, WIFI_SEC_PSK, WIFI_SEC_OTHER], [0, 1, 2]);
+        assert_eq!([WIFI_NET_STORED, WIFI_NET_24, WIFI_NET_5], [1, 2, 4]);
     }
 
     #[test]

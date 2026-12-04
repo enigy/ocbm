@@ -23,6 +23,8 @@ run() {
 run "iap2-core"  cargo test -p carplay-iap2-core --quiet
 run "receiver"   cargo test --manifest-path crates/vendor/receiver/Cargo.toml --no-default-features --quiet
 run "ocbm-proto" cargo test -p ocbm-proto --quiet
+# The Wi-Fi link's wire formats, OCBW v1 and the set-up exchange OCBS v1, against fixed vectors (24 Nov 2026).
+run "ocbm-link"  cargo test -p ocbm-link --quiet
 run "ocbmd"      cargo test -p ocbmd --quiet
 run "iap2d"      cargo test -p iap2d --quiet
 # These are excluded from the workspace too, and were missing from this script until 2026-07-29 —
@@ -57,6 +59,9 @@ run "ocbmd (host build)" cargo build -p ocbmd --quiet
 run "stock-restore (ocbmd's decoder)" env OCBMD_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/ocbmd" STOCK_RESTORE_DECODER_ONLY=1 sh tools/stock_restore_test.sh
 # The flash-dump decoder the restore's --dump uses, against JFFS2 images built node by node.
 run "jffs2-extract" python3 -I tools/jffs2_extract_test.py
+# The Rust programs' licence notice (ccpa/rust/rust.NOTICE) still names Cargo.lock's crates: Cargo.lock alone, no cargo,
+# no registry (2 Dec 2026). When it fails, write the notice again: python3 -I tools/rust_notice.py.
+run "rust-notice" python3 -I tools/rust_notice_test.py
 # The stick/OTA update-image packer and the stock survey image built with it.
 run "update-img" bash tools/make_update_img_test.sh
 # The one-file installer: build, unwrap, and run its once.sh/finish.sh against synthetic stock trees.
@@ -78,6 +83,12 @@ run "supervisor" bash tools/session_supervisor_test.sh
 # come up in, its switches, fallback and guard, a host before, during and after the boot preload, the GPIO set-up's
 # mark, the boot line: radio_hal.sh's verbs as processes against stubbed hardware in a scratch root.
 run "radio-hal" bash tools/radio_hal_test.sh
+# The Wi-Fi link's station keeper and DHCP hook (the hotspot mode, 24 Nov 2026, back on 28 Nov), against stubbed tools in
+# a scratch root.
+run "wifi-sta" bash tools/wifi_sta_test.sh
+# radio_hal.sh's part of the Wi-Fi link (both modes: the hotspot's station beside the AP, mode ap's AP on its band) and
+# of M3's set-up network, its functions against a scratch root.
+run "wifi-link" bash tools/wifi_link_test.sh
 # The box scripts' suites again under BusyBox's sh and awk, the adapter's (v1.32.1); skipped without it.
 run "busybox (the adapter's sh and awk)" sh tools/busybox_suites.sh
 

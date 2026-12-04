@@ -67,6 +67,25 @@ Each is a sibling crate (`Cargo.toml` + `src/`), cross-built for `armv7-unknown-
 | `carplayd/` | AirPlay receiver — pairing; SETUP/RECORD answered from the app-pushed YAML; forward-encrypted A/V forwarding — the box never decrypts media by design (in-binary floor `fwd_enc()` in `../crates/vendor/receiver/src/levers.rs`; `OCBM_FWD_ENC` is the current-state mechanism) — input uplink. Links libfdk-aac for the AAC-ELD mic uplink; its licence is `carplayd/fdk-aac.NOTICE` |
 
 The radio/link glue lives in the vendor crates under `../crates/vendor/`.
+
+`wpa_supplicant/` holds no source: its `wpa_supplicant.NOTICE` is the notice of the Wi-Fi link's station,
+`/usr/sbin/ocbm-wpa_supplicant` (wpa_supplicant 2.11 with libnl 3.12.0, unmodified, which
+`../tools/build_wpa_supplicant.sh` builds from their release archives with zig 0.17.0, the archives and the zig both
+pinned there): wpa_supplicant's BSD licence and libnl's LGPL-2.1 verbatim, where the sources are and how to rebuild
+with a modified libnl. The installer image carries it beside the program as `NOTICE.wpa_supplicant`
+([`../NOTICE.md`](../NOTICE.md)).
+
+`musl/` holds no source either: its `musl.NOTICE` is the notice of musl, the C library zig links into every program
+above and into `iap_role_switch` and the supplicant: musl's COPYRIGHT (its MIT licence) word for word as zig 0.17.0
+carries it. The installer image carries it beside the payload as `NOTICE.musl` ([`../NOTICE.md`](../NOTICE.md)).
+
+`rust/` holds no source either: its `rust.NOTICE` is the notice of the third-party code in `ocbmd`, `btd` and
+`carplayd`: the crates from crates.io they link, the code two procedural macros generate, the Rust standard library,
+LLVM's libunwind and zig's runtime, with each one's licence texts byte for byte. `../tools/rust_notice.py` writes it;
+its `--check` fails when Cargo.lock gives the programs a crate the notice does not name. It does not cover `iap2d` and
+`iap_role_switch`, 2.0.0's builds. The installer image carries it beside the payload as `NOTICE.rust`, and each
+release attaches it ([`../NOTICE.md`](../NOTICE.md)).
+
 See [`../docs/carplay/01_OCBM_PROTOCOL.md`](../docs/carplay/01_OCBM_PROTOCOL.md) and [`../docs/ops/04_OPEN_ITEMS.md`](../docs/ops/04_OPEN_ITEMS.md).
 Build: **`./build.sh`** from the repo root. Do not invoke `cargo zigbuild` bare — Homebrew's `rustc`
 shadows rustup's and has no `armv7-unknown-linux-musleabihf` std, and carplayd's eld-codec needs the

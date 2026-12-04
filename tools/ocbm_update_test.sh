@@ -14,6 +14,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 INST="$REPO/ccpa/installer"
 T="$(mktemp -d "${TMPDIR:-/tmp}/ocbm_update_test.XXXXXX")"
+# Hermetic: a supplicant this host built (tools/build_wpa_supplicant.sh) stays out of the payloads built here, which are
+# bench builds without one, asked for by name (the release review's R3: any other build refuses without it). The
+# supplicant's own checks at the end set the variable empty, and their own WPA_INSTALL_DIR.
+export WPA_INSTALL_DIR="$T/no_such_wpa_install" OCBM_BENCH_WITHOUT_SUPPLICANT=1
 reap() { pkill -f "$T/" 2>/dev/null; sleep 0.2; }
 trap 'reap; if [ -n "${KEEP:-}" ]; then echo "scratch kept: $T"; else rm -rf "$T"; fi' EXIT
 fails=0
@@ -158,6 +162,18 @@ EOF
   chmod 755 "$R/script/ocbm_boot.sh"
 }
 starts_done() { [ "$(grep -c '^start done' "$1/guards" 2>/dev/null)" -ge "$2" ]; }
+# The set-up network (M3), off in 3.0.0 (the release review's R1): radio_hal.sh's setup_ap_on, the real script with its
+# paths moved into the box (through a placeholder, so a scratch path under /tmp is never moved twice), asked as ocbmd
+# would; no_setup_network: refused at its gate, before any lock, nothing of a set-up network there (the second lock).
+setup_asked() {  # $1 shell, $2 dir
+  sed -e "s#/etc/ocbm#@B@/root/etc/ocbm#g; s#/tmp/#@B@/run/#g; s#/proc/#@B@/proc/#g; s#/sys/#@B@/sys/#g" \
+      -e "s#/script/#@B@/root/script/#g; s#@B@#$2#g" "$REPO/ccpa/rootfs/script/radio_hal.sh" > "$2/radio_hal.setup.sh"
+  "$1" "$2/radio_hal.setup.sh" setup_ap_on > "$2/setup.out" 2>&1; echo $? > "$2/setup.rc"
+}
+no_setup_network() {  # $1 dir
+  [ "$(cat "$1/setup.rc")" = 1 ] && grep -qF "setup_ap_on: refused: the set-up network is off ($1/root/etc/ocbm/wifi_setup_off)" "$1/setup.out" \
+    && [ ! -e "$1/run/.radio_lock_wlan" ] && [ ! -e "$1/run/.radio_setup_ap" ] && [ ! -e "$1/run/hostapd_setup.conf" ]
+}
 
 . "$HERE/test_shells.sh"
 for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
@@ -260,6 +276,14 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check 'waitfor "is_old \"$d\" && [ -e \"$d/rebooted\" ]" 8' "heard and never answered: the old version back, and a restart"
   check 'result_is "$d" "rolled_back $NEW: ocbmd heard the host for 460 s and never answered it (kept $OLD)"' \
     "update_result names both versions and why"
+  # OCBM_WIFI_RESET in a final adapter's update trial, which runs no stick update: the reset is done all the same. Since
+  # 3.0.0 it removes the link alone (the release review's R1): the record that a host used the adapter stays, no leave.
+  d="$T/$sh-wreset"; make_box "$d" final; make_pkg "$d/run/ocbm-update.tgz" ""
+  update "$sh" "$d"; restart "$d"; echo x > "$d/root/etc/ocbm/wifi_link"; echo x > "$d/root/etc/ocbm/host_seen"
+  touch "$d/stick/OCBM_WIFI_RESET"; echo "/dev/sda1 $d/stick vfat rw 0 0" > "$d/proc/mounts"; boot "$sh" "$d"
+  check 'waitfor "[ -e $d/stick/OCBM_WIFI_RESET.txt ]" 5 && [ ! -e "$d/root/etc/ocbm/wifi_link" ] && [ -e "$d/root/etc/ocbm/host_seen" ] && [ ! -e "$d/root/etc/ocbm/wifi_setup_once" ] && [ -e "$d/root/etc/ocbm/wifi_setup_off" ]' \
+    "OCBM_WIFI_RESET during a final adapter's update trial: the link goes; the record stays, no leave, the lock stays"
+  check 'grep -qx placed "$d/root/etc/ocbm/update_pending" && [ ! -e "$d/rebooted" ]' "  and the trial stays open for its host"
   d="$T/$sh-heard"; make_box "$d" final; make_pkg "$d/run/ocbm-update.tgz" dispatch
   update "$sh" "$d"; restart "$d"; boot "$sh" "$d" ANSWER_SECS=3
   sleep 2; touch "$d/run/ocbmd_answered"
@@ -479,6 +503,72 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check '[ $rc = 1 ] && grep -q "already runs OCBM 1.1.0" "$d/root/etc/ocbm/update_result"' "but older than 1.1.0 itself"
   NEW="$NEW_SAVE"
 
+  # Two steps (the owner's decision, 1 Dec 2026): a release package names 2.7.1's sums alone, so it carries only what
+  # changed since 2.7.1 and says FROM_MIN 2.7.1. Each published version's own updater, where git has it (its tag; 1.0.1
+  # has none and was built at bd4a13c), refuses it at FROM_MIN before it counts a file: one line in update_result, nothing
+  # else written, no restart. Without that history (a shallow clone) this tree's updater, 2.7.1's, stands in.
+  echo "== $sh: a release package from 2.7.1 alone: every older published version refuses it, 2.7.1 takes it"
+  OLD_SAVE="$OLD"; NEW_SAVE="$NEW"; NEW="3.0.0 ocbm next"
+  for v in 1.0.1 1.0.2 1.0.3 1.0.4 1.0.5 1.0.6 2.0.0 2.5.0 2.6.0 2.6.1 2.6.5 2.7.0 2.7.1; do
+    OLD="$v ocbm published"; d="$T/$sh-two-$v"; make_box "$d" final
+    ref="v$v"; [ "$v" = 1.0.1 ] && ref=bd4a13c
+    who="this tree's updater"
+    if git -C "$REPO" show "${ref}:ccpa/installer/ocbm_update.sh" > "$d/published_update.sh" 2>/dev/null && [ -s "$d/published_update.sh" ]; then
+      cp "$d/published_update.sh" "$d/root/script/ocbm_update.sh"; who="its own updater"
+    fi
+    make_pkg "$d/run/ocbm-update.tgz" "" 2.7.1
+    update "$sh" "$d"; rc=$?
+    if [ "$v" = 2.7.1 ]; then
+      check '[ $rc = 0 ] && grep -qx placed "$d/root/etc/ocbm/update_pending" && [ -e "$d/rebooted" ]' \
+        "OCBM 2.7.1 ($who) takes it: placed, restarting into its trial"
+    else
+      check '[ $rc = 1 ] && is_old "$d" && [ "$(cat "$d/root/etc/ocbm/update_result")" = "refused $NEW: This package updates OCBM 2.7.1 or newer; the adapter runs $v." ] && [ ! -e "$d/rebooted" ] && [ ! -d "$d/run/ocbm_mode.lock" ] && [ ! -d "$d/run/ocbm-update" ]' \
+        "OCBM $v ($who) refuses it, nothing changed"
+    fi
+  done
+  # A bench unit runs a bench build that keeps the last published number, 2.7.1. The package leaves out every file the
+  # release has as 2.7.1 had it, so a unit whose own copy of one of those differs is refused ("lacks"), nothing changed;
+  # one whose bench files are all files the release changes too takes it.
+  OLD="2.7.1 ocbm bench"; d="$T/$sh-two-bench"; make_box "$d" final
+  printf 'bench-btd\n' > "$d/root/usr/sbin/btd"; make_pkg "$d/run/ocbm-update.tgz" "" 2.7.1
+  update "$sh" "$d"; rc=$?
+  check '[ $rc = 1 ] && is_old "$d" && [ "$(content "$d" usr/sbin/btd)" = bench-btd ] && [ "$(cat "$d/root/etc/ocbm/update_result")" = "refused $NEW: The package lacks /usr/sbin/btd, which this adapter needs: it updates from OCBM 2.7.1, and the adapter runs 2.7.1." ]' \
+    "a bench unit labelled 2.7.1 whose btd differs, which the release left as 2.7.1 had it: refused (lacks), nothing changed"
+  d="$T/$sh-two-bench2"; make_box "$d" final
+  printf 'bench-ocbmd\n' > "$d/root/usr/sbin/ocbmd"; make_pkg "$d/run/ocbm-update.tgz" "" 2.7.1
+  update "$sh" "$d"; rc=$?
+  check '[ $rc = 0 ] && grep -qx placed "$d/root/etc/ocbm/update_pending" && [ "$(content "$d" usr/sbin/ocbmd)" = new-ocbmd ]' \
+    "a bench unit labelled 2.7.1 whose ocbmd differs, which the release changes too: takes it"
+  OLD="$OLD_SAVE"; NEW="$NEW_SAVE"
+
+  # The set-up network's lock across the update from 2.7.1 (the release review's R1): 2.7.1's dispatcher writes none,
+  # and the update's first trial start, under the dispatcher the update placed, writes it before ocbm_boot.sh starts ocbmd.
+  # 2.7.1's own dispatcher where git has it (its tag); without that history this tree's, its lock taken out, stands in.
+  echo "== $sh: an update from 2.7.1: its first trial start writes the set-up network's lock"
+  OLD_SAVE="$OLD"; NEW_SAVE="$NEW"; OLD="2.7.1 ocbm published"; NEW="3.0.0 ocbm next"
+  d="$T/$sh-lock271"; make_box "$d" final; who="this tree's, its lock taken out"
+  if git -C "$REPO" show "v2.7.1:ccpa/installer/ocbm_dispatch.sh" > "$d/dispatch271.sh" 2>/dev/null && [ -s "$d/dispatch271.sh" ]; then
+    who="2.7.1's own"
+  else
+    sed '/^setup_lock()/,/^}/d; /^setup_lock/d' "$INST/ocbm_dispatch.sh" > "$d/dispatch271.sh"
+  fi
+  cp "$d/dispatch271.sh" "$d/root/script/start_main_service.sh"; chmod 755 "$d/root/script/start_main_service.sh"
+  stand_in "$d/root/script/ocbm_boot.sh" "$d/m.boot" "[ -e '$d/root/etc/ocbm/wifi_setup_off' ] && echo setup_off=there >> '$d/m.boot'; exit 0"
+  boot "$sh" "$d"
+  check 'waitfor "[ -e $d/m.boot ]" 5 && [ ! -e "$d/root/etc/ocbm/wifi_setup_off" ] && ! grep -q "^setup_lock" "$d/dispatch271.sh"' \
+    "a start under 2.7.1 ($who dispatcher): no lock"
+  restart "$d"; make_pkg "$d/run/ocbm-update.tgz" dispatch 2.7.1; update "$sh" "$d"; rc=$?
+  check '[ $rc = 0 ] && grep -qx placed "$d/root/etc/ocbm/update_pending" && [ ! -e "$d/root/etc/ocbm/wifi_setup_off" ]' \
+    "  the update placed, the new start script last: still no lock"
+  restart "$d"; boot "$sh" "$d"
+  check 'waitfor "grep -q \"self-test passed; the update is kept once\" $d/run/box.log" 5 && [ -e "$d/root/etc/ocbm/wifi_setup_off" ] && grep -qx setup_off=there "$d/m.boot"' \
+    "  the update's first trial start writes the lock before ocbm_boot.sh starts ocbmd"
+  setup_asked "$sh" "$d"
+  check 'no_setup_network "$d"' "  and setup_ap_on, asked as ocbmd would, refuses at its gate: no set-up network"
+  touch "$d/run/ocbmd_answered"
+  check 'waitfor "is_new \"$d\"" 8 && [ -e "$d/root/etc/ocbm/wifi_setup_off" ]' "  answered: the update kept, and the lock with it"
+  OLD="$OLD_SAVE"; NEW="$NEW_SAVE"
+
   # Offline, from a USB stick (Scott, 3 Nov): no internet on the head unit and no computer.
   echo "== $sh: an update from a USB stick"
   d="$T/$sh-stick"; make_box "$d" final; stick_pkg "$d" dispatch; boot "$sh" "$d"
@@ -544,10 +634,12 @@ cp "$INST/retired.list" "$b/inst/retired.list"
 echo 1.0.0 > "$b/inst/VERSION"
 printf 'final_kb=3900\ntrial_kb=1252\n' > "$b/inst/update_budget"
 export BIN_DIR="$b/bin" IRS_BIN="$b/irs" INSTALLER_DIR="$b/inst" PUBLISHED=""   # no published versions but those named below
+stage_payload() {  # $1 dir: the payload's files as the installer image would carry them
+  rm -rf "$1"; mkdir -p "$1"
+  "$REPO/tools/make_ocbm_installer.sh" --sources | while IFS='|' read -r src dst; do mkdir -p "$1/$(dirname "$dst")"; cp "$src" "$1/$dst"; done
+}
 src_sums() {  # the payload's SHA256SUMS as the installer image would carry it
-  local s="$b/stage"; rm -rf "$s"; mkdir -p "$s"
-  "$REPO/tools/make_ocbm_installer.sh" --sources | while IFS='|' read -r src dst; do mkdir -p "$s/$(dirname "$dst")"; cp "$src" "$s/$dst"; done
-  sums_of "$s"; rm -rf "$s"
+  stage_payload "$b/stage"; sums_of "$b/stage"; rm -rf "$b/stage"
 }
 src_sums > "$b/from/SHA256SUMS"; echo "1.0.0 ocbm base" > "$b/from/VERSION"
 check '! "$REPO/tools/make_ocbm_update.sh" --from "$b/from/SHA256SUMS" "$b/out" >/dev/null 2>&1' "refuses to build a package of the version it updates from"
@@ -584,6 +676,98 @@ check '[ $rc = 0 ] && [ "$(cd "$b/x/files" && find . -type f | sed "s|^\./||" | 
   "files/ holds a file that differs from any one published version (iap_role_switch, 1.0.5 only)"
 check '[ "$(cat "$b/x/FROM_MIN")" = 1.0.0 ] && echo "$out" | grep -q "iap_role_switch (differs from 1.0.5)" && echo "$out" | grep -q "checked against 1.0.5 1.0.0"' \
   "FROM_MIN is the oldest given, and the build names the versions it checked"
+
+echo "== make_ocbm_update.sh: a release package from the last published version alone (two steps, 1 Dec 2026)"
+# Published here: 1.0.0 (from/), 1.0.5 (from2/) and 1.1.0, the payload as it stands now (ocbmd v2; from3/, its files
+# kept in pub110/ for an adapter on it). The next version, 1.2.0, changes btd.
+mkdir -p "$b/from3"; stage_payload "$b/pub110"; sums_of "$b/pub110" > "$b/from3/SHA256SUMS"; echo "1.1.0 ocbm pub110" > "$b/from3/VERSION"
+echo 1.2.0 > "$b/inst/VERSION"; printf 'btd v2\n' > "$b/bin/btd"
+pk2="$b/out/ocbm-update-1.2.0.tgz"
+unpack2() { rm -rf "$b/x"; mkdir -p "$b/x" && (cd "$b/x" && gzip -dc "$pk2" | tar -xf -); }
+files2() { (cd "$b/x/files" && find . -type f | sed "s|^\./||" | LC_ALL=C sort | tr "\n" " "); }
+kb() { local s; s=$(du -k "$1" | cut -f1); echo $(( (s * 7 + 9) / 10 )); }   # as both scripts count
+out=$(PUBLISHED="1.0.0 1.0.5 1.1.0" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out" 2>&1); rc=$?; unpack2
+check '[ $rc = 0 ] && [ "$(cat "$b/x/FROM_MIN")" = 1.1.0 ] && [ "$(files2)" = "usr/sbin/btd " ]' \
+  "--from 1.1.0 alone: FROM_MIN 1.1.0, and files/ holds only what changed since 1.1.0"
+need_one=$(sed -n 's/^need_kb=//p' "$b/x/ROOM")
+check '[ "$need_one" = $((384 + $(kb "$b/bin/btd"))) ] && echo "$out" | grep -q "about $need_one KB on flash"' \
+  "ROOM's need_kb is a 1.1.0 adapter's figure: btd at 0.7 of its size, plus the 384 KB spare ($need_one KB)"
+check 'echo "$out" | grep -q "checked against 1.1.0; adapters on older OCBM update to 1.1.0 first)"' \
+  "the build says adapters on older versions update to 1.1.0 first"
+# The same figure on the adapter: a final adapter on 1.1.0 (its files the payload above) counts it as the build did, and
+# takes the package with exactly that much free, not one KB less.
+box110() {  # $1 dir: a final adapter on 1.1.0, the package in its /tmp
+  local R="$1/root"; rm -rf "$1"
+  mkdir -p "$R/etc/ocbm" "$1/run" "$1/sys/bus/sdio/devices/mmc0" "$1/sys/module/libcomposite/parameters" "$1/proc"
+  cp -pR "$b/pub110/." "$R/"; mv "$R/script/ocbm_dispatch.sh" "$R/script/start_main_service.sh"
+  echo final > "$R/script/ocbm_mode"; echo "1.1.0 ocbm pub110" > "$R/etc/ocbm/installed_version"; echo A15W > "$R/etc/box_product_type"
+  echo 0x9159 > "$1/sys/bus/sdio/devices/mmc0/device"; echo 0 > "$1/sys/module/libcomposite/parameters/mfgmode"
+  cp "$pk2" "$1/run/ocbm-update.tgz"
+}
+upd110() {  # $1 dir, $2 the free flash the adapter reports
+  env ROOT="$1/root" SYS="$1/sys" PROC="$1/proc" RUN="$1/run" REBOOT="touch $1/rebooted" FAKE_FREE_KB="$2" \
+    sh "$1/root/script/ocbm_update.sh" "$1/run/ocbm-update.tgz" > "$1/out" 2>&1
+}
+box110 "$b/a1"; upd110 "$b/a1" "$need_one"; rc=$?
+check '[ $rc = 0 ] && grep -q " 1 files, ~$((need_one - 384)) KB on flash; $need_one KB free" "$b/a1/out" && grep -qx placed "$b/a1/root/etc/ocbm/update_pending"' \
+  "a 1.1.0 adapter counts the same ~$((need_one - 384)) KB plus the spare, and with $need_one KB free takes it"
+box110 "$b/a2"; upd110 "$b/a2" $((need_one - 1)); rc=$?
+check '[ $rc = 1 ] && grep -q "^refused 1.2.0 ocbm .*: Not enough flash: $((need_one - 1)) KB free" "$b/a2/root/etc/ocbm/update_result" && [ ! -e "$b/a2/root/etc/ocbm/update_pending" ]' \
+  "  with one KB less it refuses, nothing changed"
+box110 "$b/a3"; echo "1.0.5 ocbm other" > "$b/a3/root/etc/ocbm/installed_version"; upd110 "$b/a3" 99999; rc=$?
+check '[ $rc = 1 ] && grep -q "updates OCBM 1.1.0 or newer; the adapter runs 1.0.5" "$b/a3/root/etc/ocbm/update_result" && [ ! -e "$b/a3/root/etc/ocbm/update_pending" ]' \
+  "an adapter on 1.0.5 refuses it at FROM_MIN, whatever its room: it takes 1.1.0 first"
+# The one-step package of before 1 Dec, from every published version, for comparison: FROM_MIN 1.0.0, the oldest's figure.
+out=$(PUBLISHED="1.0.0 1.0.5 1.1.0" "$REPO/tools/make_ocbm_update.sh" --from "$b/from/SHA256SUMS" --from "$b/from2/SHA256SUMS" --from "$b/from3/SHA256SUMS" "$b/out" 2>&1); rc=$?; unpack2
+check '[ $rc = 0 ] && [ "$(cat "$b/x/FROM_MIN")" = 1.0.0 ] && [ "$(files2)" = "usr/bin/iap_role_switch usr/sbin/btd usr/sbin/ocbmd " ] && [ "$(sed -n "s/^need_kb=//p" "$b/x/ROOM")" -gt "$need_one" ] && ! echo "$out" | grep -q "first)"' \
+  "from every published version instead (one step): FROM_MIN 1.0.0, three files, a larger need_kb, no step note"
+# Guards for the two-step case.
+mkdir -p "$b/from4"; cp "$b/from3/SHA256SUMS" "$b/from4/"; echo "1.1.5 ocbm unpublished" > "$b/from4/VERSION"
+check 'PUBLISHED="1.0.0 1.0.5 1.1.0" "$REPO/tools/make_ocbm_update.sh" --from "$b/from4/SHA256SUMS" "$b/out" 2>&1 >/dev/null | grep -q "FROM_MIN 1.1.5 is not a published version"' \
+  "refuses a FROM_MIN that is not published when published versions are older: they would have no first step"
+if head_rev=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null) && [ -n "$head_rev" ]; then
+  echo "1.1.0 ocbm $head_rev" > "$b/from3/VERSION"   # 1.1.0 "released" at HEAD: these are its own sums
+  check 'PUBLISHED="1.0.0 1.0.5 1.1.0@HEAD" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out" >/dev/null 2>&1' \
+    "builds from sums whose VERSION names the commit the release was made at"
+  echo "1.1.0 ocbm 0000000" > "$b/from3/VERSION"   # another build with the same version number (a bench build's)
+  check 'PUBLISHED="1.0.0 1.0.5 1.1.0@HEAD" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out" 2>&1 >/dev/null | grep -q "are of build .0000000., not of its release"' \
+    "refuses the sums of another build of the release's version number: an adapter on the release could lack a file"
+  echo "1.1.0 ocbm pub110" > "$b/from3/VERSION"
+else
+  echo "  (skipped: no git history here to name a release's commit by)"
+fi
+
+# The release review's R3 (2 Dec 2026): a release built where tools/build_wpa_supplicant.sh had not run shipped without
+# ocbm-wpa_supplicant, silently, its published sums then past fixing. Without OCBM_BENCH_WITHOUT_SUPPLICANT=1 the build
+# refuses with no supplicant built, and refuses a payload list that does not name it, whatever said so.
+echo "== make_ocbm_update.sh: the station program in every package but a bench build's that asks for none by name"
+echo 1.3.0 > "$b/inst/VERSION"; printf 'final_kb=3900\ntrial_kb=1252\n' > "$b/inst/update_budget"
+mkdir -p "$b/wpa" "$b/nowpa" "$b/out5" "$b/out6" "$b/out7"
+printf 'supplicant v1\n' > "$b/wpa/ocbm-wpa_supplicant"; chmod 755 "$b/wpa/ocbm-wpa_supplicant"
+pk3="$b/out7/ocbm-update-1.3.0.tgz"
+unpack3() { rm -rf "$b/x"; mkdir -p "$b/x" && (cd "$b/x" && gzip -dc "$1" | tar -xf -); }
+R3PUB="1.0.0 1.0.5 1.1.0"
+out=$(OCBM_BENCH_WITHOUT_SUPPLICANT= WPA_INSTALL_DIR="$b/nowpa" PUBLISHED="$R3PUB" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out5" 2>&1); rc=$?
+check '[ $rc != 0 ] && echo "$out" | grep -q "tools/build_wpa_supplicant.sh" && echo "$out" | grep -q "OCBM_BENCH_WITHOUT_SUPPLICANT=1" && [ -z "$(ls -A "$b/out5")" ]' \
+  "no supplicant built and no bench switch: refused, naming the script that builds it and the switch; no package"
+out=$(OCBM_BENCH_WITHOUT_SUPPLICANT=yes WPA_INSTALL_DIR="$b/nowpa" PUBLISHED="$R3PUB" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out5" 2>&1); rc=$?
+check '[ $rc != 0 ] && [ -z "$(ls -A "$b/out5")" ]' "  the switch is 1 or nothing (yes: refused all the same)"
+out=$(OCBM_BENCH_WITHOUT_SUPPLICANT= WPA_INSTALL_DIR="$b/wpa" PUBLISHED="$R3PUB" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out7" 2>&1); rc=$?
+unpack3 "$pk3"
+check '[ $rc = 0 ] && grep -q "  usr/sbin/ocbm-wpa_supplicant$" "$b/x/SHA256SUMS" && cmp -s "$b/x/files/usr/sbin/ocbm-wpa_supplicant" "$b/wpa/ocbm-wpa_supplicant" && ! echo "$out" | grep -q NEVER' \
+  "with it built: in the package's payload list and in files/ (new since 1.1.0), nothing said"
+# A payload list that drops it (a change to make_ocbm_installer.sh's list), the program built: refused by the update
+# packer's own check of the list it publishes.
+printf '#!/bin/sh\n"%s" "$@" | grep -v "|usr/sbin/ocbm-wpa_supplicant$"\n' "$REPO/tools/make_ocbm_installer.sh" > "$b/sources_nowpa.sh"
+chmod 755 "$b/sources_nowpa.sh"
+out=$(MAKE_INSTALLER="$b/sources_nowpa.sh" OCBM_BENCH_WITHOUT_SUPPLICANT= WPA_INSTALL_DIR="$b/wpa" PUBLISHED="$R3PUB" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out6" 2>&1); rc=$?
+check '[ $rc != 0 ] && echo "$out" | grep -q "the payload list has no usr/sbin/ocbm-wpa_supplicant" && [ -z "$(ls -A "$b/out6")" ]' \
+  "a payload list without it, the program built: refused by its own check; no package"
+rm -f "$pk3" "$pk3.sha256"
+out=$(OCBM_BENCH_WITHOUT_SUPPLICANT=1 WPA_INSTALL_DIR="$b/nowpa" PUBLISHED="$R3PUB" "$REPO/tools/make_ocbm_update.sh" --from "$b/from3/SHA256SUMS" "$b/out7" 2>&1); rc=$?
+unpack3 "$pk3"
+check '[ $rc = 0 ] && ! grep -q "ocbm-wpa_supplicant" "$b/x/SHA256SUMS" && echo "$out" | grep -q "OCBM_BENCH_WITHOUT_SUPPLICANT=1: NO ocbm-wpa_supplicant in this package. A bench build only, NEVER a release"' \
+  "a bench build asking for none by name: built without it, and says so loudly"
 
 echo
 [ "$fails" = 0 ] && { echo "ocbm_update_test: all passed"; exit 0; }

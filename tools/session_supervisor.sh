@@ -490,7 +490,9 @@ restart_ocbmd_daemon() {
   # opens O_APPEND, which ocbmd's own box.log rotation relies on (see `log_rotate` there).
   setsid /usr/sbin/ocbmd >> /tmp/box.log 2>&1 &
   sleep 2
-  if pgrep -x ocbmd >/dev/null 2>&1 || pgrep -x /usr/sbin/ocbmd >/dev/null 2>&1; then
+  # The full path alone here: a bare `ocbmd` is the Wi-Fi link keeper's `ocbmd wpa` (its supplicant's monitor runs all
+  # along, ADDENDUM 11), never this daemon, so it would certify a restart that failed.
+  if pgrep -x /usr/sbin/ocbmd >/dev/null 2>&1; then
     echo "[sup] L2: ocbmd restarted — host must re-SUBSCRIBE"
   else
     echo "[sup] CRITICAL: ocbmd did not restart — reboot required (L3 = task #28)"
@@ -688,9 +690,11 @@ teardown_mark() { _td=$(cut -d" " -f1 /proc/uptime); echo "$_td" > "$WL_TEARDOWN
 # Is ANY part of the wireless stack still drawing power? The advertiser can be dead while hostapd is
 # still beaconing and hci0 is still UP — which is exactly the state that made a wired session crawl
 # (owner report 2026-08-11), so all three are checked, not just the daemon.
+# hostapd by its name (-x), as wireless_down and the startup check ask it, never by a command line (29 Nov 2026): the
+# station keeper's `pidof hostapd`, a process of its own on this BusyBox sh, matched -f "[h]ostapd".
 wireless_stack_up() {
   wireless_running && return 0
-  pgrep -f "[h]ostapd" >/dev/null 2>&1 && return 0
+  pgrep -x hostapd >/dev/null 2>&1 && return 0
   hciconfig hci0 2>/dev/null | grep -q "UP RUNNING" && return 0
   return 1
 }
@@ -763,6 +767,29 @@ go_since=""
 wl_raised=0
 # An AP bring-up (or teardown) under way: radio_hal.sh holds its wlan lock from before it starts anything to after.
 ap_bringup_in_flight() { [ -d "$RADIO_LOCKS/.radio_lock_wlan" ]; }
+
+# THE AP'S SAFETY NET (29 Nov 2026). At each handoff, the transport flag's rising edge (btd claims "wireless" once its
+# 0x5703 has handed the phone the AP's configuration; that 0x5702 waited out any bring-up holding the wlan lock), the AP
+# is looked for once. No hostapd and no bring-up whose holder lives holding the lock, btd there, means none is coming:
+# on the truck's cold boot of 29 Nov the bring-up took the station keeper's `pidof hostapd` for the AP, said "already
+# converged", and no AP came up until the owner reset the adapter. The seam's wifi_ap_rescue then looks again under the
+# lock, leaves mode ap's AP to ocbmd and says what it does in the box log. A normal start has its AP up by then (the
+# reply waited for it): one pgrep a handoff. ap_looked: this handoff's look done; cleared once wireless owns no session.
+ap_looked=0
+ap_rescue_tick() {
+  if wireless_owns_session; then
+    [ "$ap_looked" = 1 ] || { ap_looked=1; ap_rescue_look; }
+  else
+    ap_looked=0
+  fi
+}
+ap_rescue_look() {
+  _arl=""; read -r _arl 2>/dev/null <"$RADIO_LOCKS/.radio_lock_wlan/pid"
+  ap_bringup_in_flight && { [ -z "$_arl" ] || [ -d "$SUP_PROC/$_arl" ]; } && return 0
+  pgrep -x hostapd >/dev/null 2>&1 && return 0
+  wireless_running || return 0   # a flag a crashed session left: no phone is waiting
+  ( setsid sh /script/radio_hal.sh wifi_ap_rescue >>/tmp/wlan.log 2>&1 & )
+}
 
 # Is $1 a live btd? Its /proc stat's name and state, read with `read`: not a zombie waiting to be reaped.
 proc_live_btd() {
@@ -1357,11 +1384,32 @@ wireless_down() {
   fi
 }
 
+# The wireless restart flag (ocbmd touches it on the CCPA tab's Restart-wireless / Forget): tear btd down now, then
+# re-bring-up a few ticks later (once it's actually gone) if a host is still present. This is how the app's box controls
+# + a forget (reload with cleared keys) take effect. "scan" in it: MGMT_WIFI_SCAN FORCE (radio_hal.sh wifi_scan, 30 Nov
+# 2026), which holds the wlan lock, so this teardown's AP step waits for the scan; the bring-up then goes as soon as the
+# teardown is over, after the scan, not on the 4 s timer.
+WIRELESS_RESTART_FLAG=${WIRELESS_RESTART_FLAG:-/tmp/wireless_restart}
+wireless_restart_asked() {
+  _wrf=""; read -r _wrf 2>/dev/null <"$WIRELESS_RESTART_FLAG"
+  rm -f "$WIRELESS_RESTART_FLAG"
+  if [ "$_wrf" = scan ]; then
+    echo "[sup] wireless restart for a forced Wi-Fi scan: the session ends, and starts again once the scan is over"
+    wireless_down "a forced Wi-Fi scan (the CarPlay AP held the station's interface)"
+    wireless_rebring_at=$(now); rebring_after_teardown=1
+  else
+    echo "[sup] wireless restart requested (CCPA tab)"
+    wireless_down
+    wireless_rebring_at=$(( $(now) + 4 ))
+  fi
+  # With no host here (a forget ocbmd finished after its host left), the restart is a fresh arm once it is down.
+  [ "${p:-0}" = 1 ] || arm_next=1
+}
+
 [ "${OCBM_SUP_FUNCS:-}" = 1 ] && return 0   # sourced for its functions (tools/session_supervisor_test.sh)
 
 write_healthy 0
 echo "[sup] up; IDLE — gating the CarPlay session on $FLAG (waiting for a host app)"
-WIRELESS_RESTART_FLAG=/tmp/wireless_restart   # ocbmd touches this on the CCPA tab's Restart-wireless / Forget
 wireless_rebring_at=""                         # epoch(uptime) to re-bring-up after a requested restart
 rebring_after_teardown=0   # that re-bring-up waits on a teardown: it goes as soon as none runs (its block wakes us)
 wireless_was_owner=0    # tracks wireless_owns_session across ticks (see the reset check below)
@@ -1415,9 +1463,13 @@ while :; do
     wireless_was_owner=1
   elif [ "$wireless_was_owner" = 1 ]; then
     wireless_was_owner=0
-    echo "[sup] wireless session ended (transport flag cleared) -- resetting health state"
+    # Its uptime (no fork): with the keeper's stamped lines it places the phone's leaving, which hostapd's lines (no
+    # time of their own) only order (30 Nov 2026).
+    uptime_now
+    echo "[sup] wireless session ended (transport flag cleared) at uptime $_up_raw -- resetting health state"
     saw_paired=0; saw_record=0; healthy=0; established_since=0; write_healthy 0
   fi
+  ap_rescue_tick   # the AP looked for once at each handoff (the AP's safety net, ap_rescue_look)
 
   # (C) Stale-flag watchdog (dual-transport self-heal): /tmp/carplay_transport is only ever cleared by
   # btd's teardown_av_layer() (av.rs) on a CLEAN SIGTERM. A wireless session that dies
@@ -1440,17 +1492,9 @@ while :; do
     stale_flag_ticks=0
   fi
 
-  # CCPA-tab wireless restart (ocbmd sets the flag for Restart-wireless, Forget-all, Forget-device): tear
-  # btd down now, then re-bring-up a few ticks later (once it's actually gone) if a host is
-  # still present. This is how the app's box controls + a forget (reload with cleared keys) take effect.
-  if [ -f "$WIRELESS_RESTART_FLAG" ]; then
-    rm -f "$WIRELESS_RESTART_FLAG"
-    echo "[sup] wireless restart requested (CCPA tab)"
-    wireless_down
-    wireless_rebring_at=$(( $(now) + 4 ))
-    # With no host here (a forget ocbmd finished after its host left), the restart is a fresh arm once it is down.
-    [ "${p:-0}" = 1 ] || arm_next=1
-  fi
+  # CCPA-tab wireless restart (ocbmd sets the flag for Restart-wireless, Forget-all, Forget-device), or a forced Wi-Fi
+  # scan's (wireless_restart_asked).
+  [ -f "$WIRELESS_RESTART_FLAG" ] && wireless_restart_asked
   # Deferred behind a teardown, it goes once none runs, never on its timer meanwhile: each firing blocked the tick ~4 s in
   # wireless_up and armed it again, so a long teardown left the loop asleep ~4 s of every 6, host edges and a wired
   # takeover late by as much (the Mac's 2.6.0 review, CS-5). The teardown's block wakes the loop (USR1) as it ends.

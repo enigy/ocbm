@@ -3,8 +3,22 @@
 # says when it exceeds trial_kb (Carlink then updates trial adapters by finishing their install
 # first: Remove stock firmware frees the room). ocbm_update.sh checks the adapter's own free flash the same way.
 #
-# trial_kb: the factory adapter's trial, 28 Oct (ocbm-host install info: 1,252 KB free).
-# final_kb: an estimate (about 3.9 MB, the plan of 28 Oct); no adapter is final yet. The bench (U3)
-#           measures it on the factory adapter in final and replaces this figure.
-final_kb=3900
-trial_kb=1252
+# trial_kb: the factory adapter's trial with 3.0.0's image: about 596 KB, an estimate (2 Dec 2026) until the stock
+#           install's bench reads it. After the prune that adapter had 3,760 KB free (28 Oct), less the 3.0.0 payload
+#           at the 0.97 of its BUDGET (3,257 KB) that the payload of 28 Oct took on flash; that payload's own trial
+#           read 1,252 KB free (ocbm-host install info), the figure here until 2 Dec.
+# final_kb: the project's planning estimate, not any one adapter's measurement (about 3.9 MB, the plan of 28 Oct):
+#           3950 since 30 Nov 2026, approved by the owner that day (the package of MGMT_WIFI_SCAN's first build
+#           needed 3900 exactly, and FORCE's scripts each took one 4 KB block more). The binding check is the
+#           update's own on the adapter (ccpa/installer/ocbm_update.sh): its free flash against only the files that
+#           differ from what it runs, plus the 384 KB spare; short of that it refuses and changes nothing. Measured
+#           margins, 30 Nov: a published-2.7.1 adapter needs about 1947 KB free for that package, and the dev adapter
+#           needs 852 KB. Free flash on a final adapter (corrected 1 Dec 2026): the owner's truck read 4,216-4,668 KB
+#           free on published versions, outside update trials, and about 4,224 KB on published 2.7.1; the "about
+#           3524 KB" noted here on 30 Nov was read while it ran a Wi-Fi-link bench build with ocbm-wpa_supplicant on it.
+#           Kept at 3950 on 1 Dec, when release packages went to two steps (docs/ops/00_BUILD_AND_DEPLOY.md, "Update
+#           packages"; a release then needs the 2.7.1 figure, about 1,967 KB): final_kb is what a final adapter can
+#           count on, below every reading above, not a package's size, and the bench packages, which name every
+#           published version, still need their 1.0.1 figure (3,917 KB at 6993910) to fit under it.
+final_kb=3950
+trial_kb=596

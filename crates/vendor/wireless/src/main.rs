@@ -25,6 +25,7 @@ mod bt_bringup;
 mod bt_driver;
 mod control;
 mod handover;
+mod link_fallback;
 mod mfi_local;
 mod reconnect;
 mod sdp_client;
@@ -351,8 +352,16 @@ fn run_active_session(
     // `Control::switch_stranded`), and the next session calls the other phones first. So is a session
     // whose CarPlay ended and did not come back (`Control::carplay_lost`): the next one pages that phone
     // for a fresh handoff. And so is one whose phone never reached CarPlay at all (`Control::carplay_never_reached`,
-    // bench 2026-11-12): the next one calls the other phones first, then pages it again.
-    let restart = || ctrl.restart_requested() || ctrl.switch_stranded() || ctrl.carplay_lost() || ctrl.carplay_never_reached();
+    // bench 2026-11-12): the next one calls the other phones first, then pages it again. And so is one whose phone
+    // was handed the AP on the Wi-Fi link's channel and did not join it in time (`Control::link_join_missed`, the
+    // hotspot mode's fallback): the teardown brings the AP up as with no link, and the next session pages that phone.
+    let restart = || {
+        ctrl.restart_requested()
+            || ctrl.switch_stranded()
+            || ctrl.carplay_lost()
+            || ctrl.carplay_never_reached()
+            || ctrl.link_join_missed()
+    };
     match arbiter {
         Some(mut reader) => arbiter_client::wait_for_preempt(&mut reader, shutdown, &restart),
         None => {
@@ -395,6 +404,13 @@ fn run_active_session(
     // Now that no producer thread can spawn them, reap the carplayd this crate started
     // (#106): a clean preempt/shutdown must not leave a dead-:5000 advertiser or a stuck transport flag.
     av::teardown_av_layer();
+    // The hotspot mode's fallback (link_fallback): with the phone's session over and the A/V layer down, the station
+    // stops and the AP comes up as with no link, before the claim loop's next session pages the phone.
+    if link_fallback::take_due() {
+        link_fallback::apply(shutdown);
+    }
+    // A watch still on ends with the session it began in (link_fallback::forget).
+    link_fallback::forget();
     // And un-latch the phase mirror (audit 3.3), same reason as bt_driver's exit funnel: on a preempt
     // or go-quiet `bt_driver::run` may never have been entered, so its own idle publish never fires.
     bt_driver::publish_bt_phase(ocbm_proto::BTP_IDLE);

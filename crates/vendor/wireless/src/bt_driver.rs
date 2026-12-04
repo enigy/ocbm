@@ -473,9 +473,20 @@ fn process_one(
                 return false;
             }
         }
-        let Some(cfg) = crate::wifi_handoff::read_hostapd_ap_config() else {
-            log("RX 0x5702 RequestAccessoryWiFiConfig -- no AP config readable; not replying");
-            return false;
+        // The ordering rule (2 Dec 2026): no 0x5703 names a channel before the AP is enabled on it, by the AP layer's
+        // word and hostapd's (wifi_handoff::config_when_up). An AP not up and not coming up is asked of the seam's
+        // rescue here; past the bound nothing is sent, and the phone asks again.
+        let cfg = match crate::wifi_handoff::config_when_up(abort) {
+            Ok((cfg, note)) => {
+                if let Some(n) = note {
+                    log(&format!("RX 0x5702 RequestAccessoryWiFiConfig -- {n}"));
+                }
+                cfg
+            }
+            Err(why) => {
+                log(&format!("RX 0x5702 RequestAccessoryWiFiConfig -- {why}; not replying (the phone asks again)"));
+                return false;
+            }
         };
         log(&format!(
             "RX 0x5702 RequestAccessoryWiFiConfig -> replying 0x5703 (ssid={:?} ch={:?} sec={:?})",
@@ -510,9 +521,12 @@ fn process_one(
             //
             // Name this phone first: carplayd serves only the phone btd hands off (its phone gate), so
             // a phone a switch dropped, still on the AP, cannot take the session back.
-            crate::av::expect_phone(*SESSION_PEER.lock().unwrap_or_else(|e| e.into_inner()));
+            let peer = *SESSION_PEER.lock().unwrap_or_else(|e| e.into_inner());
+            crate::av::expect_phone(peer);
             HANDED_OFF.store(true, Ordering::Relaxed);
             crate::av::ensure_av_layer();
+            // The hotspot mode's fallback watches a 0x5703 that named the Wi-Fi link's channel (link_fallback).
+            crate::link_fallback::handed_off(cfg.channel, peer);
         }
         return !sent;
     }

@@ -4,7 +4,8 @@
 # the Rust daemons) asks for "wifi up" / "bt up" and never names a chip, a module, a firmware
 # path or an attach helper.
 #
-# VERBS   probe | status | wifi_ap_on | wifi_ap_off | wifi_ap_prep | bt_on | bt_off | preload
+# VERBS   probe | status | wifi_ap_on | wifi_ap_rescue | wifi_link_fallback | wifi_ap_off | wifi_ap_prep |
+#         wifi_ap_restart | wifi_sta_up | wifi_scan | setup_ap_on | setup_ap_off | bt_on | bt_off | preload
 # EXIT    0 converged now   1 ran and failed   2 already converged   3 unsupported on this unit
 #
 # wifi_ap_prep (16 Nov 2026) writes the AP's configuration ahead, with no host here and nothing raised: the files
@@ -104,31 +105,15 @@ pid_live() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 # 0: written; 1: not, which the caller logs where it matters. Nothing here stops a bring-up.
 write_empty() { { true >"$1"; } 2>/dev/null; }
 
-# Single-flight per subsystem. mkdir is the portable atomic test-and-set on busybox (no flock
-# dependency). A concurrent second bring-up must not run - the supervisor can manufacture
-# overlapping edges (a respawn synthesizes a host-present edge), and stacking two insmod/rmmod
-# sequences on one module is the driver-wedge class this guards against.
-#
-# A lock MUST be reclaimable. An earlier version had no staleness handling and no trap: a killed
-# invocation (an ssh session timing out mid-bring-up is enough) left the directory behind and
-# every later call refused to run, so wireless could never come up again until reboot. A lock is
-# an optimisation against stacking, never a way to permanently disable a radio.
-# RECLAIM ON LIVENESS, NOT ON AGE. The first version aged locks out after 2 minutes, which is
-# SHORTER THAN A LEGITIMATE bt_on: against a present-but-wedged controller the convergence poll
-# calls a `timeout 5` probe up to 30 times per attempt, across 4 attempts, so a genuine bring-up
-# can hold the lock for many minutes. A concurrent caller would then declare the LIVE holder
-# stale, delete its lock, and start a second attach against the same UART - which is exactly the
-# OP_H5_SYNC collision the lock exists to prevent, manufactured by the lock itself.
-#
-# So the holder records its PID and reclaim requires the holder to be GONE. The age check stays
-# only as a backstop for a PID that died and was recycled onto an unrelated process, and it is
-# now generous enough that it can never fire against a working bring-up.
-# THE WAIT, LOOKED AT EVERY 0.2 s (20 Nov 2026). A host that comes while the boot preload holds both locks waits here
-# for each (its wifi_ap_on for wlan, its bt_on for bt), and a look every 0.5 s put up to half a second between the
-# preload letting go and the host's bring-up going on. Between looks only the sleep forks (the shell's own test sees
-# the lock go; the pid is read with `read`), so five looks a second cost no more than the two of before, which forked
-# cat and mkdir each time. Still 30 s at most, and a lock is still reclaimed only when its holder is gone. Since 2.7.1
-# every 0.05 s by default (round 4's page_trim, below).
+# Single-flight per subsystem: mkdir, busybox's atomic test-and-set. A second bring-up must not stack on a first (the
+# supervisor can manufacture overlapping edges; two insmod/rmmod sequences on one module wedge the driver).
+# RECLAIMABLE, ON LIVENESS, NOT ON AGE. A lock a killed call left must not disable a radio until reboot, and a genuine
+# bt_on against a wedged controller holds it for minutes (a `timeout 5` probe up to 30 times an attempt, 4 attempts):
+# the first version's 2-minute age-out declared that LIVE holder stale and started a second attach on the same UART,
+# the OP_H5_SYNC collision the lock exists to prevent. So the holder records its PID and reclaim needs it GONE; a
+# generous age check only backs up a PID recycled onto another process.
+# THE WAIT (20 Nov 2026): a host that comes while the boot preload holds a lock waits here, looking every 0.2 s (only
+# the sleep forks), 30 s at most; since 2.7.1 every 0.05 s by default (round 4's page_trim, below).
 lock_take() {  # $1 = subsystem
   _lk="/tmp/.radio_lock_$1"; _n=0
   # Round 4, item 6 (page_trim, on by default since 2.7.1): a look every 0.05 s while it waits (20 a round, 600 in all:
@@ -386,6 +371,116 @@ wlan_iface() {
   done
   return 1
 }
+# The same interface in _fwi, with no fork (wlan_iface's basename is one): the AP's fast path asks it at each connect.
+first_wif() {
+  _fwi=""
+  for _fwi_d in /sys/class/net/*/; do
+    [ -e "$_fwi_d/wireless" ] || [ -e "$_fwi_d/phy80211" ] || continue
+    _fwi=${_fwi_d%/}; _fwi=${_fwi##*/}; return 0
+  done
+  return 1
+}
+
+# ---- the Wi-Fi link: the hotspot mode's station and mode ap (/script/wifi_sta.sh, ocbmd src/wifi.rs) ----------------
+# With a hotspot in /etc/ocbm/wifi_link (an ssid_hex= line, MGMT_WIFI_LINK v1; retired on 27 Nov 2026 and back on 28
+# Nov) the adapter also joins the phone's hotspot as a station ("STA mode"). One radio, and two interfaces from one
+# driver load: on the IW416 its stock wifi_mod_para.conf (drv_mode=3) names the STA BSS sta0 (sta_name=sta) and the
+# uAP BSS wlan0 (uap_name=wlan), and stock's own STA mode (when a supplicant exists) runs its station on sta0. So in STA
+# mode the station keeps the interface named sta* and the AP takes the OTHER wireless interface: each BSS in its own
+# role; mode ap's AP takes that one too. Without a link nothing here changes: the AP takes the first interface, as
+# before (sta0 on the IW416, by name order). A unit whose driver makes one interface only has no station beside the
+# AP: the AP keeps it, and the keeper says so. RADIO_STA_IF names the station's interface outright. The 2.4 GHz fix the
+# link needs on the IW416 (its firmware's energy detect off, ADDENDUM 29) is radio_ap_up.sh's and the keeper's, just
+# before hostapd and the supplicant start (ocbmd src/edmac.rs).
+WIFI_LINK_FILE=/etc/ocbm/wifi_link
+# The hotspot mode's fallback (2 Dec 2026; btd's crates/vendor/wireless/src/link_fallback.rs): btd's flag, there while
+# the hotspot link is given up for this boot (a phone handed the AP on the link's channel did not join it in time). No
+# STA mode then: the AP as with no link (the first interface, hostapd.conf's own channel and name) and no station
+# (sta_left_stop stops one, the keeper leaves at its next pass, ocbmd starts none). ocbmd removes it at a host's CT_STOP
+# and at a new link set-up; tmpfs, so a reboot forgets it. The link file is never touched. wifi_link_fallback, below,
+# is btd's verb for it.
+LINK_FALLBACK=/tmp/wifi_link_fallback
+# The shell's own tests first: an adapter with no link forks nothing more than 2.7.1 on any path that asks.
+sta_mode() { [ -f "$WIFI_LINK_FILE" ] && [ ! -e "$LINK_FALLBACK" ] && grep -q '^ssid_hex=' "$WIFI_LINK_FILE" 2>/dev/null; }
+# Mode ap (ADDENDUM 24, MGMT_WIFI_LINK v2): the head unit joins this adapter's own AP, which then stays up between
+# sessions, on the link's band (2.4 unless band=5); no station. The link file's mode=ap with its key, read with the
+# shell's own read: no fork. 0 in mode ap, _lband then 2.4 or 5 (else empty).
+link_ap() {
+  _lband=""; _lap_m=""; _lap_b=""; _lap_k=""
+  [ -f "$WIFI_LINK_FILE" ] || return 1
+  while read -r _lap_l; do
+    case $_lap_l in
+      mode=*) _lap_m=${_lap_l#mode=} ;; band=*) _lap_b=${_lap_l#band=} ;; key=*) _lap_k=${_lap_l#key=} ;;
+    esac
+  done <"$WIFI_LINK_FILE" 2>/dev/null
+  [ "$_lap_m" = ap ] && [ "${#_lap_k}" = 64 ] || return 1
+  _lband=2.4; [ "$_lap_b" = 5 ] && _lband=5
+  return 0
+}
+sta_iface() {
+  if [ -n "${RADIO_STA_IF:-}" ]; then [ -e "/sys/class/net/$RADIO_STA_IF" ] && { echo "$RADIO_STA_IF"; return 0; }; return 1; fi
+  _sti_s=""; _sti_o=""
+  for _sti_d in /sys/class/net/*/; do
+    [ -e "$_sti_d/wireless" ] || [ -e "$_sti_d/phy80211" ] || continue
+    _sti_n=$(basename "$_sti_d")
+    case "$_sti_n" in sta*) [ -z "$_sti_s" ] && _sti_s=$_sti_n ;; *) _sti_o=$_sti_n ;; esac
+  done
+  [ -n "$_sti_s" ] && [ -n "$_sti_o" ] && { echo "$_sti_s"; return 0; }
+  return 1
+}
+# STA mode, the driver's first interface there: is a station's beside it? A driver's interfaces come from one probe, so a
+# second is there within 1 s of the first; none by then is a one-interface driver, marked for the boot (ONE_IF), so no
+# path waits for a station again and the keeper stops asking. 1: none.
+ONE_IF=/tmp/.radio_one_iface
+sta_settle() {
+  [ -e "$ONE_IF" ] && return 1
+  _ss=0; while [ "$_ss" -lt 10 ]; do sta_iface >/dev/null 2>&1 && return 0; _ss=$((_ss+1)); sleep 0.1; done
+  echo 1 > "$ONE_IF"; log "one wireless interface on this driver: the AP takes it, and no station beside it (no hotspot link here)"
+  return 1
+}
+# The AP's interface: in STA mode and in mode ap (the uAP, wlan0 on the IW416: the 2.4 GHz CarPlay AP of the 24-25 Nov
+# benches) the wireless interface that is not the station's (when there is one), else wlan_iface.
+ap_iface() {
+  sta_mode || link_ap || { wlan_iface; return; }
+  _apf_s=$(sta_iface) || { wlan_iface; return; }
+  for _apf_d in /sys/class/net/*/; do
+    [ -e "$_apf_d/wireless" ] || [ -e "$_apf_d/phy80211" ] || continue
+    _apf_n=$(basename "$_apf_d")
+    [ "$_apf_n" = "$_apf_s" ] && continue
+    echo "$_apf_n"; return 0
+  done
+  wlan_iface
+}
+# The AP's channel in STA mode (ADDENDUM 6; radio_ap_up.sh's RADIO_AP_CHANNEL), from the keeper's state (iface=, state=,
+# channel=, then the last look's seen=<channel> <uptime s>): joined, its channel; else the channel that look heard the
+# hotspot on, within SEEN_FRESH s (_fwhy=heard; 30 Nov 2026: one radio, so the AP starts where the station will join,
+# not on its own channel, where a join moments later stops it: the 29 Nov bench); else a rescue's told channel
+# (_ap_told, _fwhy=told: the radio is free there); else, or no state yet, 0; no station, no link, or the link given up
+# for this boot (LINK_FALLBACK), "". No fork.
+WIFI_LINK_STATE=/tmp/wifi_link_state
+SEEN_FRESH=120
+sta_channel() {
+  _fch=""; _fwhy=""; _sts=""; _stc=""; _stl=""
+  [ -f "$WIFI_LINK_FILE" ] || return 0
+  [ -e "$LINK_FALLBACK" ] && return 0   # the fallback: the AP as with no link
+  link_ap && return 0   # mode ap: no station to follow
+  { read -r _sti; read -r _sts; read -r _stc; read -r _stl; } 2>/dev/null <"$WIFI_LINK_STATE"
+  case $_sts in state=joined) _fch=${_stc#channel=}; return 0 ;; state=unsupported) return 0 ;; esac
+  _fch=0; [ -n "${_ap_told:-}" ] && { _fch=$_ap_told; _fwhy=told; }
+  case $_stl in seen=[1-9]*) ;; *) return 0 ;; esac
+  _stl=${_stl#seen=}; _stw=${_stl#* }; _stl=${_stl%% *}
+  case "$_stl$_stw" in *[!0-9]*) return 0 ;; esac
+  up_ms
+  [ -n "$_us" ] && [ "$_stw" -le "$_us" ] && [ $((_us - _stw)) -le "$SEEN_FRESH" ] && { _fch=$_stl; _fwhy=heard; }
+  return 0
+}
+# The channel the phone was told (do_wifi_ap_rescue's line): read as btd reads it (wifi_handoff.rs ap_conf_path: the
+# session's configuration while there is one, else hostapd.conf, its last channel= line). None or not a number: "".
+ap_told() {
+  _att=""; _atf=$AP_SESSION; [ -f "$_atf" ] || _atf=/etc/hostapd.conf
+  while read -r _atl; do case $_atl in channel=*) _att=${_atl#channel=} ;; esac; done 2>/dev/null <"$_atf"
+  case $_att in ''|0|*[!0-9]*) _att="" ;; esac
+}
 
 hci_dev() {
   for _hcid_d in /sys/class/bluetooth/hci*/; do
@@ -414,19 +509,10 @@ hci_rt() {
   if command -v chrt >/dev/null 2>&1; then chrt -f 1 hciconfig "$@"; else hciconfig "$@"; fi
 }
 
-# Confirmed variant - used for DECISIONS, never inside a poll loop.
-#
-# MEASURED on an RTL8822CS: a healthy, attached controller intermittently times out a name read
-# - about one attempt in four, with the next attempts a second later succeeding. So the probe is
-# not a clean oracle, and the two questions we ask it deserve DIFFERENT bars:
-#
-#   "did my attach succeed?"        -> strict. One real round-trip, poll until it answers.
-#   "is this radio already up?"     -> reluctant. A false negative here does not merely misreport;
-#                                      it sends us into rmmod + GPIO reset + re-attach against a
-#                                      working chip, which during a live session drops the phone.
-#
-# Hence: be strict to declare success, reluctant to destroy. Five spaced attempts cost up to a
-# few tens of seconds in the rare all-miss case, and only on the decision path.
+# Confirmed variant - used for DECISIONS, never inside a poll loop. MEASURED on an RTL8822CS: a healthy, attached
+# controller times out about one name read in four. "Did my attach succeed?" is strict (poll until it answers); "is this
+# radio already up?" is reluctant, since a false negative sends us into rmmod + GPIO reset + re-attach against a working
+# chip, which drops a live session's phone. Five spaced attempts, on the decision path only.
 bt_responsive_confirmed() {  # $1 = hci dev
   _t=0
   while [ "$_t" -lt 5 ]; do
@@ -436,7 +522,14 @@ bt_responsive_confirmed() {  # $1 = hci dev
   return 1
 }
 
-ap_running() { pgrep -x hostapd >/dev/null 2>&1 || ps | grep -v grep | grep -qw hostapd; }
+# A hostapd that runs, asked of pidof, which names a process by its own name (its comm, or its argv[0]'s base), as
+# radio_ap_up.sh's launch check and the station keeper ask it. Never by a command line (29 Nov 2026): this adapter's
+# BusyBox sh (1.32.1, no standalone shell) runs each applet as a process of its own, so the keeper's `pidof hostapd`
+# on every pass is a process whose ps line reads "pidof hostapd", and the `ps | grep -w hostapd` this fell back to took
+# it for the AP. On the truck's cold boot that made wifi_ap_on's first look "already converged" with no hostapd at all,
+# and no AP came up until the owner reset the adapter. _ap_pids: the pids found. One fork; the old test took four
+# whenever no hostapd ran, the cold bring-up's case.
+ap_running() { _ap_pids=$(pidof hostapd 2>/dev/null); [ -n "$_ap_pids" ]; }
 
 # THE BOX IDENTITY. Wi-Fi and Bluetooth MUST advertise the same name, and the only way to
 # guarantee that is to decide it ONCE and persist it.
@@ -607,6 +700,7 @@ apply_sco() {  # $1 = hci dev; echoes what it did. 0 = applied, 3 = nothing to a
 # still there. Cheap on purpose, no fork: radio_ap_up.sh checks the rest (nothing it read changed since) before it
 # trusts it. Sets _api, the interface.
 AP_PREPARED=/tmp/.radio_ap_prepared
+AP_SESSION=/tmp/hostapd_session.conf
 ap_prepared_iface() {
   _api=""
   read -r _api _api_rest 2>/dev/null <"$AP_PREPARED"
@@ -623,7 +717,7 @@ do_wifi_ap_prep() {
   caps || { log "AP prep: no descriptor - nothing prepared"; return 3; }
   [ "$RADIO_BACKEND" = mapped ] || {
     log "AP prep: backend=$RADIO_BACKEND brings its AP up with its own scripts - nothing prepared"; return 3; }
-  _i=$(wlan_iface 2>/dev/null) || {
+  _i=$(ap_iface 2>/dev/null) || {
     rm -f "$AP_PREPARED"; log "AP prep: no WLAN interface - the AP is configured at its bring-up"; return 3; }
   [ -x /script/radio_ap_up.sh ] || { log "AP prep: the owned AP layer (/script/radio_ap_up.sh) is not installed"; return 1; }
   if ap_running; then
@@ -639,31 +733,46 @@ do_wifi_ap_prep() {
 }
 
 do_wifi_ap_on() {
+  # M3: the CarPlay AP wins over a set-up network still up (ocbmd ends the window at a host's first frame anyway).
+  [ -e "$SETUP_MARK" ] && { log "a set-up network is up: down first for the CarPlay AP"; do_setup_ap_off; }
+  # Mode ap (ADDENDUM 24): the AP stays up between sessions (ocbmd raised it, or the last session did), and the one
+  # running is this one: at once, no wait under this lock, which btd's reply to the phone's 0x5702 waits on.
+  link_ap && ap_running && { log "mode ap: the AP is up already (the head unit's network, $_lband GHz)"; return 2; }
+  # The station a keeper leaves running as it stops, with no hotspot stored any more: stopped first (sta_left_stop), so
+  # this AP starts on a free radio (1 Dec 2026: the bench's first start after a link removal failed while it held it).
+  sta_left_stop && box_say "the AP's start: $_slw"
   # FAST PATH (16 Nov 2026). The configuration was written ahead (wifi_ap_prep) and the WLAN driver is loaded (its
   # interface is there): straight to the owned AP layer, whose first launch is then hostapd. No descriptor read, no
-  # driver step, no configuration writes: about 0.9 s of every connect went there before hostapd started.
-  if ap_prepared_iface && [ -x /script/radio_ap_up.sh ]; then
+  # driver step, no configuration writes: about 0.9 s of every connect went there before hostapd started. With neither a
+  # hotspot nor mode ap, only a configuration for the first interface, the AP's with no link (no fork: first_wif). 1 Dec
+  # 2026: one written for wlan0 while a link was stored was taken at the first start after the link's removal, a no-link
+  # AP on the uAP that its teardown (the first interface's, with no link) left up with the AP's address.
+  if ap_prepared_iface && [ -x /script/radio_ap_up.sh ] \
+     && { ! sta_mode && [ -z "$_lband" ] && first_wif && [ "$_api" = "$_fwi" ] || [ "$_api" = "$(ap_iface 2>/dev/null)" ]; }; then
     log "AP configured ahead on $_api - launching it"
-    ONDEMAND_WIFI=1 RADIO_WLAN_IF="$_api" sh /script/radio_ap_up.sh AP 2>&1 | sed "s/^/$LOGP   /"
-    _n=0; while [ "$_n" -lt 50 ]; do ap_running && break; _n=$((_n+1)); sleep 0.2; done
-    if ap_running; then
+    sta_channel
+    ONDEMAND_WIFI=1 RADIO_WLAN_IF="$_api" RADIO_AP_CHANNEL="$_fch" RADIO_AP_WHY="$_fwhy" RADIO_AP_BAND="$_lband" \
+      sh /script/radio_ap_up.sh AP 2>&1 | sed "s/^/$LOGP   /"
+    ap_layer_end; _ale=$?
+    if [ "$_ale" != 1 ]; then
       # The address the AP layer configured, from its stamp (rewritten if it configured afresh), and the MAC, both
       # with `read`: this lock is what btd's 0x5703 reply waits on.
       _api_ip=""; _api_mac=""
       read -r _api _api_name _api_ip _api_rest 2>/dev/null <"$AP_PREPARED"
       read -r _api_mac 2>/dev/null <"/sys/class/net/$_api/address"
-      publish "$WLAN_STATE" "result=ok" "backend=mapped" "ap_iface=$_api" "ap_ip=$_api_ip" "wlan_mac=$_api_mac"
+      publish "$WLAN_STATE" "result=ok" "backend=mapped" "ap_iface=$_api" "ap_ip=$_api_ip" "wlan_mac=$_api_mac" "channel=$_arc"
+      [ "$_ale" = 2 ] && { log "AP up already on $_api (hostapd pid $_ap_pids): none launched"; return 2; }
       log "AP converged on $_api"
       return 0
     fi
-    publish "$WLAN_STATE" "result=fail" "backend=mapped" "ap_iface=$_api" "detail=ap-did-not-start"
-    log "AP did not start on $_api"
+    publish "$WLAN_STATE" "result=fail" "backend=mapped" "ap_iface=$_api" "detail=ap-did-not-start" "channel=$_arc"
+    log "AP did not start on $_api${_arc:+ (channel $_arc)}"
     return 1
   fi
   caps || { publish "$WLAN_STATE" "result=unsupported" "detail=no-descriptor"; return 3; }
 
   if ap_running && wlan_iface >/dev/null 2>&1; then
-    _i=$(wlan_iface)
+    _i=$(ap_iface)
     log "already converged (AP running on $_i)"
     publish "$WLAN_STATE" "result=ok" "backend=$RADIO_BACKEND" "chipset=$RADIO_SDIO_DEVICE" \
             "ap_iface=$_i" "ap_ip=$(ap_ip_of "$_i")" "wlan_mac=$(cat /sys/class/net/$_i/address 2>/dev/null)"
@@ -695,9 +804,11 @@ do_wifi_ap_on() {
       wlan_driver_up || {
         publish "$WLAN_STATE" "result=fail" "backend=mapped" "chipset=$RADIO_SDIO_DEVICE" "detail=driver-load"
         return 1; }
-      # Converge on the interface appearing, discovered by enumeration.
+      # Converge on the interface appearing, discovered by enumeration; in STA mode a station's beside it, 1 s at most
+      # (in mode ap too: the AP takes the other one).
       _n=0; while [ "$_n" -lt 100 ]; do wlan_iface >/dev/null 2>&1 && break; _n=$((_n+1)); sleep 0.1; done
-      _i=$(wlan_iface 2>/dev/null) || {
+      { sta_mode || [ -n "$_lband" ]; } && sta_settle
+      _i=$(ap_iface 2>/dev/null) || {
         log "driver loaded but no wireless interface appeared"
         publish "$WLAN_STATE" "result=fail" "backend=mapped" "chipset=$RADIO_SDIO_DEVICE" "detail=no-iface"
         return 1; }
@@ -723,17 +834,19 @@ do_wifi_ap_on() {
         return 1; }
       # RADIO_BOX_NAME is resolved HERE, not inside the AP layer, so the SSID and the Bluetooth
       # name provably come from one decision rather than two derivations that can disagree.
-      ONDEMAND_WIFI=1 RADIO_WLAN_IF="$_i" RADIO_BOX_NAME="$(box_name)" \
-        sh /script/radio_ap_up.sh AP 2>&1 | sed "s/^/$LOGP   /"
-      _n=0; while [ "$_n" -lt 50 ]; do ap_running && break; _n=$((_n+1)); sleep 0.2; done
-      if ap_running; then
-        publish "$WLAN_STATE" "result=ok" "backend=mapped" "chipset=$RADIO_SDIO_DEVICE" \
-                "ap_iface=$_i" "ap_ip=$(ap_ip_of "$_i")" "wlan_mac=$(cat /sys/class/net/$_i/address 2>/dev/null)"
+      sta_channel
+      ONDEMAND_WIFI=1 RADIO_WLAN_IF="$_i" RADIO_BOX_NAME="$(box_name)" RADIO_AP_CHANNEL="$_fch" RADIO_AP_WHY="$_fwhy" \
+        RADIO_AP_BAND="$_lband" sh /script/radio_ap_up.sh AP 2>&1 | sed "s/^/$LOGP   /"
+      ap_layer_end; _ale=$?
+      if [ "$_ale" != 1 ]; then
+        publish "$WLAN_STATE" "result=ok" "backend=mapped" "chipset=$RADIO_SDIO_DEVICE" "ap_iface=$_i" \
+                "ap_ip=$(ap_ip_of "$_i")" "wlan_mac=$(cat /sys/class/net/$_i/address 2>/dev/null)" "channel=$_arc"
+        [ "$_ale" = 2 ] && { log "AP up already on $_i (hostapd pid $_ap_pids): none launched"; return 2; }
         log "AP converged on $_i"
         return 0
       fi
-      publish "$WLAN_STATE" "result=fail" "backend=mapped" "ap_iface=$_i" "detail=ap-did-not-start"
-      log "AP did not start on $_i"
+      publish "$WLAN_STATE" "result=fail" "backend=mapped" "ap_iface=$_i" "detail=ap-did-not-start" "channel=$_arc"
+      log "AP did not start on $_i${_arc:+ (channel $_arc)}"
       return 1
       ;;
     *)
@@ -742,6 +855,88 @@ do_wifi_ap_on() {
       return 3
       ;;
   esac
+}
+
+# ---- a bring-up's word in the box log (29 Nov 2026) -------------------------------------------------------------------
+# The supervisor sends wifi_ap_on's lines to /tmp/wlan.log alone, which its next bring-up empties: the truck's boot of
+# 29 Nov, whose AP never came up, left nothing that said why. Each bring-up's outcome now goes to the box log the head
+# unit collects too, in one line: when it was asked, when it had the wlan lock (if it waited), what came of it; never
+# the network's name or key. Where the verb's output is the box log already (ocbmd runs mode ap's verbs so), the line
+# goes there once. No fork.
+box_say() {
+  up_ms; _bsw="$LOGP [up ${_um_r:-?}] $*"
+  echo "$_bsw"
+  [ /proc/self/fd/1 -ef "$BOXLOG" ] || echo "$_bsw" 2>/dev/null >>"$BOXLOG"
+  return 0
+}
+ap_said() {  # $1 the verb, $2 its exit code, or "lock" (the wlan lock not taken)
+  _asd=""; _asi=""; _asc=""
+  while read -r _asl; do
+    case $_asl in detail=*) _asd=${_asl#detail=} ;; ap_iface=*) _asi=${_asl#ap_iface=} ;; channel=*) _asc=${_asl#channel=} ;; esac
+  done 2>/dev/null <"$WLAN_STATE"
+  case $2 in
+    0) _asw="started, the AP serving on ${_asi:-its interface}${_asc:+, channel $_asc}" ;;
+    2) _asw="already converged, hostapd running (pid ${_ap_pids:-?}): none launched" ;;
+    3) _asw="nothing started, no AP on this unit${_asd:+ ($_asd)}" ;;
+    lock) _asw="NOT started, the wlan lock busy over 30 s (held by pid ${_holder:-unknown})" ;;
+    *) _asw="FAILED (exit $2${_asd:+, $_asd}${_asc:+ on channel $_asc})" ;;
+  esac
+  box_say "$1 asked at up $_aot${_aol:+, the wlan lock taken at up $_aol}: $_asw"
+}
+# The owned AP layer's result (radio_ap_up.sh's AP_RESULT line: its exit status is lost in the seam's pipe), read without
+# a fork: _arw up|fail, _arc its channel, _arp hostapd's pid, _arh launched|running|why. Running already: 2, nothing
+# launched (30 Nov 2026: a second wifi_ap_on said "started"); failed: 1 at once (the seam looked 10 s for a hostapd
+# that had gone); up, or no line (an early exit): hostapd looked for, 10 s at most, as before; 0 once it runs.
+AP_RESULT=/tmp/.radio_ap_result
+ap_layer_end() {
+  _arw=""; _arc=""; _arp=""; _arh=""
+  read -r _arw _arc _arp _arh 2>/dev/null <"$AP_RESULT"
+  case $_arw in
+    fail) return 1 ;;
+    up) [ "$_arh" = running ] && { _ap_pids=$_arp; return 2; } ;;
+  esac
+  _n=0; while [ "$_n" -lt 50 ]; do ap_running && return 0; _n=$((_n+1)); sleep 0.2; done
+  return 1
+}
+# A wlan verb ($1, its function $2) under the wlan lock, its outcome said (ap_said).
+ap_verb() {
+  up_ms; _aot=${_um_r:-?}; _aol=""
+  lock_take wlan || { ap_said "$1" lock; return 1; }
+  [ "${_n:-0}" -gt 0 ] && { up_ms; _aol=${_um_r:-?}; }   # lock_take's looks: it waited
+  "$2"; _avr=$?
+  lock_drop wlan
+  ap_said "$1" "$_avr"
+  return "$_avr"
+}
+
+# ---- the AP's safety net (29 Nov 2026; session_supervisor.sh ap_rescue_look asks it) -------------------------------
+# The phone has been handed the AP's configuration (btd's 0x5703, whose 0x5702 waited out any bring-up holding the wlan
+# lock: wifi_handoff::wait_for_ap), and the supervisor saw no hostapd and no such bring-up: whatever missed it (on the
+# truck, a wifi_ap_on that took the keeper's pidof for the AP), the phone is looking for an AP nothing will raise. Since
+# 2 Dec 2026 btd asks it too, before its 0x5703: no 0x5703 names a channel the AP is not enabled on, so a phone's
+# 0x5702 with no AP up and no bring-up under way has it asked here (wifi_handoff::config_when_up). This
+# looks again under the wlan lock and brings the AP up as wifi_ap_on does, by the same rule (sta_channel): on the
+# station's channel when it is joined or the hotspot was heard, else on the channel the phone was told (ap_told). One
+# radio: an AP elsewhere than a joined station cannot start (the 29 Nov bench: hostapd.conf's 36 with the station on 6,
+# twice "Interface initialization failed"). Said in the box log as a rescue, with the told channel when they differ.
+# Never in mode ap, whose AP ocbmd's keeper raises (wifi::ApKeep): 3, before any lock. Never stacked on a bring-up whose
+# holder lives, nor over a hostapd that runs: 2, with nothing done.
+WLAN_LOCK=/tmp/.radio_lock_wlan
+ap_rescue_due() {
+  link_ap && return 3
+  _ard=""; read -r _ard 2>/dev/null <"$WLAN_LOCK/pid"
+  [ -n "$_ard" ] && pid_live "$_ard" && return 2
+  return 0
+}
+do_wifi_ap_rescue() {
+  ap_running && return 2
+  ap_told; _ap_told=$_att; sta_channel
+  _arm=""; [ -n "$_att" ] && [ -n "$_fch" ] && [ "$_fch" != 0 ] && [ "$_fch" != "$_att" ] \
+    && _arm=" on channel $_fch, where the station is (it was told $_att; one radio)"
+  [ "$_fwhy" = heard ] && [ -n "$_arm" ] && _arm=" on channel $_fch, where the station heard the hotspot (it was told $_att)"
+  box_say "wifi_ap_rescue: a phone asks for the AP's configuration or has it, and no hostapd runs and no bring-up holds the wlan lock - bringing the AP up$_arm"
+  do_wifi_ap_on; _arr=$?; _ap_told=""
+  return "$_arr"
 }
 
 ap_ip_of() { ifconfig "$1" 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | head -1; }
@@ -769,7 +964,270 @@ ap_dhcp_stop() {
   return 1
 }
 
+# ---- M3: the set-up network (ocbmd src/setup.rs) --------------------------------------------------------------------
+# An adapter never used (ocbmd decides) offers, for a while, a set-up network from its one AP: SSID CarLink-Setup-xxxx
+# (the box's own 4 hex), the public WPA2 passphrase "carlinksetup", 192.168.43.1/24 with DHCP, and CLIENT ISOLATION
+# (ap_isolate=1: a second client cannot reach the first, so it cannot stand between the head unit and the box). Its
+# configurations live in /tmp, hostapd's made from the CarPlay AP's: the flash ones are never written. A hostapd that
+# refuses ap_isolate refuses the whole configuration, and then no set-up network is offered (the marker below never
+# says ok). The CarPlay AP's start (do_wifi_ap_on) stops a set-up AP first. On 2.4 GHz channel 6, 20 MHz, whatever the
+# CarPlay AP's band (ADDENDUM 24: many head units, the owner's included, see no 5 GHz network).
+SETUP_MARK=/tmp/.radio_setup_ap
+SETUP_HAPD=/tmp/hostapd_setup.conf
+SETUP_DHCP=/tmp/udhcpd_setup.conf
+setup_dhcp_pids() { ps 2>/dev/null | grep -v grep | grep "udhcpd .*udhcpd_setup.conf" | awk '{print $1}'; }
+# THE SECOND LOCK (2 Dec 2026, the release review's R1). OCBM 3.0.0 ships the set-up network off: it gave the Wi-Fi link
+# to whoever reached a never-used adapter first, over an exchange nothing authenticates, and that link then had the
+# console, file pushes and updates. The dispatcher writes /etc/ocbm/wifi_setup_off at every start (ocbm_dispatch.sh
+# setup_lock) and ocbmd then asks for nothing (setup.rs wanted()). setup_ap_on refuses, before it takes a lock or
+# touches the radio, while that file is there, and where it is not unless the bench switch
+# /etc/ocbm/bench_wifi_setup_off reads "off" (the developer's way back on, docs/ops/02_TESTING.md; nothing in a release
+# writes it): a start that could not write the file (a full flash), or a unit with no /etc/ocbm, raises none either.
+SETUP_OFF=/etc/ocbm/wifi_setup_off
+SETUP_BENCH=/etc/ocbm/bench_wifi_setup_off
+setup_allowed() {
+  _sa=""; [ -e "$SETUP_BENCH" ] && read -r _sa 2>/dev/null <"$SETUP_BENCH"
+  if [ -e "$SETUP_OFF" ]; then
+    log "setup_ap_on: refused: the set-up network is off ($SETUP_OFF)"; return 1
+  elif [ "$_sa" != off ]; then
+    log "setup_ap_on: refused: the set-up network is off in this release (no $SETUP_OFF, and $SETUP_BENCH does not read off)"
+    return 1
+  fi
+  log "[bench] setup_ap_on: the set-up network allowed ($SETUP_BENCH reads off, no $SETUP_OFF)"
+  return 0
+}
+do_setup_ap_on() {
+  rm -f "$SETUP_MARK"
+  ap_running && { log "setup_ap_on: an AP is running - no set-up network"; return 1; }
+  caps || return 3
+  [ "$RADIO_BACKEND" = mapped ] || { log "setup_ap_on: backend ${RADIO_BACKEND:-none} - no set-up network"; return 3; }
+  wlan_driver_up || return 1
+  _n=0; while [ "$_n" -lt 100 ] && ! wlan_iface >/dev/null 2>&1; do _n=$((_n+1)); sleep 0.1; done
+  _si=$(ap_iface 2>/dev/null) || { log "setup_ap_on: no wireless interface"; return 1; }
+  _ssfx=$(box_name | sed -n 's/^CarLink-\(....\)$/\1/p'); [ -n "$_ssfx" ] || _ssfx=0000
+  [ -f /etc/hostapd.conf ] || { log "setup_ap_on: no /etc/hostapd.conf to start from"; return 1; }
+  sed -e '/^interface=/d; /^ssid=/d; /^wpa_passphrase=/d; /^ap_isolate=/d; /^ctrl_interface/d' \
+      -e '/^channel=/d; /^hw_mode=/d; /^vht_/d; /^ieee80211ac=/d' \
+      -e '/^ht_capab=/s/\[HT40[-+]\]//; /^ht_capab=/s/\[SHORT-GI-40\]//' \
+      /etc/hostapd.conf > "$SETUP_HAPD.new" || return 1
+  printf 'interface=%s\nssid=CarLink-Setup-%s\nwpa_passphrase=carlinksetup\nap_isolate=1\nhw_mode=g\nchannel=6\n' \
+    "$_si" "$_ssfx" >> "$SETUP_HAPD.new"
+  mv -f "$SETUP_HAPD.new" "$SETUP_HAPD"
+  # Its own pool on its own subnet, never /etc/udhcpd.conf's: a custom /etc/wifi_ip moves that one (radio_ap_up.sh), and
+  # the set-up address stays 192.168.43.1, where Carlink looks for it.
+  printf 'start\t192.168.43.100\nend\t192.168.43.200\ninterface\t%s\nlease_file\t/tmp/udhcpd_setup.leases\npidfile\t/tmp/udhcpd_setup.pid\nopt\tsubnet\t255.255.255.0\n' "$_si" > "$SETUP_DHCP"
+  ifconfig "$_si" 192.168.43.1 netmask 255.255.255.0 up || return 1
+  setsid hostapd "$SETUP_HAPD" </dev/null >>"$BOXLOG" 2>&1 &
+  setsid busybox udhcpd -f "$SETUP_DHCP" </dev/null >/dev/null 2>&1 &
+  _n=0; while [ "$_n" -lt 25 ] && ! ap_running; do _n=$((_n+1)); sleep 0.2; done
+  sleep 1
+  if ap_running && [ -n "$(setup_dhcp_pids)" ]; then
+    echo "ok $_si" > "$SETUP_MARK"
+    log "set-up network up on $_si (CarLink-Setup-$_ssfx, client isolation on, 2.4 GHz channel 6)"
+    return 0
+  fi
+  log "set-up network did not come up on $_si (hostapd refused its configuration?)"
+  do_setup_ap_off
+  return 1
+}
+do_setup_ap_off() {
+  [ -e "$SETUP_MARK" ] || [ -e "$SETUP_HAPD" ] || return 2
+  _so=$(sed -n 's/^interface=//p' "$SETUP_HAPD" 2>/dev/null | head -1)
+  killall hostapd 2>/dev/null
+  for _sp in $(setup_dhcp_pids); do kill "$_sp" 2>/dev/null; done
+  _n=0; while [ "$_n" -lt 25 ] && { ap_running || [ -n "$(setup_dhcp_pids)" ]; }; do _n=$((_n+1)); sleep 0.2; done
+  [ -n "$_so" ] && ifconfig "$_so" 0.0.0.0 2>/dev/null
+  rm -f "$SETUP_MARK" "$SETUP_HAPD" "$SETUP_DHCP" /tmp/udhcpd_setup.leases /tmp/udhcpd_setup.pid
+  log "set-up network down"
+  return 0
+}
+
+# The Wi-Fi link's station (wifi_sta.sh): this unit's WLAN driver loaded, and the station's interface (sta_iface: one
+# beside the AP's) up. Never an AP, an address or a scan. 2: already there; 3: no station on this unit (no mapped
+# backend, no STA mode, one interface: sta_settle), which the keeper takes as final for the boot.
+do_wifi_sta_up() {
+  [ -e "$LINK_FALLBACK" ] && { log "wifi_sta_up: the hotspot link is given up for this boot (btd's fallback)"; return 3; }
+  sta_mode || { log "wifi_sta_up: no hotspot in $WIFI_LINK_FILE"; return 3; }
+  [ -e "$ONE_IF" ] && return 3
+  _wsu=$(sta_iface 2>/dev/null) && { ifconfig "$_wsu" up 2>/dev/null; return 2; }
+  caps || return 3
+  [ "$RADIO_BACKEND" = mapped ] || { log "wifi_sta_up: backend ${RADIO_BACKEND:-none} has no station path"; return 3; }
+  wlan_driver_up || return 1
+  _n=0; while [ "$_n" -lt 100 ] && ! wlan_iface >/dev/null 2>&1; do _n=$((_n+1)); sleep 0.1; done
+  sta_settle || return 3
+  _wsu=$(sta_iface 2>/dev/null) || return 1
+  ifconfig "$_wsu" up 2>/dev/null
+  log "wifi_sta_up: station interface $_wsu up"
+  return 0
+}
+
+# MGMT_WIFI_SCAN with no hotspot set up, or forced while the CarPlay AP holds the station's interface (from wifi_sta.sh
+# scan), under the wlan lock: a scan of every channel by our own supplicant on the station's interface, the list (or
+# busy|busy_ap|none|failed) to fd 3, then as it was. Energy detect off with a link only. Exit 4: busy; 5: busy_ap.
+# WHERE THE AP RUNS DECIDES, its configuration's interface= (ap_runs_on), never the link file (1 Dec 2026: the truck's
+# hotspot link removed in the app, its AP left on wlan0 for the phone's session as meant, and every scan said busy for as
+# long as that session ran). An AP serving another interface (the uAP wlan0: mode ap's, a link's AP serving its session
+# on as the link went) leaves the station's free: the scan runs beside it, as the hotspot mode's keeper scans beside its
+# AP (CarPlay pauses for the scan's seconds; nothing restarts). The CarPlay AP on the station's interface (2.7.1's no-link
+# AP on sta0, the key alone's, one raised before a hotspot or mode ap was set up: moal makes no station of the uAP wlan0,
+# and nothing on the adapter adds one): 5, busy_ap, where a forced scan could run, else none. The set-up network there:
+# busy, ocbmd ending it at a USB host's first frame. A hotspot set up with its AP elsewhere: busy, its keeper scans.
+# FORCE ($1 force; the owner's "Option B", 30 Nov 2026, in every busy_ap state since 1 Dec: Carlink's Refresh sends it on
+# any busy): there, the session's own restart (the supervisor's restart flag, "scan": its teardown, then a session's
+# start once that is over), the wlan lock held all through: the teardown ends the phone's CarPlay (btd, carplayd) and
+# waits on this lock for its AP step; this takes the AP down as that step does (mode ap's too), scans, lets the lock go;
+# the AP then comes back with the session's start, where it belongs now (the hotspot mode's on wlan0 following the
+# station, whose keeper starts its supplicant once this scan is over). Nothing here signals a daemon. Never in a call ($2
+# call: ocbmd's word for the head unit's microphone stream to the phone open).
+SCAN_T=/tmp/
+WSCAN=/var/run/wpa_scan
+WL_RESTART=/tmp/wireless_restart
+# The interface the running AP serves (_apr_if, empty when none says), from the configuration it runs: the set-up
+# network's while its mark is there, the session's where it followed the station or took mode ap's band, else
+# hostapd.conf (radio_ap_up.sh writes interface= in each). The shell's own read, no fork.
+ap_runs_on() {
+  _apr_if=""; _apr_f=/etc/hostapd.conf
+  [ -e "$AP_SESSION" ] && _apr_f=$AP_SESSION
+  [ -e "$SETUP_MARK" ] && _apr_f=$SETUP_HAPD
+  while read -r _apr_l; do case $_apr_l in interface=*) _apr_if=${_apr_l#interface=}; break ;; esac; done 2>/dev/null <"$_apr_f"
+  return 0
+}
+# Why the CarPlay AP holds the station's interface, for the line (_ahw).
+ap_held_why() {
+  if [ ! -f "$WIFI_LINK_FILE" ]; then _ahw="no link"
+  elif [ -e "$LINK_FALLBACK" ]; then _ahw="the hotspot link given up for this boot, btd's fallback"
+  elif sta_mode; then _ahw="raised before the hotspot was set up"
+  elif link_ap; then _ahw="raised before mode ap was set up"
+  else _ahw="the link key alone, no hotspot"; fi
+}
+# The station a keeper leaves running as it stops (wifi_sta.sh: its DHCP client and supplicant, by their pid files) once
+# no hotspot is stored (the link removed, or mode ap set up: 1 Dec 2026). ocbmd's SIGTERM acts only once the keeper's
+# step under way ends (a look: 10 s), and meanwhile the station holds the one radio on the hotspot's channel: the
+# bench's first AP start after a removal failed ("ap-did-not-start on channel 36"; the rescue's, a second on, did not).
+# An AP's start and a scan stop them first: SIGTERM, 2 s at most, SIGKILL; the interface without the hotspot's address
+# (never one an AP serves). Only a pid that runs and, where /proc has its command line, names its pid file there (its
+# NULs made spaces first: BusyBox's grep -F stops at the first, argv[0]). The keeper itself goes with ocbmd's SIGTERM,
+# or at its next pass (hotspot_kept). 0: stopped, its line in _slw; 1: none (no pid file: the shell's own tests only).
+STA_DHCP_PID=/var/run/udhcpc_sta.pid
+STA_WPA_PID=/var/run/wpa_sta.pid
+sta_left() {
+  _stl_p=""
+  for _stl_f in "$STA_DHCP_PID" "$STA_WPA_PID"; do
+    _stl_x=""; read -r _stl_x 2>/dev/null <"$_stl_f"
+    pid_live "$_stl_x" || continue
+    [ -e "/proc/$_stl_x/cmdline" ] && ! tr '\0' ' ' <"/proc/$_stl_x/cmdline" 2>/dev/null | grep -qF "${_stl_f##*/}" && continue
+    _stl_p="$_stl_p $_stl_x"
+  done
+  [ -n "$_stl_p" ]
+}
+sta_left_stop() {
+  _slw=""
+  [ -e "$STA_DHCP_PID" ] || [ -e "$STA_WPA_PID" ] || return 1
+  # A hotspot stored (sta_mode's test by the shell's own read: STA mode's AP start forks nothing more for this), unless
+  # given up for this boot (LINK_FALLBACK): its station goes as one with no hotspot stored does.
+  _slf=""; [ -e "$LINK_FALLBACK" ] && _slf=1
+  if [ -f "$WIFI_LINK_FILE" ] && [ -z "$_slf" ]; then
+    while read -r _sll; do case $_sll in ssid_hex=*) return 1 ;; esac; done 2>/dev/null <"$WIFI_LINK_FILE"
+  fi
+  sta_left || return 1
+  up_ms; _sls=${_um:-0}
+  for _slp in $_stl_p; do kill "$_slp" 2>/dev/null; done
+  _sln=0; while [ "$_sln" -lt 20 ] && ap_pids_live $_stl_p; do _sln=$((_sln + 1)); sleep 0.1; done
+  if ap_pids_live $_stl_p; then
+    for _slp in $_stl_p; do kill -9 "$_slp" 2>/dev/null; done
+    _sln=0; while [ "$_sln" -lt 5 ] && ap_pids_live $_stl_p; do _sln=$((_sln + 1)); sleep 0.1; done
+  fi
+  if _sli=$(sta_iface 2>/dev/null) && ! { ap_running && ap_runs_on && [ "$_apr_if" = "$_sli" ]; }; then
+    ifconfig "$_sli" 0.0.0.0 2>/dev/null
+  fi
+  _slh="no hotspot stored"; [ -n "$_slf" ] && _slh="the hotspot link given up for this boot (btd's fallback)"
+  up_ms; _slw="$_slh and the station still up (its keeper stopping): its DHCP client and supplicant stopped first, in $((${_um:-0} - _sls)) ms"
+  return 0
+}
+scan_stop() {
+  [ -n "${_wfw:-}" ] && rm -f "$WL_RESTART"
+  _wsp=""; read -r _wsp 2>/dev/null <"${SCAN_T}wpa_scan.pid"
+  pid_live "$_wsp" && kill "$_wsp" && { _n=0; while [ "$_n" -lt 20 ] && pid_live "$_wsp"; do _n=$((_n+1)); sleep 0.1; done; }
+  # The interface as it was before the control directory goes: a keeper started meanwhile waits for that directory.
+  [ -n "$_wsi" ] && [ $((_wsf & 1)) = 0 ] && ifconfig "$_wsi" down
+  rm -rf "${SCAN_T}wpa_scan.pid" "${SCAN_T}wpa_scan.conf" "$WSCAN"
+}
+# The phone's wireless session still there: btd. Its own exit stops the carplayd it spawned and waits for it, and the
+# teardown SIGKILLs carplayd before btd; no child of this verb may name carplayd (the teardown's pkill -f would take it).
+wl_session_live() { pidof btd >/dev/null 2>&1; }
+scan_force() {
+  up_ms; _wfs=${_um:-0}; _wfw=1; echo scan 2>/dev/null >"$WL_RESTART" || { _wfw=""; return 1; }
+  _n=0; while [ -e "$WL_RESTART" ] && [ "$_n" -lt 50 ]; do _n=$((_n+1)); sleep 0.1; done
+  [ -e "$WL_RESTART" ] && { rm -f "$WL_RESTART"; _wfw=""; log "wifi_scan: forced: no restart taken in 5 s, nothing done"; return 4; }
+  _wfw=""; _n=0; while [ "$_n" -lt 40 ] && { [ "$_n" -lt 3 ] || wl_session_live; }; do _n=$((_n+1)); sleep 0.1; done
+  up_ms; _wfe=$((${_um:-0} - _wfs)); _wfd=${_um:-0}
+  # The scan's control directory before the AP goes: a keeper waiting for this AP to leave its interface (a hotspot set up
+  # while it ran) then waits for that directory too, so the one supplicant there is the scan's (wifi_sta.sh).
+  mkdir -p "$WSCAN"
+  _ap_force=1; do_wifi_ap_off; _wfa=$?; _ap_force=0
+  return "$_wfa"
+}
+# The forced scan's line, once the lock has gone: the AP comes back with the session's start.
+scan_forced_said() {
+  up_ms; log "wifi_scan: forced: the session ended in $_wfe ms, the AP down for $((${_um:-0} - _wfd)) ms, CarPlay restarting"
+}
+do_wifi_scan() {  # $1 force, $2 call (above)
+  _wsi=""; _wsf=1; _f=""; _wfd=""; _wfw=""; _wsh=""; _wsa=""
+  # A hotspot set up: its keeper scans (wifi_sta.sh's entry asks it), here only while the AP holds the station's interface.
+  if sta_mode; then
+    _wsh=1
+    ap_running && ap_runs_on && _wsa=$(sta_iface 2>/dev/null) && [ "$_apr_if" = "$_wsa" ] \
+      || { log "wifi_scan: busy, a hotspot set up: its station keeper scans"; return 4; }
+  fi
+  read -r _f 2>/dev/null <"${SCAN_T}.radio_lock_wlan/pid"
+  if pid_live "$_f" || ! lock_take wlan; then log "wifi_scan: busy, the wlan lock held"; return 4; fi
+  trap 'scan_stop; rm -rf "${SCAN_T}.radio_lock_wlan"; exit 143' INT TERM HUP
+  _wss=/usr/sbin/ocbm-wpa_supplicant
+  if ap_running; then
+    ap_runs_on; _wsa=$(sta_iface 2>/dev/null) || _wsa=""
+    if [ -n "$_wsa" ] && [ -n "$_apr_if" ] && [ "$_apr_if" != "$_wsa" ]; then
+      [ -n "$_wsh" ] && { log "wifi_scan: busy, a hotspot set up: its station keeper scans"; return 4; }
+      log "wifi_scan: the AP serves $_apr_if, not the station's $_wsa: the scan runs beside it (CarPlay pauses for it, nothing restarts)"
+    elif [ -e "$SETUP_MARK" ]; then
+      log "wifi_scan: busy, the set-up network holds the station's interface (ocbmd ends it at a USB host's first frame)"; return 4
+    else
+      caps && [ "$RADIO_BACKEND" = mapped ] && [ -x "$_wss" ] && [ -n "$_wsa" ] || return 3
+      ap_held_why
+      [ "${1:-}" = force ] || { log "wifi_scan: busy, the CarPlay AP holds the station's interface ($_ahw): a forced scan restarts CarPlay"; return 5; }
+      [ "${2:-}" = call ] && { log "wifi_scan: busy, a call (the microphone stream open): CarPlay not restarted"; return 4; }
+      log "wifi_scan: forced, the CarPlay AP holds the station's interface ($_ahw): its session restarts around the scan"
+      scan_force || { _r=$?; scan_stop; return "$_r"; }
+    fi
+  elif [ -n "$_wsh" ]; then
+    log "wifi_scan: busy, a hotspot set up: its station keeper scans"; return 4
+  fi
+  caps && [ "$RADIO_BACKEND" = mapped ] && [ -x "$_wss" ] || return 3
+  _wsi=$(sta_iface 2>/dev/null) || { wlan_driver_up || return 1
+    _n=0; while [ "$_n" -lt 100 ] && ! wlan_iface >/dev/null 2>&1; do _n=$((_n+1)); sleep 0.1; done
+    sta_settle && _wsi=$(sta_iface) || return 3; }
+  read -r _wsf 2>/dev/null <"/sys/class/net/$_wsi/flags"
+  # The scan's control directory first (a keeper's supplicant waits for it), then the station a keeper leaves running as
+  # it stops, with no hotspot stored: stopped (sta_left_stop), never a second supplicant beside it.
+  mkdir -p "$WSCAN"
+  [ -n "$_wsh" ] || { sta_left_stop && log "wifi_scan: $_slw"; }
+  ifconfig "$_wsi" up
+  [ -f "$WIFI_LINK_FILE" ] && [ -d /proc/mwlan ] && { _f=$(ocbmd edmac "$_wsi" 2>&1); [ -n "$_f" ] && log "$_f"; }
+  echo "ctrl_interface=$WSCAN" >"${SCAN_T}wpa_scan.conf"; up_ms; _f=${_um:-0}
+  "$_wss" -B -P "${SCAN_T}wpa_scan.pid" -D nl80211,wext -i "$_wsi" -c "${SCAN_T}wpa_scan.conf" >/dev/null 2>&1 3>&-
+  _n=0; while [ "$_n" -lt 20 ] && [ ! -e "$WSCAN/$_wsi" ]; do _n=$((_n+1)); sleep 0.1; done
+  _r=failed; ocbmd wpa -p "$WSCAN" "$_wsi" fullscan && ocbmd wpa -p "$WSCAN" "$_wsi" list >&3 && _r=done
+  up_ms; scan_stop
+  log "wifi_scan: every channel on $_wsi, its own supplicant: $_r in $((${_um:-0} - _f)) ms, then as it was"
+  [ "$_r" = done ]
+}
+
 do_wifi_ap_off() {
+  # Mode ap (ADDENDUM 24): the AP is the head unit's network, so a session's teardown leaves it up (the phone's session
+  # and Bluetooth go as before); only wifi_ap_restart (_ap_force) takes it down.
+  link_ap; _lap=$?
+  if [ "$_lap" = 0 ] && [ "${_ap_force:-0}" != 1 ]; then
+    log "mode ap: the AP stays up (the head unit's network)"; return 0
+  fi
   caps || true
   # Chipset-neutral teardown. Deliberately NO module unload: whether rmmod is safe (and whether
   # it disturbs BT on a combo part) is chipset policy, and the supervisor's proven end-state for
@@ -789,12 +1247,68 @@ do_wifi_ap_off() {
   # that never was. Its pidfile's pid is no longer killed blind: the server is found by its config path
   # as above, and a stale pidfile can name any process.
   ap_dhcp_stop
-  _i=$(wlan_iface 2>/dev/null) && ifconfig "$_i" down 2>/dev/null
+  _lsta=no; [ "$_lap" != 0 ] && sta_mode && _lsta=yes
+  if [ "$_lsta" = yes ] || [ "$_lap" = 0 ] || [ -e "$AP_LINK_MARK" ]; then
+    # The interface the AP ran on, which hostapd.conf names (radio_ap_up.sh writes it): the uAP in STA mode and mode
+    # ap, or the first interface for an AP raised before the link was set up; also once the link is removed (the AP
+    # layer's mark says a link's AP ran; the shell's own test, no fork without one). Not the first interface by name
+    # blindly, which left the uAP up with the AP's address once the link was removed (round 2's fix). In STA mode the
+    # station's interface (an AP raised there before the link was set up) only loses the AP's address: the station
+    # keeper brings it up for the hotspot.
+    _i=$(sed -n 's/^interface=//p' /etc/hostapd.conf 2>/dev/null | head -1); [ -n "$_i" ] || _i=$(ap_iface 2>/dev/null)
+    if [ -n "$_i" ] && [ "$_lsta" = yes ] && [ "$_i" = "$(sta_iface 2>/dev/null)" ]; then ifconfig "$_i" 0.0.0.0 2>/dev/null
+    elif [ -n "$_i" ]; then ifconfig "$_i" down 2>/dev/null; fi
+  else
+    _i=$(wlan_iface 2>/dev/null) && ifconfig "$_i" down 2>/dev/null
+  fi
   _n=0; while [ "$_n" -lt 25 ] && ap_running; do _n=$((_n+1)); sleep 0.2; done
   ap_running && { log "hostapd still running after teardown"; publish "$WLAN_STATE" "result=fail" "detail=ap-survived"; return 1; }
-  rm -f "$WLAN_STATE"
+  # With the AP: its configuration where it followed the station or took mode ap's band, and its band's mark.
+  rm -f "$WLAN_STATE" "$AP_SESSION" "$AP_LINK_MARK"
   log "wifi AP down"
   return 0
+}
+
+# Mode ap (ADDENDUM 24): the AP down and up again on the link's band, for ocbmd when the mode or the band changed (the
+# phone's CarPlay on it drops and comes back), or when it runs a configuration started for another band. STA mode (30
+# Nov 2026), for the station keeper, the hotspot heard twice on another channel: the AP down and up on it (sta_channel),
+# only while no phone has been handed the AP's configuration (btd's claim; under this lock, which btd's 0x5702 reply
+# waits on, so none can be handed meanwhile): 2, nothing done, with one.
+AP_LINK_MARK=/tmp/.radio_ap_link
+CP_TRANSPORT=/tmp/carplay_transport
+do_wifi_ap_restart() {
+  if ! link_ap; then
+    [ -e "$LINK_FALLBACK" ] && { log "wifi_ap_restart: the hotspot link is given up for this boot (btd's fallback) - nothing restarted"; return 3; }
+    sta_mode || { log "wifi_ap_restart: no Wi-Fi link here - nothing restarted"; return 3; }
+    _art=""; read -r _art 2>/dev/null <"$CP_TRANSPORT"
+    [ "$_art" = wireless ] && { log "wifi_ap_restart: a phone has the AP's configuration - the AP is not moved under it"; return 2; }
+  fi
+  if ap_running; then _ap_force=1; do_wifi_ap_off; _apr=$?; _ap_force=0; [ "$_apr" = 0 ] || return 1; fi
+  do_wifi_ap_on
+}
+
+# ---- the hotspot mode's fallback (2 Dec 2026; btd's link_fallback.rs, docs/wireless/01_BT_AND_RADIO.md) ---------------
+# btd wrote LINK_FALLBACK: a phone handed the AP on the Wi-Fi link's channel (named for that channel, <name>-Ch<channel>)
+# did not join it in time; an iPhone joined to no network was seen going to the channel where it last used a network of
+# that name and timing out there (the truck, 2 Dec). btd ends the phone's Bluetooth session, and once its teardown is
+# over asks this, under the wlan lock, before its next session pages the phone. The station stops (its DHCP client and
+# supplicant, as an AP's start stops one a keeper leaves: sta_left_stop), and the AP comes back as with no link: the
+# first interface, hostapd.conf's own channel and name (sta_mode and sta_channel read the flag). 0: done; 2: the AP was
+# so already, nothing more; 3: no flag, or mode ap (never touched): link_fallback_due, before any lock; 1: the AP not
+# up (the supervisor's next start comes as with no link all the same). Its lines in the box log (btd runs it so).
+link_fallback_due() {
+  [ -e "$LINK_FALLBACK" ] || { log "wifi_link_fallback: no fallback asked ($LINK_FALLBACK) - nothing done"; return 3; }
+  link_ap && { log "wifi_link_fallback: mode ap - nothing done"; return 3; }
+  return 0
+}
+do_wifi_link_fallback() {
+  sta_left_stop && box_say "wifi_link_fallback: $_slw"
+  if ap_running && [ ! -e "$AP_LINK_MARK" ] && ap_runs_on && first_wif && [ "$_apr_if" = "$_fwi" ]; then
+    box_say "wifi_link_fallback: the AP runs as with no link already (on $_fwi, its own channel and name)"; return 2
+  fi
+  box_say "wifi_link_fallback: the hotspot link is given up for this boot: the AP comes back as with no link (its own channel and name)"
+  if ap_running; then _ap_force=1; do_wifi_ap_off; _alf=$?; _ap_force=0; [ "$_alf" = 0 ] || return 1; fi
+  do_wifi_ap_on
 }
 
 # =============================================================================================
@@ -1826,17 +2340,33 @@ case "$VERB" in
     [ -f "$WLAN_STATE" ] && sed 's/^/wlan_state: /' "$WLAN_STATE"
     [ -f "$BT_STATE" ]   && sed 's/^/bt_state:   /' "$BT_STATE"
     exit 0 ;;
-  wifi_ap_on)  lock_take wlan || exit 1; do_wifi_ap_on;  _r=$?; lock_drop wlan; exit $_r ;;
+  wifi_ap_on)  ap_verb wifi_ap_on do_wifi_ap_on; exit $? ;;
+  # The AP's safety net (ap_rescue_due): the supervisor's, at a handoff with no AP up and none coming up.
+  wifi_ap_rescue) ap_rescue_due || exit $?; ap_verb wifi_ap_rescue do_wifi_ap_rescue; exit $? ;;
+  # The hotspot mode's fallback (btd's, at its session's teardown): the station stopped, the AP as with no link.
+  wifi_link_fallback) link_fallback_due || exit $?; ap_verb wifi_link_fallback do_wifi_link_fallback; exit $? ;;
   wifi_ap_off) lock_take wlan || exit 1; do_wifi_ap_off; _r=$?; lock_drop wlan; exit $_r ;;
   wifi_ap_prep) lock_take wlan || exit 1; do_wifi_ap_prep; _r=$?; lock_drop wlan; exit $_r ;;
+  # Mode ap (ADDENDUM 24): the AP down and up again on the link's band (ocbmd's), under the one wlan lock.
+  wifi_ap_restart) lock_take wlan || exit 1; do_wifi_ap_restart; _r=$?; lock_drop wlan; exit $_r ;;
   bt_on)       lock_take bt   || exit 1; do_bt_on;       _r=$?; lock_drop bt
                [ "${_bt_attached:-0}" = 1 ] && boot_line bt_on "$_r"   # a bt_on that attached (no preload did)
                exit $_r ;;
   bt_off)      lock_take bt   || exit 1; do_bt_off;      _r=$?; lock_drop bt;   exit $_r ;;
+  # The Wi-Fi link's station (wifi_sta.sh): the WLAN driver loaded and the station's interface up, nothing else (no AP,
+  # no address). Under the wlan lock, so it never meets a session's wifi_ap_on or the boot preload.
+  wifi_sta_up) lock_take wlan || exit 1; do_wifi_sta_up; _r=$?; lock_drop wlan; exit $_r ;;
+  # MGMT_WIFI_SCAN (wifi_sta.sh scan): the list or a word to ocbmd's pipe (fd 3), every line to the box log.
+  wifi_scan)   exec 3>&1 >>"$BOXLOG" 2>&1; do_wifi_scan "${2:-}" "${3:-}"; _r=$?; lock_is_mine wlan && lock_drop wlan
+               [ -n "${_wfd:-}" ] && scan_forced_said
+               case $_r in 0) ;; 3) echo none >&3 ;; 4) echo busy >&3 ;; 5) echo busy_ap >&3 ;; *) echo failed >&3 ;; esac; exit $_r ;;
+  # M3's set-up network (ocbmd src/setup.rs), under the wlan lock like the CarPlay AP; off in 3.0.0 (setup_allowed).
+  setup_ap_on)  setup_allowed || exit 1; lock_take wlan || exit 1; do_setup_ap_on;  _r=$?; lock_drop wlan; exit $_r ;;
+  setup_ap_off) lock_take wlan || exit 1; do_setup_ap_off; _r=$?; lock_drop wlan; exit $_r ;;
   # Both locks, wlan first (the supervisor's own order, one at a time, so no deadlock): bt_on loads
   # the WLAN driver, which an app-driven wifi_ap_on arriving mid-preload must not race. Each lock may have gone
   # earlier (do_preload, and the Wi-Fi side of a together attach), so each goes here only while it is still this one's.
   preload)     lock_take wlan || exit 1; lock_take bt || { lock_drop wlan; exit 1; }
                do_preload; _r=$?; trap - EXIT INT TERM HUP; lock_drop_own bt; lock_drop_own wlan; exit $_r ;;
-  *) echo "$LOGP usage: radio_hal.sh probe|status|wifi_ap_on|wifi_ap_off|wifi_ap_prep|bt_on|bt_off|preload" >&2; exit 64 ;;
+  *) echo "$LOGP usage: radio_hal.sh probe|status|wifi_ap_on|wifi_ap_rescue|wifi_link_fallback|wifi_ap_off|wifi_ap_prep|wifi_ap_restart|wifi_sta_up|wifi_scan|setup_ap_on|setup_ap_off|bt_on|bt_off|preload" >&2; exit 64 ;;
 esac

@@ -15,17 +15,33 @@
 # oldest given; ocbm_update.sh refuses an older adapter rather than leave it half updated. The build
 # refuses when a published version (a v* or installer-* tag here) from FROM_MIN up has no --from.
 #
+# A RELEASE package updates in two steps (the owner's decision, 1 Dec 2026): the 3.0.0 package names 2.7.1's
+# published sums alone (--from 2.7.1), so FROM_MIN is 2.7.1 and ROOM's need_kb is what a 2.7.1 adapter needs. An
+# adapter on 2.7.0 or older takes the published v2.7.1 package first, then 3.0.0's, each a trial of its own. Keeping
+# 2.7.1 as FROM_MIN in releases after 3.0.0 (--from 2.7.1 and each published version after it) keeps it at two steps;
+# moving it is the owner's call. A package whose FROM_MIN leaves published versions behind is their second step, so
+# the build refuses one whose FROM_MIN is not published (they would have no first step), and one given sums that are
+# not their release's own (the commit in the VERSION beside them must have the tag's tree): a bench build keeps the
+# last published version's number, and an adapter on the release would lack whatever its sums let the package leave
+# out. BENCH packages, which must land on units running bench builds, may name every published version older than
+# the tree's. The recipe and the figures: docs/ops/00_BUILD_AND_DEPLOY.md, "Update packages". The installer image
+# (tools/make_ocbm_installer.sh) is one step and takes no --from.
+#
 # Room: the files that change, at JFFS2's ~0.7 of their size, plus the 384 KB spare, must fit
 # final_kb in ccpa/installer/update_budget, or the build fails: no adapter could take the package.
 # Over trial_kb it says so, and writes trial=no in the package's ROOM file: Carlink then updates
 # trial adapters by finishing their install first (Remove stock firmware), which frees the room.
 #
 # Build the box binaries first (build.sh), as for tools/make_ocbm_installer.sh, whose payload list
-# this uses (--sources). Test hooks (tools/ocbm_update_test.sh): BIN_DIR IRS_BIN INSTALLER_DIR BUDGET
-# PUBLISHED (the published versions, in place of the tags).
+# this uses (--sources), and the supplicant (tools/build_wpa_supplicant.sh): a package without
+# ocbm-wpa_supplicant is a bench build's alone, asked for by name, OCBM_BENCH_WITHOUT_SUPPLICANT=1, NEVER a release's
+# (the release review's R3, 2 Dec 2026), and the build checks that the payload list it publishes names it. Test hooks
+# (tools/ocbm_update_test.sh): BIN_DIR IRS_BIN INSTALLER_DIR BUDGET MAKE_INSTALLER (the payload list's script)
+# PUBLISHED (the published versions, in place of the tags; X.Y.Z@COMMIT also names the commit X.Y.Z was released at).
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALLER_DIR="${INSTALLER_DIR:-$REPO/ccpa/installer}"
+MAKE_INSTALLER="${MAKE_INSTALLER:-$REPO/tools/make_ocbm_installer.sh}"
 BUDGET="${BUDGET:-$INSTALLER_DIR/update_budget}"
 RESERVE_KB=384
 export INSTALLER_DIR
@@ -36,6 +52,19 @@ kb_on_flash() { local s; s=$(du -k "$1" | cut -f1); echo $(( (s * 7 + 9) / 10 ))
 vkey() { echo "$1" | awk -F. '{printf "%05d%05d%05d\n", $1, $2, $3}'; }   # X.Y.Z, comparable as text
 older() { [ "$(vkey "$1")" \< "$(vkey "$2")" ]; }
 ver_of() { head -1 "$(dirname "$1")/VERSION" 2>/dev/null | awk '{print $1}'; }
+rev_of() { head -1 "$(dirname "$1")/VERSION" 2>/dev/null | awk '{print $3}'; }   # "2.7.1 ocbm 7012dcf": the build's commit
+tree_of() { [ -n "$1" ] && git -C "$REPO" rev-parse -q --verify "$1^{tree}" 2>/dev/null; }
+release_ref() {  # $1 a published version: the commit it was released at (its tag; with PUBLISHED, the @COMMIT after it)
+  local e
+  if [ -n "${PUBLISHED+set}" ]; then
+    for e in $PUBLISHED; do case "$e" in "$1@"?*) echo "${e#*@}"; return 0 ;; esac; done
+    return 1
+  fi
+  for e in "v$1" "installer-$1"; do
+    git -C "$REPO" rev-parse -q --verify "refs/tags/$e" >/dev/null 2>&1 && { echo "refs/tags/$e"; return 0; }
+  done
+  return 1
+}
 
 froms=()
 OUT="$HOME/.cache/carlink-artifacts/ocbm_update"
@@ -62,19 +91,37 @@ for f in "${froms[@]}"; do
   if [ -z "$from_ver" ] || older "$v" "$from_ver"; then from_ver=$v; fi
 done
 if [ -n "${PUBLISHED+set}" ]; then
-  published=$PUBLISHED
+  published=$(for e in $PUBLISHED; do echo "${e%%@*}"; done)
 else
   published=$(git -C "$REPO" tag -l 'v[0-9]*' 'installer-[0-9]*' 2>/dev/null | sed 's/^v//; s/^installer-//' | sort -u)
   [ -n "$published" ] || die "no release tags in this checkout (git fetch --tags): they name the published versions"
 fi
 lacking=""
+behind=""
 for p in $published; do
-  older "$p" "$from_ver" && continue
+  if older "$p" "$from_ver"; then behind="$behind $p"; continue; fi
   older "$p" "$ver" || continue
   case "$from_vers" in *" $p "*) ;; *) lacking="$lacking $p" ;; esac
 done
 [ -z "$lacking" ] \
   || die "no --from for published OCBM$lacking: an adapter on it could lack a file the package leaves out (--from each version from $from_ver up)"
+# Two steps (above): an adapter on a published version older than FROM_MIN updates to FROM_MIN first, with that
+# release's own package, and then takes this one.
+steps=""
+if [ -n "$behind" ]; then
+  case " $(echo $published) " in
+    *" $from_ver "*) ;;
+    *) die "FROM_MIN $from_ver is not a published version, and published OCBM$behind is older: an adapter on one would have no package to take first (--from the published sums of the version they update to first)" ;;
+  esac
+  for f in "${froms[@]}"; do
+    v=$(ver_of "$f")
+    r=$(release_ref "$v") || continue
+    want=$(tree_of "$r") || die "no commit $r in this checkout: it is the one OCBM $v was released at (git fetch --tags)"
+    [ "$(tree_of "$(rev_of "$f")")" = "$want" ] \
+      || die "the sums given for OCBM $v ($f) are of build '$(rev_of "$f")', not of its release: an adapter on $v would lack whatever they let this package leave out. Give the release's own (its installer image's tmp/ocbm/SHA256SUMS, or its package's, with the VERSION beside them)"
+  done
+  steps="; adapters on older OCBM update to $from_ver first"
+fi
 final_kb=$(sed -n 's/^final_kb=//p' "$BUDGET" 2>/dev/null)
 trial_kb=$(sed -n 's/^trial_kb=//p' "$BUDGET" 2>/dev/null)
 [ -n "$final_kb" ] && [ -n "$trial_kb" ] || die "no final_kb and trial_kb in $BUDGET"
@@ -82,17 +129,24 @@ trial_kb=$(sed -n 's/^trial_kb=//p' "$BUDGET" 2>/dev/null)
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/all" "$stage/pkg/files"
-sources="$("$REPO/tools/make_ocbm_installer.sh" --sources)" || die "tools/make_ocbm_installer.sh --sources failed"
+sources="$("$MAKE_INSTALLER" --sources)" || die "tools/make_ocbm_installer.sh --sources failed"
 missing=""
 while IFS='|' read -r src dst; do
   [ -s "$src" ] || { missing="$missing $src"; continue; }
   mkdir -p "$stage/all/$(dirname "$dst")"
   cp "$src" "$stage/all/$dst" && chmod 755 "$stage/all/$dst"
 done <<< "$sources"
-[ -z "$missing" ] || die "missing inputs:$missing (box binaries: run build.sh)"
+[ -z "$missing" ] || die "missing inputs:$missing (box binaries: run build.sh; the supplicant: tools/build_wpa_supplicant.sh, or for a bench build without it OCBM_BENCH_WITHOUT_SUPPLICANT=1)"
 
 ( cd "$stage/all" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do sha "$f"; done ) \
   | awk '{print $1 "  " $2}' > "$stage/pkg/SHA256SUMS"
+# The station program in the payload list this package publishes, whatever the list's script said (R3, above).
+if [ "${OCBM_BENCH_WITHOUT_SUPPLICANT:-}" = 1 ]; then
+  echo "make_ocbm_update: OCBM_BENCH_WITHOUT_SUPPLICANT=1: NO ocbm-wpa_supplicant in this package. A bench build only, NEVER a release: the hotspot mode cannot join a hotspot from it" >&2
+else
+  grep -q '  usr/sbin/ocbm-wpa_supplicant$' "$stage/pkg/SHA256SUMS" \
+    || die "the payload list has no usr/sbin/ocbm-wpa_supplicant (tools/make_ocbm_installer.sh --sources): every release carries it; a bench build without it only by name, OCBM_BENCH_WITHOUT_SUPPLICANT=1"
+fi
 changed=0
 need_kb=$RESERVE_KB
 while read -r sum rel; do
@@ -136,5 +190,5 @@ stray=$(gzip -dc "$pkg" | tar -tf - | grep -Ev '^(VERSION|FROM_MIN|SHA256SUMS|RO
 stray="$stray$(gzip -dc "$pkg" | tar -tf - | grep -E '(^|/)\._' || true)"
 [ -z "$stray" ] || { rm -f "$pkg"; die "the package holds entries it should not:"$'\n'"$stray"; }
 ( cd "$OUT" && sha "$(basename "$pkg")" > "$(basename "$pkg").sha256" )
-printf 'make_ocbm_update: %s (from %s; checked against%s): %s files changed, about %s KB on flash, trial=%s\n  %s\n  %s\n' \
-  "$ver ocbm $rev" "$from_ver" "${from_vers% }" "$changed" "$need_kb" "$trial" "$pkg" "$(cut -d' ' -f1 "$pkg.sha256")"
+printf 'make_ocbm_update: %s (from %s; checked against%s%s): %s files changed, about %s KB on flash, trial=%s\n  %s\n  %s\n' \
+  "$ver ocbm $rev" "$from_ver" "${from_vers% }" "$steps" "$changed" "$need_kb" "$trial" "$pkg" "$(cut -d' ' -f1 "$pkg.sha256")"

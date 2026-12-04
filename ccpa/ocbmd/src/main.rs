@@ -13,7 +13,16 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod edmac;
 mod jffs2;
+mod mdns;
+mod meta;
+mod scan;
+mod setup;
+mod wifi;
+mod wpa;
+
+use wifi::Via;
 
 const ACC_DEV: &str = "/dev/usb_accessory";
 
@@ -33,6 +42,9 @@ const MIC_INGEST_ADDR: &str = "127.0.0.1:9112";
 enum Kind {
     Acc,    // the reader thread's pipe: what the host sent ([`start_acc_relay`])
     AccOut, // the writer thread's pipe: room for output, or POLLERR once that thread has ended
+    LinkWake,   // the Wi-Fi listener's pipe: an authenticated connection is waiting (wifi.rs)
+    SetupWake,  // the set-up listener's pipe: a set-up exchange completed (setup.rs, M3)
+    Link(usize), // a Wi-Fi link's pipe: what its host sent (index into `Daemon::wifi.links`)
     Pty,
     Mic,             // the mic-uplink seam to carplayd (readable: `uplink on/off` back-channel)
     AvListen(usize), // a local A/V seam listener (index into av_listeners)
@@ -297,6 +309,84 @@ struct Daemon {
     /// those files at start ([`host_frames_on_record`]), so a restarted ocbmd carries on from the last.
     heard: bool,
     answered: bool,
+    /// The Wi-Fi link (wifi.rs): which transport's host holds the box, the listener, the links. Inert while no link
+    /// is set up: `acc` is then USB's output for good, as in 2.7.1.
+    wifi: wifi::Side,
+    /// M2: the CarPlay session this adapter started with no host ([`Daemon::self_session_start`]). None: every session
+    /// is a host's, as in 2.7.1.
+    selfs: Option<SelfSession>,
+    /// An attach to a running self-started session wants its live CT_PROJ_MODE after the replay (the attach signal,
+    /// notes/carlink.md 9): [`Daemon::proj_mode_tick`] sends it once.
+    attach_live: bool,
+    /// M3: the set-up network's window (setup.rs). Over (inert) on an adapter with the link set up.
+    setup: setup::Setup,
+    /// Wi-Fi mode: the session's latest metadata records, for a host that SUBSCRIBEs over a running session (meta.rs).
+    meta_keep: meta::MetaKeep,
+    /// MGMT_WIFI_SCAN (scan.rs): the networks the station hears. Idle unless a host asked.
+    scan: scan::Scan,
+}
+
+/// M2 (the owner's word, 23 Nov 2026): a CarPlay session an adapter with the Wi-Fi link set up starts at power-up with
+/// no host. Presence is held by the adapter itself (`/tmp/host_present` = 1), so the supervisor's session start runs as
+/// for a host: Bluetooth up and connectable, the bonded phones paged, the AP, carplayd. With no host holding the box
+/// the output is a sink: the video is parked (carplayd's seams drain, nothing waits for a host). A host that SUBSCRIBEs
+/// attaches: fresh A/V keys and a keyframe through the reattach path's re-key, or a restart when its config differs.
+struct SelfSession {
+    started: Instant,
+    /// The config the session runs with (the kept copy of the last host's, or a later host's).
+    cfg: Vec<u8>,
+    /// A host is attached to it now.
+    attached: bool,
+    /// When the last attached host left; the hold runs from there.
+    left: Option<Instant>,
+    /// It started again once on the hotspot's channel (ADDENDUM 9, [`Daemon::self_session_tick`]); never twice.
+    moved: bool,
+    /// When the keeper's state was last read for that.
+    looked: Option<Instant>,
+}
+
+/// ADDENDUM 9 (the hotspot mode): how often a self-started session with no host reads the keeper's state for the
+/// hotspot heard on a channel other than the AP's, and how old (s) the keeper's word may be.
+const SELF_MOVE_LOOK: Duration = Duration::from_secs(2);
+const SELF_MOVE_FRESH: u64 = 30;
+
+/// A self-started session ends when no host has attached this long after it started...
+const SELF_FIRST_WAIT: Duration = Duration::from_secs(180);
+/// ...or this long after its last host left. The phone is in CarPlay all the while, its audio going to nobody, so the
+/// holds bridge a Carlink restart, a hotspot or Wi-Fi blip or the head unit's own start, and no more.
+const SELF_HOLD: Duration = Duration::from_secs(60);
+/// Set when a self-started session ended for want of a host: none starts again this boot (tmpfs).
+#[cfg(not(test))]
+const SELF_OVER_FILE: &str = "/tmp/ocbmd_self_session_over";
+#[cfg(test)]
+const SELF_OVER_FILE: &str = "/tmp/ocbmd_selftest_self_session_over";
+/// The last host's SUBSCRIBE config, kept on flash while the Wi-Fi link is set up: the self-started session runs with
+/// it, so its video is shaped for the head unit that will attach. Removed with the link.
+#[cfg(not(test))]
+const SESSION_CFG_FILE: &str = "/etc/ocbm/wifi_session.yaml";
+#[cfg(test)]
+const SESSION_CFG_FILE: &str = "/tmp/ocbmd_selftest_wifi_session.yaml";
+/// The owner's off switch for M2, on flash; the bench's is box_common::bench_switch("wifi_selfstart_off").
+#[cfg(not(test))]
+const SELF_OFF_FILE: &str = "/etc/ocbm/wifi_selfstart_off";
+#[cfg(test)]
+const SELF_OFF_FILE: &str = "/tmp/ocbmd_selftest_no_such_wifi_selfstart_off";
+
+/// Whether a config says `wireless: false` (the supervisor's own reading of it, cfg_snapshot).
+fn cfg_wireless_off(cfg: &[u8]) -> bool {
+    String::from_utf8_lossy(cfg).lines().any(|l| {
+        let l = l.trim().to_ascii_lowercase();
+        l.strip_prefix("wireless:").is_some_and(|v| v.trim_start().starts_with("false"))
+    })
+}
+
+/// What [`Daemon::admit`] says of a host frame, in Wi-Fi mode.
+#[derive(Debug, PartialEq, Eq)]
+enum Admit {
+    /// Its transport holds the box (now): handle it.
+    Take,
+    /// Another host holds the box: not handled (a Wi-Fi link is closed for it, a USB frame dropped).
+    Refuse(&'static str),
 }
 
 /// Host-presence heartbeat grace: if a subscribed host misses beats for this long, it is declared gone.
@@ -2139,6 +2229,8 @@ impl Daemon {
         // Stop streaming the log and drop what was buffered for a host that is no longer there.
         // The file itself keeps being capped — log_tick runs unsubscribed for exactly that reason.
         self.log_reset();
+        // The session is over: what its phone said is no next host's.
+        self.meta_keep.clear();
         // The one-file install: the session after the confirm is over, so stock goes now.
         finish_if_confirmed(INSTALL_MODE_FILE, start_install_finish);
     }
@@ -2175,11 +2267,18 @@ impl Daemon {
                         HEARTBEAT_GRACE
                     );
                     // Past grace = the session is over; return fully idle (docs/carplay/02_SESSION_LIFECYCLE.md). Signalled: the
-                    // host may still be listening and this is its cue to re-subscribe (audit 3.4).
-                    self.go_idle(true);
+                    // host may still be listening and this is its cue to re-subscribe (audit 3.4). M2: the adapter's own
+                    // session goes on parked instead, for a host to attach.
+                    if self.selfs.is_some() {
+                        self.self_session_host_left("its heartbeat stopped", true);
+                    } else {
+                        self.go_idle(true);
+                    }
                 }
             }
         }
+        self.self_session_tick(now);
+        self.keeper_tick(now);
         self.phone_tick(now);
         self.pairing_code_tick(now);
         self.bt_phase_tick(now);
@@ -2189,6 +2288,9 @@ impl Daemon {
         self.box_health_tick(now);
         self.log_tick(now);
         self.health_tick(now);
+        if let Some(r) = self.scan.tick(now) {
+            self.send(p::CH_MGMT, p::F_SOM | p::F_EOM, &r);
+        }
     }
 
     /// One line describing every queue depth, every drop counter and the last `CT_BOX_HEALTH`
@@ -2243,6 +2345,12 @@ impl Daemon {
         }
         self.last_health_log = Some(now);
         eprintln!("{}", self.health_line(now));
+        // The Wi-Fi holder's link beside it (ADDENDUM 8 (b)): what each way last carried, and the socket's own view.
+        if let Some(Via::Wifi(id)) = self.wifi.via {
+            if let Some(i) = self.wifi.link_index(id) {
+                eprintln!("[ocbmd] wifi: link {id} at uptime {} s: {}", uptime_text(), self.wifi.links[i].stats_line());
+            }
+        }
     }
 
     /// Report the box's own readiness to the host as `CT_BOX_HEALTH`, on change.
@@ -2893,6 +3001,11 @@ impl Daemon {
             self.send(p::CH_CTRL, mirror_flags(replay), &[p::CT_PROJ_MODE, now]);
             eprintln!("[ocbmd] projection mode -> host: {now}");
         }
+        // M2's attach signal (notes/carlink.md 9): right after the replay, the running mode once more, live.
+        if std::mem::take(&mut self.attach_live) && self.proj_mode.is_some_and(|m| m != p::PM_NONE) {
+            self.send(p::CH_CTRL, mirror_flags(false), &[p::CT_PROJ_MODE, now]);
+            eprintln!("[ocbmd] projection mode -> host: {now} (live: the attached host's session is running)");
+        }
     }
 
     /// Mirror the supervisor's `/tmp/phone_present` flag to the host as a session event on each
@@ -3157,6 +3270,55 @@ impl Daemon {
              carplayd reconnects them with fresh keys and a keyframe"
         );
         closed
+    }
+
+    /// One chunk of the metadata seam for the host. Wi-Fi mode: kept as it passes (meta.rs), and a replay that waited
+    /// for the record under way goes in at the record's end, between the chunk's two parts.
+    fn metadata_chunk(&mut self, fl: u8, b: &[u8]) {
+        let (mut fl, mut b) = (fl, b);
+        if self.wifi.on {
+            if let Some((cut, why)) = self.meta_keep.feed(b) {
+                if cut > 0 {
+                    self.send(p::CH_METADATA, fl, &b[..cut]);
+                    fl = p::F_SOM | p::F_EOM;
+                }
+                self.meta_replay(why);
+                b = &b[cut..];
+                let _ = self.meta_keep.feed(b);
+            }
+        }
+        if !b.is_empty() {
+            self.send(p::CH_METADATA, fl, b);
+        }
+    }
+
+    /// A host SUBSCRIBEd over a session already running, in Wi-Fi mode: hand it what the phone said on the metadata
+    /// seam before it came, after the SUBSCRIBE that armed its lanes. Now if the seam is between records; else at the
+    /// end of the one under way ([`Daemon::metadata_chunk`]), since the host reads the channel as one stream.
+    fn meta_attach(&mut self, why: &'static str) {
+        if !self.wifi.on {
+            return;
+        }
+        if self.meta_keep.at_boundary() {
+            self.meta_replay(why);
+        } else {
+            self.meta_keep.defer(why);
+            eprintln!("[ocbmd] session: {why}: the session's metadata goes at the end of the record under way");
+        }
+    }
+
+    /// The kept records on CH_METADATA, as the seam's own bytes.
+    fn meta_replay(&mut self, why: &str) {
+        let bytes = self.meta_keep.replay();
+        if bytes.is_empty() {
+            eprintln!("[ocbmd] session: {why}: no metadata of the session's kept to replay");
+            return;
+        }
+        for chunk in bytes.chunks(p::MAX_PAYLOAD) {
+            self.send(p::CH_METADATA, p::F_SOM | p::F_EOM, chunk);
+        }
+        let (n, kinds) = (bytes.len(), self.meta_keep.kinds());
+        eprintln!("[ocbmd] session: {why}: the session's metadata replayed ({n} B: {kinds})");
     }
 
     /// Forget the mic seam socket (`ensure_mic_seam` reconnects on the next tick) and, if the host was
@@ -3487,8 +3649,67 @@ impl Daemon {
                 };
                 self.mgmt_ack(verb, u8::from(!started));
             }
+            // The Wi-Fi link's set-up (wifi.rs), over whatever session the host has (a set-up link's comes through
+            // Daemon::setup_frame instead). With no Wi-Fi mode only USB's host gets here.
+            p::MGMT_WIFI_LINK => {
+                let came = if self.wifi.on { self.wifi.via } else { Some(Via::Usb) };
+                let ack = self.store_wifi_link(&pl[1..], came);
+                self.send(p::CH_MGMT, p::F_SOM | p::F_EOM, &ack);
+            }
+            // The networks the station hears (scan.rs): answered at once, or a LAST that reads the station by scan.tick.
+            // A FORCE is told whether the mic stream to the phone is open (a call, or Siri): CarPlay is not restarted then.
+            p::MGMT_WIFI_SCAN => {
+                if let Some(r) = self.scan.request(&pl[1..], Instant::now(), self.mic_uplink_on) {
+                    self.send(p::CH_MGMT, p::F_SOM | p::F_EOM, &r);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// MGMT_WIFI_LINK's body stored, its apply pending for after the ACK (wifi_tick); the ACK to send, status 0 when
+    /// stored. A v1 is the hotspot mode (or the key alone): its ACK is `[82][0E][00]`. A v2's (mode `ap`) carries the AP
+    /// the head unit joins, its name and passphrase, and is refused when the box cannot say them yet
+    /// (wifi::ap_network); a v2 that changes a mode-ap link's band goes on trial (wifi::next_conf). Anything malformed:
+    /// status 1, nothing stored, nothing changed. The log names what changed, never a key, a name, a hash or a password.
+    fn store_wifi_link(&mut self, body: &[u8], came: Option<Via>) -> Vec<u8> {
+        let mut ack = vec![p::MGMT_ACK, p::MGMT_WIFI_LINK, 1];
+        let net = wifi::parse_provision(body).and_then(|prov| match &prov {
+            wifi::Provision::Set(c) if c.ap.is_some() => wifi::ap_network(wifi::AP_ROOT).map(|n| (prov, Some(n))),
+            _ => Ok((prov, None)),
+        });
+        let stored = net.and_then(|(prov, n)| {
+            // A v2 over the link stored: a band changed while a mode-ap link exists goes on trial (wifi::next_conf).
+            let c = match &prov {
+                wifi::Provision::Set(c) => Some(match c.ap {
+                    Some(band) => wifi::next_conf(wifi::read_link_conf(wifi::LINK_FILE).as_ref(), c.key.clone(), band),
+                    None => c.clone(),
+                }),
+                wifi::Provision::Clear => None,
+            };
+            wifi::store(c.as_ref(), wifi::LINK_FILE).map(|()| (prov, n)).map_err(|e| {
+                eprintln!("[ocbmd] wifi: MGMT_WIFI_LINK could not be stored ({e})");
+                "not stored"
+            })
+        });
+        let (what, net) = match stored {
+            Err(why) => {
+                eprintln!("[ocbmd] wifi: refused a MGMT_WIFI_LINK ({why}); nothing changed");
+                return ack;
+            }
+            Ok((wifi::Provision::Clear, _)) => ("the link removed", None),
+            Ok((wifi::Provision::Set(c), n)) if c.ap.is_some() => ("a link key, mode ap", n),
+            Ok((wifi::Provision::Set(c), _)) if c.ssid.is_empty() => ("a link key, no hotspot", None),
+            Ok((wifi::Provision::Set(_), _)) => ("a link key and a hotspot", None),
+        };
+        eprintln!("[ocbmd] wifi: MGMT_WIFI_LINK stored ({what}, over {}); applied after the ACK", via_name(came));
+        self.wifi.pending = Some((Instant::now() + WIFI_APPLY_AFTER, came, self.wifi.conf.clone()));
+        ack[2] = 0;
+        for s in net.iter().flat_map(|(name, pass)| [name, pass]) {
+            ack.push(s.len() as u8);
+            ack.extend_from_slice(s.as_bytes());
+        }
+        ack
     }
 
     fn mgmt_ack(&mut self, verb: u8, status: u8) {
@@ -3545,7 +3766,8 @@ impl Daemon {
              \"transport\":\"{transport}\",\"host_present\":{host},\"phone_present\":{phone},\
              \"daemons\":{{\"ocbmd\":{d0},\"iap2d\":{d1},\"airplayd\":{d2},\"carplay_wireless\":{d3}}},\
              \"preload\":\"{preload}\",\"install\":\"{install}\",\"update\":\"{update}\",\"update_result\":\"{update_result}\",\
-             \"host_name\":\"{host_name}\",\"devices\":[{devs}]}}",
+             \"host_name\":\"{host_name}\",\"devices\":[{devs}],\"wifi_link\":{wifi_link}}}",
+            wifi_link = self.wifi.info(),
             install = install_mode(INSTALL_MODE_FILE),
             preload = preload_state(PRELOAD_OFF_FILE),
             update = update_state(UPDATE_PENDING, UPDATE_RESULT),
@@ -3626,6 +3848,8 @@ impl Daemon {
                     // Not a replacement, but a HELLO all the same while a session is live: the same host
                     // rebuilt its link and lost its A/V keys with it. The SUBSCRIBE that follows re-keys.
                     self.host_reattached = self.present && self.subscribed && !self.host_replaced;
+                    // A USB-only start stays one while this host is there, silent or not, until its CT_STOP.
+                    self.wifi.back = None;
                     // Optional host label after the nonce. Additive and length-tolerant in both
                     // directions: an older host sends nothing and is unchanged, and an older box
                     // ignores the extra bytes exactly as this one used to.
@@ -3673,9 +3897,11 @@ impl Daemon {
                     self.lo_capped = false;
                     self.av_backpressured = false;
                     self.seq = 0;
+                    // A metadata replay still waiting was the last host's: this host's SUBSCRIBE asks for its own.
+                    self.meta_keep.cancel();
                     let mut caps =
                         p::CAP_CONSOLE | p::CAP_FILE | p::CAP_PHONE_POLICY | p::CAP_PAIR_WINDOW
-                        | p::CAP_INSTALL | p::CAP_PHONE_SWITCH;
+                        | p::CAP_INSTALL | p::CAP_PHONE_SWITCH | p::CAP_WIFI_LINK | p::CAP_WIFI_SCAN;
                     if std::path::Path::new(UPDATE_SCRIPT).exists() {
                         caps |= p::CAP_UPDATE;
                     }
@@ -3698,6 +3924,8 @@ impl Daemon {
                         p::MODE_PROJECTION
                     };
                     self.send(p::CH_CTRL, p::F_SOM | p::F_EOM, &a);
+                    // A host has used this adapter: no set-up network on it from now on (setup.rs).
+                    setup::host_seen();
                 } else if pl.len() >= 2 && pl[0] == p::CT_MODE_SELECT && pl[1] == p::MODE_CONSOLE {
                     self.start_console();
                 } else if pl.len() >= 9 && pl[0] == p::CT_SETTIME {
@@ -3769,6 +3997,7 @@ impl Daemon {
                     self.subscribed = true;
                     self.last_hb = Some(Instant::now());
                     self.hb_unsub_nudged_at = None; // the unsubscribed-heartbeat nudge is spent
+                    self.wifi.back = None; // a host with no HELLO here holds a USB-only start as one with it does
                     // FRESH-SESSION A/V RESYNC (2026-09-03). CT_HELLO clears these already; a SUBSCRIBE
                     // that did NOT follow a HELLO (a host re-arming over an attach that is still up)
                     // would otherwise hand the receiver the PREVIOUS session's queued tail — a partial
@@ -3838,7 +4067,50 @@ impl Daemon {
                         "[ocbmd] session: SUBSCRIBE ({} B config, cfg_changed={cfg_changed} replaced={replaced} reattached={reattached})",
                         self.cfg.len()
                     );
-                    if replaced {
+                    // The hotspot mode's fallback (btd's link_fallback.rs): a host attaching while its flag stands,
+                    // over any transport, holds it: it does not lapse (Daemon::keeper_tick). A link stored: one stat.
+                    if self.wifi.conf.is_some() {
+                        if let Some(flag) = wifi::fallback_since(&self.wifi.keeper) {
+                            let now = Instant::now();
+                            let up = now.saturating_duration_since(self.wifi.started);
+                            if self.wifi.kw.hold(now, std::time::SystemTime::now(), up, flag) {
+                                eprintln!("[ocbmd] wifi: a host attached while btd's fallback stands: it stays");
+                            }
+                        }
+                    }
+                    // M2: a host attaching to the session this adapter started (or kept after its last host left), or
+                    // replacing the one attached. Its config is kept for the next power-up's session.
+                    let m2 = self.selfs.as_ref().map(|ss| (!ss.attached || replaced, ss.cfg.as_slice() != &pl[1..]));
+                    if self.wifi.conf.is_some() {
+                        keep_session_cfg(&pl[1..]);
+                    }
+                    if let Some((true, differs)) = m2 {
+                        if let Some(ss) = self.selfs.as_mut() {
+                            ss.attached = true;
+                            ss.left = None;
+                            wifi::set_parked(false);
+                            if differs {
+                                ss.cfg = pl[1..].to_vec();
+                            }
+                        }
+                        if differs {
+                            // Another config than the session runs with: the session starts again with the host's.
+                            eprintln!("[ocbmd] wifi: a host attaches with another config than the running session's: the session restarts with it");
+                            self.rearm_presence_silently();
+                        } else {
+                            // The session goes on: fresh A/V keys and a keyframe (the reattach path's re-key), and the
+                            // live CT_PROJ_MODE after the replay says it runs.
+                            eprintln!("[ocbmd] wifi: a host attaches to the running session (re-keying its A/V seams)");
+                            self.rekey_av = true;
+                            self.attach_live = true;
+                            self.meta_attach("a host attached to the running session");
+                        }
+                        self.send(
+                            p::CH_CTRL,
+                            p::F_SOM | p::F_EOM,
+                            &[p::CT_SESSION_EVENT, p::SEV_HOST_PRESENT],
+                        );
+                    } else if replaced {
                         // A REPLACEMENT host whose predecessor died without CT_STOP: presence never
                         // dropped, so it owes the teardown+re-arm CT_STOP would have done. carplayd
                         // re-establishes on the GONE->PRESENT edge. Silently, though — see
@@ -3858,6 +4130,16 @@ impl Daemon {
                         // keys are gone: hand them again (`rekey_av`). A config re-push has no HELLO and
                         // keeps its keys, so it is left alone.
                         self.rekey_av |= reattached;
+                        // Wi-Fi mode: the same host back over the running session (its link lost within the
+                        // heartbeat grace) is told at once that the session runs, by the live CT_PROJ_MODE after the
+                        // replay, as at an attach (notes/carlink.md 9): without it the 24 Nov bench's reconnect waited
+                        // out Carlink's 3 s hold, since ss.attached stays true across a lost link and so this is not
+                        // the attach branch above. A session the host started is the same to Carlink (its hold ends
+                        // the same way). And it is handed what the phone said meanwhile, which went to the sink.
+                        if reattached && self.wifi.on {
+                            self.attach_live = true;
+                            self.meta_attach("the same host re-attached");
+                        }
                         self.send(
                             p::CH_CTRL,
                             p::F_SOM | p::F_EOM,
@@ -3923,8 +4205,30 @@ impl Daemon {
                     // would sit unread in the gadget FIFO and be the FIRST frame the NEXT host reads —
                     // see `go_idle`'s contract. The supervisor's teardown rides the flag file, not the
                     // event, so it is unaffected.
-                    eprintln!("[ocbmd] session: STOP — host closed, ending the projection session");
-                    self.go_idle(false);
+                    if self.selfs.is_some() {
+                        // M2: the session is the adapter's: it goes on parked for SELF_HOLD for a host to attach.
+                        self.self_session_host_left("it sent CT_STOP", false);
+                    } else {
+                        eprintln!("[ocbmd] session: STOP — host closed, ending the projection session");
+                        self.go_idle(false);
+                    }
+                    // Wi-Fi mode: the host has left, so another may take the box at once (wifi.rs, one host at a time).
+                    if self.wifi.on {
+                        self.release_box("it sent CT_STOP");
+                    } else if self.wifi.conf.is_some() {
+                        // A USB-only start: back to Wi-Fi hosts once USB is quiet (Daemon::back_at), and with no
+                        // session without a host at that start: this host ended its own (Daemon::mark_back_after_stop).
+                        self.wifi.back = Some(Instant::now());
+                        self.wifi.back_stopped = true;
+                    }
+                    // The hotspot mode's fallback (btd's link_fallback.rs): a host that ends its session (Reset
+                    // connection, Close app, the display off) asks for the hotspot link again. Its flag goes and a
+                    // keeper starts; the AP follows the station from its next start, never in the middle of a session.
+                    // A lapse marker stays (wifi::lapsed_clear only at a new set-up): a Reset connection over the
+                    // hotspot link must not let btd give the link up again and strand that host once more.
+                    if wifi::fallback_clear(&self.wifi.keeper, "a host's CT_STOP") {
+                        wifi::keeper_ensure(self.wifi.keeper.clone());
+                    }
                 } else if pl.first() == Some(&p::CT_RADIO) {
                     // App-commanded mid-session radio kill switch (docs/carplay/04_CAPABILITIES_AND_CONFIG.md radio gating). Actuation
                     // rides the proven flag-file→supervisor pattern (see /tmp/wireless_restart): the
@@ -3990,6 +4294,851 @@ impl Daemon {
             p::CH_MGMT => self.handle_mgmt(pl), // box management (the app's "CCPA" tab)
             _ => {}
         }
+    }
+}
+
+/// A stored MGMT_WIFI_LINK is applied this long after its ACK was queued, so the ACK reaches the host over the session
+/// that asked before that session's link may close.
+const WIFI_APPLY_AFTER: Duration = Duration::from_millis(500);
+
+/// "USB", "Wi-Fi link 3", or "no transport", for the log.
+fn via_name(v: Option<Via>) -> String {
+    match v {
+        Some(Via::Usb) => "USB".to_string(),
+        Some(Via::Wifi(id)) => format!("Wi-Fi link {id}"),
+        None => "no transport".to_string(),
+    }
+}
+
+/// The Wi-Fi link's side of the daemon: who holds the box, and the set-up applied (wifi.rs). Reached only in Wi-Fi
+/// mode (`wifi.on`), save [`Daemon::wifi_tick`]'s apply of a link set up over USB.
+impl Daemon {
+    /// May a frame from `via` be handled? Its transport's host holds the box, or takes it now. USB ALWAYS: a host on
+    /// the cable takes the box with any frame, from a Wi-Fi holder too (physical presence beats radio; 2.7.1 took any
+    /// host on the cable; on a reader-only start only a frame [`Daemon::usb_frame`] found a host's comes here). Over
+    /// Wi-Fi only the HELLO, which is all a host sends until its HELLO_ACK, and only from a holder that has not spoken
+    /// within [`wifi::HOLD_SILENCE`] (whoever it is: the listener closes a new connection before its hello while the
+    /// holder is fresh, so no nonce of the holder's could move the box sooner).
+    fn admit(&mut self, via: Via, ch: u16, pl: &[u8], now: Instant) -> Admit {
+        if self.wifi.via == Some(via) {
+            // The listener's view of "busy" follows, at most once a second (a frame can come thousands of times a second).
+            if self.wifi.busy_published.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1)) {
+                self.wifi.publish_busy(Some(now));
+            }
+            self.wifi.last_host_frame = Some(now);
+            return Admit::Take;
+        }
+        if via != Via::Usb {
+            if wifi::hello_nonce(ch, pl).is_none() {
+                return Admit::Refuse("its first frame was no HELLO");
+            }
+            if self.wifi.holder_fresh(now) {
+                return Admit::Refuse("another host holds the box");
+            }
+        }
+        self.take_box(via, now);
+        Admit::Take
+    }
+
+    /// A frame from USB (the loop's): the set-up window and every set-up link end at once, in Wi-Fi mode USB takes the
+    /// box ([`Daemon::admit`]), and the frame is handled, as every USB frame was in 2.7.1. On a reader-only start
+    /// (usb_direct) only a USB host's frame does that ([`Daemon::usb_host_on_reader_only`]), and ocbmd restarts for
+    /// it; any other is set aside.
+    fn usb_frame(&mut self, ch: u16, flags: u8, pl: &[u8], now: Instant) {
+        if self.wifi.usb_direct && !self.usb_host_on_reader_only(ch, pl, now) {
+            return;
+        }
+        if self.setup.phase != setup::Phase::Over || self.wifi.links.iter().any(|l| l.setup) {
+            self.setup_end("a USB host spoke");
+        }
+        if self.wifi.on || self.wifi.usb_direct {
+            self.admit(Via::Usb, ch, pl, now); // on a reader-only start (usb_direct): ocbmd restarts for this host
+        }
+        self.handle(ch, flags, pl);
+    }
+
+    /// A reader-only start's USB frame (1 Dec 2026): is it a host's? Its HELLO is (a host sends it first and repeats
+    /// it until its HELLO_ACK), and so are frames with no HELLO that keep coming ([`wifi::usb_run`]): a host whose
+    /// session outlived an ocbmd relaunch beats on with no HELLO. Either is said in one line, and ocbmd restarts for
+    /// one USB-only start ([`Daemon::take_box`]). Any other frame is set aside, not handled and no host's: one left
+    /// over from before this start can come once its read is posted (on the 1 Dec bench a CT_STOP or a heartbeat sent
+    /// the adapter straight back to USB only, three times). The first a start sets aside is said, the rest counted.
+    fn usb_host_on_reader_only(&mut self, ch: u16, pl: &[u8], now: Instant) -> bool {
+        let aside = self.wifi.usb_aside; // set aside before this frame
+        let why = match wifi::hello_nonce(ch, pl) {
+            Some(nonce) => {
+                let into = now.saturating_duration_since(self.wifi.started).as_secs();
+                let before = match aside {
+                    0 => String::new(),
+                    1 => ", after 1 USB frame with no HELLO set aside".to_string(),
+                    n => format!(", after {n} USB frames with no HELLO set aside"),
+                };
+                format!("a USB host's HELLO (nonce={nonce:#010x}) {into} s into this start{before}")
+            }
+            None => {
+                let (run, live) = wifi::usb_run(self.wifi.usb_run, now);
+                self.wifi.usb_run = Some(run);
+                if !live {
+                    self.wifi.usb_aside += 1;
+                    if aside == 0 {
+                        let first = pl.first().map_or_else(|| "none".to_string(), |b| format!("{b:#04x}"));
+                        eprintln!(
+                            "[ocbmd] wifi: a USB frame that is no HELLO set aside on a reader-only start (ch {ch:#06x}, \
+                             first byte {first}, {} B); more are counted",
+                            pl.len()
+                        );
+                    }
+                    return false;
+                }
+                let (n, span) = (run.frames, run.last.saturating_duration_since(run.first).as_secs());
+                format!("USB frames that keep coming with no HELLO ({n} in {span} s, {aside} set aside): a live USB host")
+            }
+        };
+        eprintln!("[ocbmd] wifi: {why}; restarting for one USB-only start");
+        true
+    }
+
+    /// Give the box to `via`'s host: the loop's output becomes its transport's, the previous holder's Wi-Fi link (if
+    /// any) closes, and what was queued for the previous holder goes.
+    fn take_box(&mut self, via: Via, now: Instant) {
+        let old = self.wifi.via;
+        let out = match via {
+            Via::Usb if self.wifi.usb_direct => {
+                // This unit's driver serializes reads and writes: the Wi-Fi side's USB reader would keep the loop's
+                // writes out. One plain USB start serves this host, said by Daemon::usb_host_on_reader_only; the host's
+                // own HELLO retry, or its next heartbeat, carries on there.
+                wifi::set_usb_once();
+                if cfg!(test) {
+                    return; // the tests stop at the decision (USB_ONCE_FLAG written): the exit is the process's
+                }
+                clear_session_state_for_exit(INSTALL_MODE_FILE, start_install_finish);
+                std::process::exit(0);
+            }
+            Via::Usb => match self.wifi.usb_out.take() {
+                Some(f) => f,
+                None => return,
+            },
+            Via::Wifi(id) => {
+                let Some(i) = self.wifi.link_index(id) else { return };
+                self.wifi.links[i].admitted = true;
+                match self.wifi.links[i].to_host.take() {
+                    Some(f) => f,
+                    None => return,
+                }
+            }
+        };
+        let prev = std::mem::replace(&mut self.acc, out);
+        match old {
+            Some(Via::Usb) => self.wifi.usb_out = Some(prev),
+            Some(Via::Wifi(oid)) => {
+                drop(prev);
+                if let Some(i) = self.wifi.link_index(oid) {
+                    self.wifi.links[i].close();
+                }
+            }
+            None => {}
+        }
+        self.clear_output();
+        self.wifi.via = Some(via);
+        self.wifi.last_host_frame = Some(now);
+        self.wifi.publish_busy(Some(now));
+        let peer = match via {
+            Via::Wifi(id) => self.wifi.link_index(id).map(|i| format!(" from {}", wifi::peer_short(&self.wifi.links[i].peer))).unwrap_or_default(),
+            Via::Usb => String::new(),
+        };
+        eprintln!("[ocbmd] wifi: the host over {}{peer} holds the box (before: {})", via_name(Some(via)), via_name(old));
+    }
+
+    /// Nobody holds the box now: the loop's output goes to the sink, so nothing queues for a host that is not there.
+    fn release_box(&mut self, why: &str) {
+        let Some(old) = self.wifi.via.take() else { return };
+        self.wifi.publish_busy(None);
+        let prev = std::mem::replace(&mut self.acc, wifi::sink());
+        if old == Via::Usb {
+            self.wifi.usb_out = Some(prev);
+        }
+        self.clear_output();
+        self.meta_keep.cancel();
+        eprintln!("[ocbmd] wifi: the host over {} let the box go ({why})", via_name(Some(old)));
+    }
+
+    /// Every output queue emptied and no queue mid-frame: they were the previous holder's.
+    fn clear_output(&mut self) {
+        for q in [
+            &mut self.out_hi,
+            &mut self.out_audio,
+            &mut self.out_video,
+            &mut self.out_alt_video,
+            &mut self.out_tunnel,
+            &mut self.out_console,
+            &mut self.out_log,
+            &mut self.out_lo,
+        ] {
+            q.clear();
+        }
+        self.wire_owner = None;
+        self.lo_resync = false;
+    }
+
+    /// A Wi-Fi link's input ended: drop it, and if its host held the box, the box is free. The session itself goes on
+    /// as after a USB host stopped reading: the heartbeat grace decides, and the same host's next link re-attaches.
+    fn link_lost(&mut self, idx: usize) {
+        let l = self.wifi.links.remove(idx);
+        if self.wifi.via == Some(Via::Wifi(l.id)) {
+            self.release_box("its link ended");
+        }
+        if l.setup {
+            self.setup_session_over(l.id);
+        }
+    }
+
+    /// Set-up link `id` has ended, for whatever reason: the listener may take the next client, its code comes off the
+    /// adapter's Bluetooth, a session that showed one and set nothing up counts toward the abuse limit, and the set-up
+    /// network goes with the last session after the 10 minutes.
+    fn setup_session_over(&mut self, id: u64) {
+        self.setup.link_ended();
+        let showed = self.setup.code_for == Some(id);
+        self.setup.code_off();
+        if showed && !self.setup.linked && self.setup.up() {
+            self.setup.failed += 1;
+            if self.setup.failed >= setup::FAILED_LIMIT {
+                setup::closed_for_boot();
+                self.setup_end("the abuse limit; closed until the next power-up");
+                return;
+            }
+        }
+        if self.setup.phase == setup::Phase::Finishing {
+            self.setup_end("its last session is over");
+        }
+    }
+
+    /// One frame from Wi-Fi link `idx` (the loop's): a set-up link's to [`Daemon::setup_frame`], a host's through the
+    /// one-host gate ([`Daemon::admit`]). False: the link is to close.
+    fn link_frame(&mut self, idx: usize, ch: u16, flags: u8, pl: &[u8], now: Instant) -> bool {
+        let id = self.wifi.links[idx].id;
+        if self.wifi.links[idx].setup {
+            return self.setup_frame(idx, ch, pl);
+        }
+        match self.admit(Via::Wifi(id), ch, pl, now) {
+            Admit::Take => {
+                self.handle(ch, flags, pl);
+                true
+            }
+            Admit::Refuse(why) => {
+                eprintln!("[ocbmd] wifi: link {id} refused: {why}; closed");
+                false
+            }
+        }
+    }
+
+    /// A set-up link's frame (M3): CT_HELLO and MGMT_WIFI_LINK with a body, nothing else, each answered on that link
+    /// itself. A set-up link never holds the box and is never a host: the session's queues, sequence, host instance
+    /// and the install's records (`heard`, `answered`) stay as they were, and USB's frames go on being taken. Anything
+    /// else closes it (Carlink sends nothing else). False: the link is to close.
+    fn setup_frame(&mut self, idx: usize, ch: u16, pl: &[u8]) -> bool {
+        let id = self.wifi.links[idx].id;
+        let answer = match (ch, pl.first()) {
+            (p::CH_CTRL, Some(&p::CT_HELLO)) => {
+                let mut a = vec![p::CT_HELLO_ACK, p::VERSION];
+                a.extend_from_slice(&p::CAP_WIFI_LINK.to_le_bytes());
+                a.push(p::MODE_PROJECTION);
+                a
+            }
+            (p::CH_MGMT, Some(&p::MGMT_WIFI_LINK)) if pl.len() > 1 => {
+                let ack = self.store_wifi_link(&pl[1..], Some(Via::Wifi(id)));
+                self.setup.linked |= ack[2] == 0;
+                ack
+            }
+            _ => {
+                eprintln!("[ocbmd] setup: link {id} sent what a set-up session does not carry (ch {ch:#06x}); closed");
+                return false;
+            }
+        };
+        let l = &mut self.wifi.links[idx];
+        let mut f = Vec::with_capacity(p::HDR_LEN + answer.len());
+        p::frame_into(&mut f, ch, p::F_SOM | p::F_EOM, l.seq, &answer);
+        l.seq = l.seq.wrapping_add(1);
+        l.to_host.as_mut().is_some_and(|o| o.write_all(&f).is_ok())
+    }
+
+    /// A finished set-up exchange becomes a set-up link: one at a time, and only while the window is open (the
+    /// listener's own rule may lag a pass, and a set-up link must never outlive its window). Otherwise it is closed.
+    fn setup_link(&mut self, a: wifi::Authed) {
+        let id = a.id;
+        if !self.setup.active() || self.wifi.links.iter().any(|l| l.setup) {
+            eprintln!("[ocbmd] setup: link {id} closed: the window is over, or a set-up link is open already");
+            return;
+        }
+        match wifi::start_link(a) {
+            Ok(mut l) => {
+                l.setup = true;
+                self.wifi.links.push(l);
+            }
+            Err(e) => {
+                eprintln!("[ocbmd] setup: link {id} could not start ({e})");
+                self.setup.link_ended();
+            }
+        }
+    }
+
+    /// End the set-up window now (a USB host spoke, a host took the box, the set-up is done): the set-up network goes
+    /// and every set-up link closes, whatever the window's phase.
+    fn setup_end(&mut self, why: &str) {
+        if self.setup.up() {
+            eprintln!("[ocbmd] setup: {why}; the set-up network goes");
+        }
+        self.setup.code_off();
+        self.setup.close();
+        for l in self.wifi.links.iter().filter(|l| l.setup) {
+            l.close();
+        }
+    }
+
+    /// Each pass while the window waits or is open: its phase, and its links closed when it ends (a session in
+    /// progress at its 10 minutes finishes first: Phase::Finishing).
+    fn setup_tick(&mut self, now: Instant) {
+        let quiet = !self.heard && self.wifi.via.is_none() && !self.present;
+        let in_session = self.wifi.links.iter().any(|l| l.setup && !l.is_closed());
+        if let Some(line) = self.setup.tick(now, quiet, in_session) {
+            eprintln!("[ocbmd] setup: {line}");
+            if self.setup.phase == setup::Phase::Over {
+                self.setup_end("the window is over");
+            }
+        }
+    }
+
+    /// Each pass with a link, a set-up pending or a restart waiting: apply a stored MGMT_WIFI_LINK once due, close
+    /// links past their limits, and restart when a restart waits for an idle box.
+    fn wifi_tick(&mut self, now: Instant, direct_io: bool) {
+        if self.wifi.pending.as_ref().is_some_and(|(at, _, _)| now >= *at) {
+            let (_, came, before) = self.wifi.pending.take().expect("checked just above");
+            self.wifi_apply(came, before, now, direct_io);
+        }
+        // A set-up link has TO_LINK from its exchange's end, all told (the driver compares the set-up code before its
+        // MGMT_WIFI_LINK), whatever the window's state or the set-up network's; its first record within
+        // FIRST_RECORD_WITHIN, and once that record opened its code goes on the adapter's Bluetooth.
+        const _: () = assert!(setup::TO_LINK.as_secs() == 180 && setup::FIRST_RECORD_WITHIN.as_secs() == 6, "the lines below");
+        let mut opened = None;
+        for l in self.wifi.links.iter().filter(|l| l.setup && !l.is_closed()) {
+            let age = now.saturating_duration_since(l.since);
+            let why = if age >= setup::TO_LINK {
+                "past its 180 s"
+            } else if l.opened() {
+                if self.setup.code_for != Some(l.id) && self.setup.up() {
+                    opened = Some(l.id);
+                }
+                continue;
+            } else if age >= setup::FIRST_RECORD_WITHIN {
+                "no record in 6 s"
+            } else {
+                continue;
+            };
+            eprintln!("[ocbmd] setup: link {}: {why}; closed", l.id);
+            l.close();
+        }
+        if let Some(id) = opened {
+            self.setup.code_on(id);
+        }
+        for l in self.wifi.links.iter().filter(|l| !l.setup && !l.admitted && now.duration_since(l.since) >= wifi::HELLO_WITHIN) {
+            eprintln!("[ocbmd] wifi: link {} sent no HELLO in {} s; closed", l.id, wifi::HELLO_WITHIN.as_secs());
+            l.close();
+        }
+        // A band change on trial whose time is up with no Wi-Fi host on the new band: back to the band before. Never with
+        // a set-up still to apply (the file holds a newer one).
+        if self.wifi.on && self.wifi.pending.is_none() && self.wifi.trial.is_some_and(|t| now.saturating_duration_since(t) >= wifi::BAND_TRIAL) {
+            self.band_back(now);
+        }
+        // Mode `ap`: the AP is the head unit's network (wifi::ApKeep).
+        if let Some(band) = self.wifi.conf.as_ref().and_then(|c| c.ap).filter(|_| self.wifi.on) {
+            if let Some(verb) = self.wifi.apk.tick(now, band, setup::ap_up()) {
+                setup::hal(verb);
+            }
+        }
+        let quiet = self.last_frame.is_none_or(|t| now.saturating_duration_since(t) >= wifi::HOLD_SILENCE);
+        if self.wifi.restart_when_idle && self.wifi.via.is_none() && !self.present && self.rearm_deadline.is_none() && quiet {
+            eprintln!("[ocbmd] wifi: restarting now that no host holds the box (the transports start afresh)");
+            self.mark_back_after_stop(); // a link set up over USB: this exit comes first after its host's CT_STOP
+            if cfg!(test) {
+                return; // the tests stop at the decision: the exit is the process's
+            }
+            clear_session_state_for_exit(INSTALL_MODE_FILE, start_install_finish);
+            std::process::exit(0);
+        }
+        // A USB-only start whose USB host has left and USB is quiet: Wi-Fi hosts again, from ocbmd's next start.
+        let at = self.back_at();
+        if let Some(t) = at.filter(|t| now >= *t) {
+            let quiet = now.saturating_duration_since(t) + wifi::HOLD_SILENCE;
+            eprintln!("[ocbmd] wifi: USB host quiet for {} s: back to Wi-Fi hosts", quiet.as_secs());
+            self.mark_back_after_stop();
+            self.wifi.back = None;
+            if cfg!(test) {
+                return; // the tests stop at the decision: the exit is the process's
+            }
+            clear_session_state_for_exit(INSTALL_MODE_FILE, start_install_finish);
+            std::process::exit(0);
+        }
+        // Where the driver keeps a read of the device until the host writes, the loop may sleep in that read past `at`:
+        // an alarm a second after it ends the read (EINTR), and this tick runs. Set again when a frame moves `at`, and
+        // cancelled once a host's HELLO or session comes, so it never lands in a session's reads.
+        if at != self.wifi.wake {
+            self.wifi.wake = at;
+            if !cfg!(test) {
+                quiet_alarm(at.map_or(0, |t| t.saturating_duration_since(now).as_secs() as u32 + 1));
+            }
+        }
+    }
+
+    /// A USB-only start with a link stored (wifi::Side::back: from the start until a host's HELLO or SUBSCRIBE, and
+    /// from that host's CT_STOP): when it goes back to Wi-Fi hosts, wifi::HOLD_SILENCE after the later of that moment
+    /// and USB's last frame. None while a host's session is up (presence, or its re-arm pending), in Wi-Fi mode, or
+    /// with no link.
+    fn back_at(&self) -> Option<Instant> {
+        let since = self.wifi.back.filter(|_| !self.wifi.on && self.wifi.conf.is_some())?;
+        if self.present || self.rearm_deadline.is_some() {
+            return None;
+        }
+        Some(self.last_frame.map_or(since, |t| t.max(since)) + wifi::HOLD_SILENCE)
+    }
+
+    /// Just before an exit for the start that takes Wi-Fi hosts again (30 Nov 2026, the owner's decision): when this
+    /// start's USB host ended its session with CT_STOP and has not come back (wifi::Side::back_stopped: the display
+    /// off, Close app, Reset connection), that start begins no session without a host (wifi::BACK_AFTER_STOP_FLAG,
+    /// [`Daemon::self_session_at_start`]). A USB host that never spoke in this start, or one whose heartbeat stopped,
+    /// ended nothing: the next start's own session runs as at power-up.
+    fn mark_back_after_stop(&self) {
+        if self.wifi.back.is_some() && self.wifi.back_stopped {
+            wifi::set_back_after_stop();
+        }
+    }
+
+    /// The hotspot mode's keeper watch (wifi::KeeperWatch), each pass and in every start of ocbmd: an Instant's compare
+    /// until a look is due; then the keeper's lock read, no fork, and with none running (or one stopping) one started on
+    /// a thread. Never with a set-up still to apply (its restart comes).
+    fn keeper_tick(&mut self, now: Instant) {
+        let hotspot = self.wifi.pending.is_none() && self.wifi.conf.as_ref().is_some_and(|c| c.ap.is_none() && !c.ssid.is_empty());
+        if !self.wifi.kw.due(now, hotspot) {
+            return;
+        }
+        // btd's fallback (its link_fallback.rs): the hotspot link given up for this boot. No keeper is started until a
+        // host's CT_STOP or a new link set-up removes the flag; one still running stops itself at its next pass. With
+        // no host attached in wifi::LAPSE from the flag's time it lapses: ended here as a CT_STOP ends it (3 Dec 2026).
+        if let Some(flag) = wifi::fallback_since(&self.wifi.keeper) {
+            if self.wifi.kw.parked_at(now) {
+                eprintln!(
+                    "[ocbmd] wifi: the hotspot link is given up for this boot (btd's fallback: a phone did not join the AP \
+                     on the link's channel): no station keeper until a host's CT_STOP or a new link set-up, or {} s \
+                     with no host attached",
+                    wifi::LAPSE.as_secs()
+                );
+            }
+            let (wall, up) = (std::time::SystemTime::now(), now.saturating_duration_since(self.wifi.started));
+            // A host subscribed over USB holds it (the bridge's case). A Wi-Fi host subscribed from before the flag is
+            // the one whose link the fallback cut (its subscription lingers until the heartbeat watchdog ends it):
+            // only a CT_SUBSCRIBE while the flag stands holds it for Wi-Fi (the CT_SUBSCRIBE handler).
+            let usb_host = self.subscribed && (!self.wifi.on || self.wifi.via == Some(Via::Usb));
+            if usb_host && self.wifi.kw.hold(now, wall, up, flag) {
+                eprintln!("[ocbmd] wifi: a host is subscribed over USB while btd's fallback stands: it stays");
+            }
+            if self.wifi.kw.lapse_due(now, wall, up, flag) {
+                self.fallback_lapse();
+            }
+            return;
+        }
+        self.wifi.kw.parked = false;
+        let running = matches!(wifi::keeper_at(&self.wifi.keeper), wifi::Keeper::Running(_));
+        if !running && !std::path::Path::new(&self.wifi.keeper.script).exists() {
+            eprintln!("[ocbmd] wifi: no {}: no station keeper on this adapter", self.wifi.keeper.script);
+            self.wifi.kw.off = true;
+            return;
+        }
+        self.wifi.kw.seen(now, running);
+        if !running {
+            wifi::keeper_ensure(self.wifi.keeper.clone());
+        }
+    }
+
+    /// btd's fallback stood wifi::LAPSE from its flag's time with no host attached (wifi::KeeperWatch::lapse_due): a
+    /// Carlink with no USB bridge reaches the adapter only over the hotspot link the fallback cut, and could never send
+    /// the CT_STOP that ends it. Ended here as a host's CT_STOP ends it (the flag removed, a keeper started: the
+    /// station goes back to the hotspot), its lapse marked first, so btd gives the link up no more this boot. With no
+    /// marker written the fallback stays, as before.
+    fn fallback_lapse(&mut self) {
+        if let Err(e) = wifi::lapsed_mark(&self.wifi.keeper) {
+            eprintln!(
+                "[ocbmd] wifi: btd's fallback stood {} s with no host attached, but its lapse could not be marked \
+                 ({e}): the fallback stays",
+                wifi::LAPSE.as_secs()
+            );
+            return;
+        }
+        let why = format!(
+            "no host attached in the {} s since btd gave the link up: it lapses, and btd gives the link up no more \
+             this boot",
+            wifi::LAPSE.as_secs()
+        );
+        if wifi::fallback_clear(&self.wifi.keeper, &why) {
+            wifi::keeper_ensure(self.wifi.keeper.clone());
+        }
+    }
+
+    /// Apply the link as stored: start or stop taking Wi-Fi hosts, hand the listener a new key, restart the station
+    /// keeper for a new hotspot; and when the request came over a Wi-Fi link that the change cuts (a new key, a new
+    /// hotspot, a new mode or band, the link removed), close that link: its host reconnects. Mode `ap` (v2): the
+    /// listener takes the AP's address, and a new mode or band restarts the AP on the band at once (wifi::ApKeep). A
+    /// band change on trial starts its wifi::BAND_TRIAL now (a band that moved again starts it afresh); the band before
+    /// asked again, the hotspot mode set up, or the link removed, ends it.
+    fn wifi_apply(&mut self, came: Option<Via>, before: Option<wifi::LinkConf>, now: Instant, direct_io: bool) {
+        // A new link set-up asks for the link again: btd's fallback for this boot is over (as at a host's CT_STOP), and
+        // one that lapsed this boot no longer keeps btd from giving the link up again (the driver changed something).
+        let unparked = wifi::fallback_clear(&self.wifi.keeper, "a new link set-up");
+        wifi::lapsed_clear(&self.wifi.keeper, "a new link set-up");
+        let mut keeper_restarted = false;
+        let conf = wifi::read_link_conf(wifi::LINK_FILE);
+        let key_changed = before.as_ref().map(|c| &c.key) != conf.as_ref().map(|c| &c.key);
+        let hotspot_changed = before.as_ref().map(|c| (&c.ssid, &c.psk)) != conf.as_ref().map(|c| (&c.ssid, &c.psk));
+        let (was_ap, ap) = (before.as_ref().and_then(|c| c.ap), conf.as_ref().and_then(|c| c.ap));
+        // The mode or mode ap's band (a band change is one too: the AP restarts on it).
+        let moved = was_ap != ap;
+        let had_hotspot = before.as_ref().is_some_and(|c| !c.ssid.is_empty());
+        self.wifi.conf = conf.clone();
+        if let Some(s) = self.wifi.shared.as_ref() {
+            s.ap.store(ap.is_some(), std::sync::atomic::Ordering::Release);
+        }
+        self.wifi.apk.restart = ap.is_some() && (self.wifi.apk.restart || moved); // one still due stays due
+        // Out of mode `ap` (the hotspot mode, or the link removed) with no host's session up: the AP goes as after a
+        // session (the seam no longer keeps it); with one up, at that session's end.
+        if was_ap.is_some() && ap.is_none() && !self.present {
+            setup::hal("wifi_ap_off");
+        }
+        match &conf {
+            None => {
+                if self.wifi.on {
+                    if matches!(self.wifi.via, Some(Via::Wifi(_))) {
+                        self.release_box("the link was removed");
+                    }
+                    self.wifi.stop();
+                    if self.wifi.via.is_none() {
+                        // USB's output back as the loop's, for good: 2.7.1's daemon.
+                        if let Some(u) = self.wifi.usb_out.take() {
+                            self.acc = u;
+                        }
+                    }
+                    if self.wifi.usb_direct {
+                        self.wifi.restart_when_idle = true;
+                    }
+                }
+                let _ = std::fs::remove_file(SESSION_CFG_FILE);
+                eprintln!("[ocbmd] wifi: the link is removed: USB only from now on");
+            }
+            Some(c) => {
+                if self.wifi.on {
+                    if key_changed {
+                        if let Some(s) = self.wifi.shared.as_ref() {
+                            s.set_key(Some(c.key.clone()));
+                        }
+                        eprintln!("[ocbmd] wifi: the listener takes the new link key from now on");
+                    }
+                } else if direct_io && came == Some(Via::Usb) {
+                    // This driver serializes reads and writes, and this USB host's session runs on the loop's own
+                    // reads of it: a Wi-Fi host would stall whenever the USB host is silent, the loop asleep in
+                    // acc_read (the review of 24 Nov, G). The listener starts with ocbmd's next start instead, once
+                    // this host has gone quiet.
+                    self.wifi.restart_when_idle = true;
+                    eprintln!("[ocbmd] wifi: set up over USB on a driver that serializes reads and writes: Wi-Fi hosts from the next start, once this USB host is quiet");
+                } else {
+                    match self.wifi.start(c) {
+                        Ok(()) if came != Some(Via::Usb) => {
+                            // Set up over the set-up network (M3): its link closes below. Nobody holds the box: the
+                            // output goes to the sink and USB's waits aside, as at a Wi-Fi-mode start (on a reader-only
+                            // start, usb_direct, there is none: a USB host restarts ocbmd).
+                            if !self.wifi.usb_direct {
+                                self.wifi.usb_out = Some(std::mem::replace(&mut self.acc, wifi::sink()));
+                            }
+                            eprintln!("[ocbmd] wifi: set up over the set-up network: taking Wi-Fi hosts from now on");
+                        }
+                        Ok(()) => {
+                            // Set up over USB: that host holds the box, its session carries on beside the listener.
+                            self.wifi.via = Some(Via::Usb);
+                            self.wifi.last_host_frame = Some(now);
+                            eprintln!("[ocbmd] wifi: taking Wi-Fi hosts from now on, beside this USB session");
+                        }
+                        Err(e) => eprintln!("[ocbmd] wifi: the listener could not start ({e}); USB only"),
+                    }
+                }
+                // A keeper for a hotspot that came, changed or went (mode `ap` has none: it stops one there was). The
+                // restart starts one for the link as stored when it runs, so set-ups in quick succession end on the last.
+                if hotspot_changed && (had_hotspot || !c.ssid.is_empty()) {
+                    wifi::keeper_restart(self.wifi.keeper.clone());
+                    keeper_restarted = true;
+                }
+            }
+        }
+        if conf.is_none() && had_hotspot {
+            wifi::keeper_restart(self.wifi.keeper.clone());
+            keeper_restarted = true;
+        }
+        // The same hotspot set up again after btd's fallback: no restart above, so a keeper for it now (none for no
+        // hotspot or mode ap: keeper_ensure looks at the link as stored).
+        if unparked && !keeper_restarted {
+            wifi::keeper_ensure(self.wifi.keeper.clone());
+        }
+        // The band's trial, where this start takes Wi-Fi hosts (a USB-only start on a serializing driver takes none: its
+        // next start gives the trial its whole time, wifi::Side::resume_trial).
+        self.wifi.trial = match conf.as_ref().and_then(|c| c.ap.zip(c.band_prev)) {
+            Some((b, prev)) if self.wifi.on && (moved || self.wifi.trial.is_none()) => {
+                eprintln!(
+                    "[ocbmd] wifi: mode ap: the band moved to {} GHz: on trial, back to {} GHz in {} s unless a Wi-Fi host \
+                     links on {} GHz",
+                    b.name(),
+                    prev.name(),
+                    wifi::BAND_TRIAL.as_secs(),
+                    b.name()
+                );
+                Some(now)
+            }
+            Some(_) if self.wifi.on => self.wifi.trial,
+            Some((b, _)) => {
+                if moved {
+                    eprintln!("[ocbmd] wifi: mode ap: the band moved to {} GHz: on trial from ocbmd's next start (this one takes no Wi-Fi host)", b.name());
+                }
+                None
+            }
+            None => {
+                if self.wifi.trial.is_some() {
+                    let why = match conf.as_ref() {
+                        None => "the link removed",
+                        Some(c) if c.ap.is_none() => "the hotspot mode set up",
+                        Some(_) => "the band before asked again",
+                    };
+                    eprintln!("[ocbmd] wifi: mode ap: the band's trial ends ({why})");
+                }
+                None
+            }
+        };
+        // M3: one set-up a window: it ends now, its link with it.
+        if std::mem::take(&mut self.setup.linked) {
+            self.setup_end("done");
+        }
+        if let Some(Via::Wifi(id)) = came {
+            if conf.is_none() || key_changed || hotspot_changed || moved {
+                if let Some(i) = self.wifi.link_index(id) {
+                    eprintln!("[ocbmd] wifi: link {id} closed after its own set-up changed it; its host reconnects");
+                    self.wifi.links[i].close();
+                }
+            }
+        }
+    }
+
+    /// The link as this process holds it, when the file still holds the same (a stick's OCBM_WIFI_RESET, say, removes it
+    /// under ocbmd): what the trial may rewrite. None otherwise, said.
+    fn link_unchanged(&self, what: &str) -> Option<wifi::LinkConf> {
+        let c = self.wifi.conf.clone()?;
+        if wifi::read_link_conf(wifi::LINK_FILE).as_ref() != Some(&c) {
+            eprintln!("[ocbmd] wifi: mode ap: {what}: the link file changed under this start; left as it is");
+            return None;
+        }
+        Some(c)
+    }
+
+    /// The band's trial is up (wifi::BAND_TRIAL) with no Wi-Fi host on the new band: back to the band before, on flash
+    /// first, one line said; the AP moves to it by wifi::ApKeep's rule for an AP of another band, once no phone's CarPlay
+    /// session uses it (`back`), so a phone projecting over USB, or the adapter's own session, is not cut for it. A file
+    /// that could not be written is tried again after another trial's time.
+    fn band_back(&mut self, now: Instant) {
+        self.wifi.trial = None;
+        let Some(c) = self.link_unchanged("the band's trial is up") else { return };
+        let Some((band, prev)) = c.ap.zip(c.band_prev) else { return };
+        let back = wifi::LinkConf::on_ap(c.key.clone(), prev, None);
+        match wifi::store(Some(&back), wifi::LINK_FILE) {
+            Ok(()) => {
+                eprintln!(
+                    "[ocbmd] wifi: mode ap: no Wi-Fi host linked on {} GHz within {} s of the band's change: back to {} GHz \
+                     (the AP moves once no phone's CarPlay session uses it)",
+                    band.name(),
+                    wifi::BAND_TRIAL.as_secs(),
+                    prev.name()
+                );
+                self.wifi.conf = Some(back);
+                self.wifi.apk.back = true;
+            }
+            Err(e) => {
+                eprintln!("[ocbmd] wifi: mode ap: back to {} GHz not stored ({e}); tried again in {} s", prev.name(), wifi::BAND_TRIAL.as_secs());
+                self.wifi.trial = Some(now);
+            }
+        }
+    }
+
+    /// A Wi-Fi host completed the OCBW handshake (the loop's, for each link the listener hands over): a band change on
+    /// trial is kept when the AP runs the new band (wifi::ap_runs: a handshake on the band before, the AP not moved yet,
+    /// keeps nothing), the band before forgotten, said once. Never with a set-up still to apply.
+    fn wifi_band_heard(&mut self) {
+        let on_trial = |c: &wifi::LinkConf| c.ap.filter(|_| c.band_prev.is_some()).is_some_and(wifi::ap_runs);
+        if self.wifi.pending.is_some() || !self.wifi.conf.as_ref().is_some_and(on_trial) {
+            return;
+        }
+        let Some(c) = self.link_unchanged("a Wi-Fi host linked") else { return };
+        let kept = wifi::LinkConf { band_prev: None, ..c.clone() };
+        if let Err(e) = wifi::store(Some(&kept), wifi::LINK_FILE) {
+            eprintln!("[ocbmd] wifi: mode ap: the kept band not stored ({e}); kept for this start");
+        }
+        eprintln!(
+            "[ocbmd] wifi: mode ap: a Wi-Fi host linked on {} GHz: the band is kept ({} GHz forgotten)",
+            kept.ap.map_or("?", wifi::Band::name),
+            c.band_prev.map_or("?", wifi::Band::name)
+        );
+        self.wifi.conf = Some(kept);
+        self.wifi.trial = None;
+    }
+}
+
+/// Keep `cfg` as the next self-started session's config, on flash only when it changed.
+fn keep_session_cfg(cfg: &[u8]) {
+    if cfg.is_empty() || std::fs::read(SESSION_CFG_FILE).is_ok_and(|kept| kept == cfg) {
+        return;
+    }
+    let tmp = format!("{SESSION_CFG_FILE}.tmp");
+    if std::fs::write(&tmp, cfg).and_then(|_| std::fs::rename(&tmp, SESSION_CFG_FILE)).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("[ocbmd] wifi: could not keep the session config for the next start");
+    }
+}
+
+/// M2: whether this start may begin a session with no host (the link set up, no switch off, none ended this boot).
+fn self_start_wanted() -> bool {
+    if std::path::Path::new(SELF_OVER_FILE).exists() {
+        return false;
+    }
+    if std::path::Path::new(SELF_OFF_FILE).exists() {
+        eprintln!("[ocbmd] wifi: no session without a host ({SELF_OFF_FILE}): the adapter waits for a host");
+        return false;
+    }
+    if let Some((_, f)) = box_common::bench_switch("wifi_selfstart_off") {
+        eprintln!("[ocbmd] [bench] wifi: no session without a host ({f})");
+        return false;
+    }
+    true
+}
+
+/// M2, the session this adapter starts by itself (Wi-Fi mode).
+impl Daemon {
+    /// At ocbmd's start in Wi-Fi mode: the session with no host starts now ([`Daemon::self_session_start`]), save at the
+    /// start a USB-only start went back to Wi-Fi hosts with after its USB host's CT_STOP (`after_stop`,
+    /// wifi::BACK_AFTER_STOP_FLAG; the owner's decision of 30 Nov 2026). That host ended its session (the display off,
+    /// Close app, Reset connection), so no phone is paged into CarPlay with nobody watching for up to SELF_FIRST_WAIT:
+    /// Bluetooth stays as between sessions, and a host's SUBSCRIBE starts that host's session, as with M2 switched off.
+    /// The boot's M2 is not spent (no SELF_OVER_FILE): a later start's runs as before.
+    fn self_session_at_start(&mut self, after_stop: bool, now: Instant) {
+        if !self.wifi.on {
+            return;
+        }
+        if after_stop {
+            eprintln!(
+                "[ocbmd] wifi: back to Wi-Fi hosts after the USB host's CT_STOP: no session without a host this start \
+                 (no phone paged); the adapter waits for a host"
+            );
+        } else if self_start_wanted() {
+            self.self_session_start(now);
+        }
+    }
+
+    /// Start the CarPlay session with no host: the kept config landed for carplayd and the supervisor, and presence
+    /// raised as a host's SUBSCRIBE raises it, so the supervisor's own session start runs (Bluetooth, the bonded phones
+    /// paged, the AP, carplayd). The connect timeline's origin is this moment.
+    fn self_session_start(&mut self, now: Instant) {
+        let cfg = std::fs::read(SESSION_CFG_FILE).unwrap_or_default();
+        if cfg_wireless_off(&cfg) {
+            eprintln!("[ocbmd] wifi: the kept config says wireless: false; no session without a host");
+            return;
+        }
+        self.cfg = cfg.clone();
+        if cfg.is_empty() {
+            clear_cfg_file();
+        } else {
+            write_cfg_file(&self.cfg);
+        }
+        eprintln!(
+            "[ocbmd] wifi: starting the CarPlay session with no host (Bluetooth up, the bonded phones paged, the video parked until a host attaches; {} B config kept)",
+            cfg.len()
+        );
+        self.selfs = Some(SelfSession { started: now, cfg, attached: false, left: None, moved: false, looked: None });
+        wifi::set_parked(true);
+        self.set_present(true);
+    }
+
+    /// The attached host left a self-started session: the session goes on, parked, and the host's own state goes (as
+    /// `go_idle` drops it): its subscription, its latches, its radio inhibit, its mic and input seams, its log stream.
+    fn self_session_host_left(&mut self, why: &str, notify_host: bool) {
+        if notify_host {
+            self.send(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_SESSION_EVENT, p::SEV_HOST_GONE]);
+        }
+        self.subscribed = false;
+        self.host_replaced = false;
+        self.host_reattached = false;
+        self.rekey_av = false;
+        self.attach_live = false;
+        let _ = std::fs::remove_file(RADIO_OFF_FLAG);
+        self.mic_sock = None;
+        self.mic_rx.clear();
+        self.mic_uplink_on = false;
+        self.input_sock = None;
+        self.log_reset();
+        if let Some(ss) = self.selfs.as_mut() {
+            ss.attached = false;
+            ss.left = Some(Instant::now());
+            wifi::set_parked(true);
+        }
+        eprintln!(
+            "[ocbmd] wifi: the host left ({why}); the CarPlay session goes on, parked, {} s for a host to attach",
+            SELF_HOLD.as_secs()
+        );
+    }
+
+    /// End a self-started session no host came to in time: presence drops (the supervisor's complete teardown lets the
+    /// phone go), and none starts again this boot; a host's arrival is then today's session start.
+    ///
+    /// ADDENDUM 9 (the hotspot mode): one radio, so while the AP runs on one channel and the hotspot is on another the
+    /// station never joins and no Wi-Fi host can reach the adapter. When the keeper says two looks in a row heard the
+    /// hotspot on a channel an AP may use and the AP is elsewhere (`elsewhere=`), a session with no host attached starts
+    /// again, once: presence dips (the supervisor's re-arm, as for a host with another config), the AP goes down, and
+    /// its next start takes the hotspot's channel (radio_ap_up.sh). The phone leaves CarPlay and comes back, about a
+    /// cold start; nobody watches a parked session. A session a host is attached to is never moved (ADDENDUM 6). Mode
+    /// `ap` has no keeper, so no such word.
+    fn self_session_tick(&mut self, now: Instant) {
+        let Some(ss) = self.selfs.as_mut() else { return };
+        if ss.attached {
+            return;
+        }
+        if !ss.moved && ss.looked.is_none_or(|t| now.duration_since(t) >= SELF_MOVE_LOOK) {
+            ss.looked = Some(now);
+            let now_s = box_common::timeline::now_ms().unwrap_or(0) / 1000;
+            let text = std::fs::read_to_string(wifi::STA_STATE).unwrap_or_default();
+            if let Some(ch) = wifi::elsewhere(&text, now_s, SELF_MOVE_FRESH) {
+                (ss.moved, ss.started, ss.left) = (true, now, None);
+                let ap = wifi::ap_channel(&wifi::ap_conf_text(wifi::AP_SESSION_CONF, wifi::HOSTAPD_CONF));
+                eprintln!(
+                    "[ocbmd] wifi: the hotspot is heard on channel {ch}, the AP runs on {ap}: no Wi-Fi host can \
+                     reach the adapter; the session with no host starts again on {ch} (once)"
+                );
+                self.rearm_presence_silently();
+                return;
+            }
+        }
+        let Some(ss) = self.selfs.as_ref() else { return };
+        let (since, wait, why) = match ss.left {
+            Some(t) => (t, SELF_HOLD, "no host came back"),
+            None => (ss.started, SELF_FIRST_WAIT, "no host attached"),
+        };
+        if now.duration_since(since) < wait {
+            return;
+        }
+        eprintln!(
+            "[ocbmd] wifi: ending the CarPlay session this adapter started: {why} in {} s; the adapter waits for a host",
+            wait.as_secs()
+        );
+        self.selfs = None;
+        wifi::set_parked(false);
+        let _ = std::fs::write(SELF_OVER_FILE, b"1\n");
+        self.go_idle(false);
     }
 }
 
@@ -4143,6 +5292,144 @@ fn start_acc_relay(dev: File) -> std::io::Result<(AccRelay, std::sync::Arc<Write
             eprintln!("[ocbmd] accessory writer stopped: {why}");
         })?;
     Ok((AccRelay { from_host, to_host }, watch))
+}
+
+/// Read the accessory on a thread of its own and never write it: the Wi-Fi link's way with a driver that serializes
+/// reads and writes ([`AccIo::Direct`]), whose parked reader would keep any writer out. The loop then serves Wi-Fi
+/// hosts; a USB host's HELLO, or its frames that keep coming, restart ocbmd for one plain USB start
+/// (`Daemon::usb_host_on_reader_only`), and any other USB frame is set aside.
+///
+/// That thread is USB's only ear on such a start, and its read is issued afresh ([`usb_listen`]): every [`USB_REARM`]
+/// the loop ends it ([`usb_rearm`]), and the device is opened again; after a read that failed, a second later. One read
+/// parked from ocbmd's start was never completed after Wi-Fi hosts (ADDENDUM 7 of the Wi-Fi link plan, 24 Nov); 2.7.1's
+/// single loop got a fresh one at each exit for respawn and each restart the supervisor made of an idle ocbmd.
+fn start_acc_reader(
+    dev: File,
+    open: impl FnMut() -> std::io::Result<File> + Send + 'static,
+) -> std::io::Result<(File, std::thread::JoinHandle<()>)> {
+    let (from_host, host_bytes) = cloexec_pipe()?;
+    set_nonblocking(&from_host);
+    rearm_signal_install();
+    let h = std::thread::Builder::new()
+        .name("acc-read".into())
+        .stack_size(RELAY_STACK)
+        .spawn(move || {
+            let why = usb_listen(dev, host_bytes, open);
+            eprintln!("[ocbmd] accessory reader stopped: {why}");
+        })?;
+    Ok((from_host, h))
+}
+
+/// How often the loop issues the reader-only start's USB read afresh ([`usb_rearm`]): well inside the 20 s Carlink
+/// sends HELLOs for (500 ms apart for 15 s), so a read the driver will not complete is replaced while a host asks.
+const USB_REARM: Duration = Duration::from_secs(10);
+/// The re-arm's signal. Nothing in or around ocbmd sends it; its handler does nothing and is installed without
+/// SA_RESTART, so a read it lands in returns EINTR. SIGALRM gets the same handler: a USB-only start's [`quiet_alarm`].
+const REARM_SIGNAL: libc::c_int = libc::SIGUSR2;
+
+extern "C" fn rearm_noop(_: libc::c_int) {}
+
+fn rearm_signal_install() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: a zeroed sigaction with a handler that does nothing; no flags, an empty mask.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = rearm_noop as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut sa.sa_mask);
+            for sig in [REARM_SIGNAL, libc::SIGALRM] {
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
+        }
+    });
+}
+
+/// A USB-only start's wake (Daemon::wifi_tick): SIGALRM `secs` from now, 0 none. The loop's own read of the device
+/// waits for the host on a driver like the dev adapter's (docs/carplay/00_ARCHITECTURE.md); the signal ends it, as the
+/// re-arm ends the reader-only start's. Set only while USB's host is away, so it never lands in a session's reads.
+fn quiet_alarm(secs: u32) {
+    rearm_signal_install();
+    // SAFETY: alarm(2) takes a count; the handler above is installed first (SIGALRM's default ends the process).
+    unsafe { libc::alarm(secs) };
+}
+
+/// End the read the reader-only start's USB reader is parked in: it opens the device afresh ([`usb_listen`]). A signal
+/// that lands between two reads is lost; the next comes [`USB_REARM`] later.
+fn usb_rearm(reader: &std::thread::JoinHandle<()>) {
+    use std::os::unix::thread::JoinHandleExt;
+    // SAFETY: the handler is installed (start_acc_reader), and the thread is not joined, so its handle is valid.
+    unsafe { libc::pthread_kill(reader.as_pthread_t() as libc::pthread_t, REARM_SIGNAL) };
+}
+
+/// The reader-only start's USB reader: `dev` into `host_bytes`, for as long as the loop holds the pipe's other end. A
+/// read the re-arm ends is followed by a fresh `open()` at once; any other end of a read (a gadget torn down or reset)
+/// by one a second later, said once; so USB is never left unread while the process runs. After the first read that
+/// failed, the first frame header to follow is said once a start, its channel and sequence number only: a frame left
+/// over from before the start can be told from a new host's (1 Dec 2026).
+fn usb_listen(mut dev: File, mut host_bytes: File, mut open: impl FnMut() -> std::io::Result<File>) -> String {
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut said = false;
+    // Looking for that header: the bytes looked through ([`first_header`]); `looked` once this start has begun to.
+    let (mut look, mut looked): (Option<Vec<u8>>, bool) = (None, false);
+    loop {
+        let failed = loop {
+            match (&dev).read(&mut buf) {
+                Ok(0) => break Some("end of stream".to_string()),
+                Ok(n) => {
+                    if let Some((ch, seq)) = look.as_mut().and_then(|seen| first_header(seen, &buf[..n])) {
+                        eprintln!("[ocbmd] wifi: USB's first frame after the read that failed: ch {ch:#06x}, seq {seq}");
+                        look = None;
+                    }
+                    if let Err(e) = host_bytes.write_all(&buf[..n]) {
+                        return format!("write failed: {e}");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => break None,
+                Err(e) => break Some(format!("read failed: {e}")),
+            }
+        };
+        drop(dev); // closed before the open: the device takes one opener at a time
+        let mut pfd = libc::pollfd { fd: host_bytes.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+        // SAFETY: one valid pollfd, no wait: has the loop's end of the pipe gone?
+        if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && pfd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+            return "the loop's end closed".to_string();
+        }
+        match failed {
+            None => said = false,
+            Some(why) => {
+                if !std::mem::replace(&mut said, true) {
+                    eprintln!("[ocbmd] wifi: USB's read ended ({why}); the accessory is opened again each second");
+                }
+                if !std::mem::replace(&mut looked, true) {
+                    look = Some(Vec::new());
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        dev = loop {
+            match open() {
+                Ok(d) => break d,
+                Err(e) => {
+                    if !std::mem::replace(&mut said, true) {
+                        eprintln!("[ocbmd] wifi: the accessory could not be opened again ({e}); trying each second");
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        };
+    }
+}
+
+/// The first whole frame header in what USB's reader has looked through: `seen` (at most a header's worth kept from
+/// earlier reads), then `more`. Its channel and sequence number; no payload is looked at. None: none yet, and `seen`
+/// keeps the bytes a header could begin in.
+fn first_header(seen: &mut Vec<u8>, more: &[u8]) -> Option<(u16, u32)> {
+    seen.extend_from_slice(more);
+    let found = seen.windows(p::HDR_LEN).find_map(p::Header::parse);
+    if found.is_none() {
+        seen.drain(..seen.len().saturating_sub(p::HDR_LEN - 1));
+    }
+    found.map(|h| (h.channel, h.seq))
 }
 
 /// How ocbmd reads and writes the accessory.
@@ -4404,8 +5691,19 @@ fn set_nonblocking(f: &File) {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
     // `ocbmd jffs2-extract MTD2 OUT`: a tool run, not the daemon (ocbm_restore.sh's decoder; see jffs2.rs).
-    if let Some(code) = jffs2::cli(&std::env::args().collect::<Vec<_>>()) {
+    if let Some(code) = jffs2::cli(&args) {
+        std::process::exit(code);
+    }
+    // `ocbmd wpa [-p DIR] IFACE COMMAND...`: one request to the station's supplicant, for the keeper and the bench
+    // (wpa.rs). Also a tool run, before the lock.
+    if let Some(code) = wpa::cli(&args) {
+        std::process::exit(code);
+    }
+    // `ocbmd edmac IFACE`: the radio firmware's 2.4 GHz energy detect off through IFACE, once per driver load, for the
+    // radio scripts with a Wi-Fi link set up (edmac.rs, ADDENDUM 29). Also a tool run, before the lock.
+    if let Some(code) = edmac::cli(&args) {
         std::process::exit(code);
     }
     // Singleton guard BEFORE anything with a side effect — see [`PID_LOCK_FILE`]. The fd is held
@@ -4463,7 +5761,36 @@ fn main() {
             AccIo::Direct => "single-threaded (this unit's driver serializes reads and writes)",
         }
     );
-    let (AccRelay { from_host, to_host }, writer_watch) = start_acc_io(acc, acc_io).unwrap_or_else(|e| {
+    // The Wi-Fi link (wifi.rs): with a link key on flash this start takes Wi-Fi hosts too, in its mode (the hotspot, or
+    // mode ap). Without one, or for the one USB-only start after a USB host took the box on a serializing driver, this
+    // is the USB daemon of 2.7.1.
+    let usb_once = wifi::take_usb_once();
+    // The start a USB-only start went back to Wi-Fi hosts with after its USB host's CT_STOP: no session without a host.
+    let after_stop = wifi::take_back_after_stop();
+    let link_conf = wifi::read_link_conf(wifi::LINK_FILE);
+    let wifi_mode = link_conf.is_some() && !usb_once;
+    if usb_once && link_conf.is_some() {
+        eprintln!(
+            "[ocbmd] wifi: this start is USB only (a USB host took the box on a driver that serializes reads and \
+             writes); Wi-Fi hosts again once its USB host has left (CT_STOP) and USB is quiet {} s",
+            wifi::HOLD_SILENCE.as_secs()
+        );
+    }
+    let (heard, answered) = host_frames_on_record();
+    // M3: offered only on an adapter with no link, never used (setup.rs), whose boot no host has spoken in yet.
+    let setup_on = !wifi_mode && link_conf.is_none() && !usb_once && !heard && setup::wanted();
+    // On a serializing driver the Wi-Fi side, and a start that may offer the set-up network, read USB on a thread of
+    // their own and never write it: the loop's own read of the device sleeps in acc_read while no USB host speaks, and
+    // Wi-Fi hosts or set-up clients with it (the review of 24 Nov, G). A USB host's HELLO, or its frames that keep
+    // coming, restart ocbmd for one plain USB start (Daemon::usb_host_on_reader_only).
+    let usb_reader_only = acc_io == AccIo::Direct && (wifi_mode || setup_on);
+    let (AccRelay { from_host, to_host }, writer_watch, usb_reader) = if usb_reader_only {
+        start_acc_reader(acc, || OpenOptions::new().read(true).write(true).open(ACC_DEV))
+            .map(|(from_host, h)| (AccRelay { from_host, to_host: wifi::sink() }, None, Some(h)))
+    } else {
+        start_acc_io(acc, acc_io).map(|(a, w)| (a, w, None))
+    }
+    .unwrap_or_else(|e| {
         eprintln!("[ocbmd] accessory I/O could not start ({e}) — exiting");
         std::process::exit(1);
     });
@@ -4501,9 +5828,45 @@ fn main() {
         eprintln!("[ocbmd] required A/V seam listener missing — exiting");
         std::process::exit(1);
     }
-    let (heard, answered) = host_frames_on_record();
+    let mut wifi_side = wifi::Side::off();
+    wifi_side.conf = link_conf.clone();
+    wifi_side.usb_direct = usb_reader_only;
+    // A USB-only start: the USB host that took the box is away until its HELLO or SUBSCRIBE (Daemon::back_at), and the
+    // alarm is set before the loop's first read of the device, which may wait for that host.
+    wifi_side.back = (usb_once && link_conf.is_some()).then(Instant::now);
+    if let Some(t) = wifi_side.back {
+        wifi_side.wake = Some(t + wifi::HOLD_SILENCE);
+        quiet_alarm(wifi::HOLD_SILENCE.as_secs() as u32 + 1);
+    }
+    if wifi_mode {
+        wifi_side.resume_trial(Instant::now()); // a band change on trial from before this start: its whole time again
+    }
+    let acc_out = if wifi_mode {
+        // Nobody holds the box yet: the output goes to the sink until a host takes it (Daemon::admit).
+        wifi_side.usb_out = (acc_io == AccIo::Relay).then_some(to_host);
+        match wifi_side.start(link_conf.as_ref().expect("wifi_mode needs the link")) {
+            Ok(()) => {
+                eprintln!("[ocbmd] wifi: link set up: taking USB and Wi-Fi hosts, one at a time");
+                wifi::sink()
+            }
+            Err(e) => match wifi_side.usb_out.take() {
+                Some(u) => {
+                    eprintln!("[ocbmd] wifi: the listener could not start ({e}); USB hosts only this start");
+                    u
+                }
+                None => {
+                    // A serializing driver read on the Wi-Fi side's thread, and no Wi-Fi side: one plain USB start.
+                    eprintln!("[ocbmd] wifi: the listener could not start ({e}); restarting for one USB-only start");
+                    wifi::set_usb_once();
+                    std::process::exit(1);
+                }
+            },
+        }
+    } else {
+        to_host
+    };
     let mut d = Daemon {
-        acc: to_host,
+        acc: acc_out,
         seq: 0,
         ptm: None,
         file: FileState::default(),
@@ -4562,7 +5925,14 @@ fn main() {
         last_health_log: None,
         heard,
         answered,
+        wifi: wifi_side,
+        selfs: None,
+        attach_live: false,
+        setup: if setup_on { setup::Setup::waiting(Instant::now()) } else { setup::Setup::never() },
+        meta_keep: meta::MetaKeep::default(),
+        scan: scan::Scan::default(),
     };
+    let direct_io = acc_io == AccIo::Direct;
     let mut reasm = p::Reassembler::new();
     let mut rbuf = vec![0u8; p::HDR_LEN + p::MAX_PAYLOAD];
     let mut plbuf = vec![0u8; p::MAX_PAYLOAD];
@@ -4578,12 +5948,22 @@ fn main() {
     // Same for a stale CT_RADIO inhibit from a crashed prior ocbmd (tmpfs, but a daemon respawn
     // without a reboot would otherwise inherit it).
     let _ = std::fs::remove_file(RADIO_OFF_FLAG);
+    // And for a set-up network a prior ocbmd left up: no window of this process's is open yet (setup.rs); its set-up
+    // code on the adapter's Bluetooth too.
+    setup::orphan_down("from an earlier ocbmd");
+    setup::code_orphan_off();
     // Create the liveness stamp (see [`ALIVE_FILE`]) — and note File::create also freshens the mtime
     // of one left behind by a predecessor, so a new instance never inherits a stale "wedged" reading.
     if let Err(e) = File::create(ALIVE_FILE) {
         eprintln!("[ocbmd] cannot create {ALIVE_FILE} ({e}) — supervisor liveness unavailable");
     }
+    // M2: with the Wi-Fi link set up, the CarPlay session starts now, with no host (Daemon::self_session_start), save
+    // after a USB host's CT_STOP (Daemon::self_session_at_start). A parked mark an earlier ocbmd left goes first (a
+    // USB-only start, say, has no session of its own).
+    wifi::set_parked(false);
+    d.self_session_at_start(after_stop, Instant::now());
     let mut last_alive_touch: Option<Instant> = None;
+    let mut usb_rearmed = Instant::now();
     // Auto-reap forked children (the CONSOLE root shell) so exited console sessions don't become
     // zombies. Nothing here waitpid()s, so ignoring SIGCHLD is safe and cleaner than tracking pids.
     //
@@ -4612,12 +5992,28 @@ fn main() {
             || !d.out_lo.is_empty();
         fds.clear();
         kinds.clear();
-        fds.push(libc::pollfd {
-            fd: from_host.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        kinds.push(Kind::Acc);
+        // USB's input; not once its reader has ended while it did not hold the box (Wi-Fi mode carries on without it).
+        if !d.wifi.usb_gone {
+            fds.push(libc::pollfd {
+                fd: from_host.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            kinds.push(Kind::Acc);
+        }
+        // The Wi-Fi link (wifi.rs): authenticated connections waiting, and each link's input.
+        if let Some(l) = d.wifi.listener.as_ref() {
+            fds.push(libc::pollfd { fd: l.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            kinds.push(Kind::LinkWake);
+        }
+        if let Some(l) = d.setup.listener.as_ref() {
+            fds.push(libc::pollfd { fd: l.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            kinds.push(Kind::SetupWake);
+        }
+        for (idx, l) in d.wifi.links.iter().enumerate() {
+            fds.push(libc::pollfd { fd: l.from_host.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            kinds.push(Kind::Link(idx));
+        }
         // Always in the set, so the writer thread's end (POLLERR) is seen even with nothing to send.
         fds.push(libc::pollfd {
             fd: d.acc.as_raw_fd(),
@@ -4682,7 +6078,16 @@ fn main() {
         // OR while a presence re-arm dip is pending so presence_tick can restore the flag on an
         // otherwise-idle box (without this the poll blocks on -1 and the dip never resolves).
         // Block indefinitely only when truly idle.
-        let timeout_ms = if d.subscribed || d.rearm_deadline.is_some() {
+        let timeout_ms = if d.subscribed
+            || d.rearm_deadline.is_some()
+            || d.wifi.on
+            || d.wifi.pending.is_some()
+            || !d.wifi.links.is_empty()
+            || d.setup.active()
+            || matches!(d.setup.phase, setup::Phase::Waiting(_))
+            || d.wifi.back.is_some()
+            || d.scan.busy()
+        {
             500
         } else {
             LOG_IDLE_POLL_MS
@@ -4714,8 +6119,23 @@ fn main() {
         // mid-pass would shift the indices the pre-built `Kind::AvConn(idx)` entries hold, misrouting one
         // stream's bytes onto another's channel during a :9005 reconnect (audit M-a).
         let mut av_new: Vec<(TcpStream, u16)> = Vec::new(); // (stream, channel); pushed as fresh below
+        // Wi-Fi links that ended this pass, and links authenticated this pass: applied after it, as `av_new` is.
+        let mut links_lost: Vec<usize> = Vec::new();
+        let mut links_new: Vec<wifi::Authed> = Vec::new();
+        let mut setup_new: Vec<wifi::Authed> = Vec::new();
+        let now_pass = Instant::now();
         for i in 0..fds.len() {
             let re = fds[i].revents;
+            // A Wi-Fi link's writer thread ended (its host went): its pipe, the loop's output now, reports POLLERR.
+            // That is the link's end, not USB's.
+            if matches!(kinds[i], Kind::AccOut) && re & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                if let Some(Via::Wifi(id)) = d.wifi.via {
+                    if let Some(idx) = d.wifi.link_index(id) {
+                        links_lost.push(idx);
+                    }
+                    continue;
+                }
+            }
             if re & libc::POLLIN == 0 {
                 // POLLIN is clear. If this is a hangup/error (POLLHUP/POLLERR/POLLNVAL), the fd is
                 // PERMANENTLY ready — testing only POLLIN skips it every pass, so poll() returns
@@ -4728,6 +6148,14 @@ fn main() {
                         Kind::Mic => d.drop_mic_seam("poll HUP/ERR"), // ensure_mic_seam reconnects on the next tick
                         Kind::AvConn(idx) => av_close.push(idx),
                         Kind::AvListen(_) => {} // a listen socket hangup shouldn't occur; nothing to drop
+                        Kind::Link(idx) => links_lost.push(idx),
+                        Kind::LinkWake | Kind::SetupWake => {}
+                        // Wi-Fi mode, and USB does not hold the box: carry on over Wi-Fi without it.
+                        Kind::Acc if d.wifi.on && d.wifi.via != Some(Via::Usb) => {
+                            eprintln!("[ocbmd] wifi: USB's reader ended while USB did not hold the box; carrying on over Wi-Fi (restart once idle)");
+                            d.wifi.usb_gone = true;
+                            d.wifi.restart_when_idle = true;
+                        }
                         Kind::Acc | Kind::AccOut => {
                             // The USB accessory transport itself is gone: a relay thread ended because
                             // its read or write of the device failed (a torn-down gadget fails both),
@@ -4756,7 +6184,20 @@ fn main() {
                     // Treat Ok(0) (EOF) and any non-WouldBlock error as transport death, taking the
                     // same exit-for-respawn path. This reads the reader thread's pipe: EOF there means
                     // the thread's read of the device failed and it ended (see `start_acc_relay`).
-                    match (&from_host).read(&mut rbuf) {
+                    let res = (&from_host).read(&mut rbuf);
+                    let ended = match &res {
+                        Ok(0) => true,
+                        Ok(_) => false,
+                        Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+                    };
+                    // Wi-Fi mode, and USB does not hold the box: carry on over Wi-Fi without it.
+                    if ended && d.wifi.on && d.wifi.via != Some(Via::Usb) {
+                        eprintln!("[ocbmd] wifi: USB's reader ended while USB did not hold the box; carrying on over Wi-Fi (restart once idle)");
+                        d.wifi.usb_gone = true;
+                        d.wifi.restart_when_idle = true;
+                        continue;
+                    }
+                    match res {
                         Ok(0) => {
                             eprintln!(
                                 "[ocbmd] accessory EOF on read — USB transport gone; exiting for respawn"
@@ -4767,7 +6208,7 @@ fn main() {
                         Ok(n) => {
                             reasm.push(&rbuf[..n]);
                             while let Some((ch, flags, len)) = reasm.next(&mut plbuf) {
-                                d.handle(ch, flags, &plbuf[..len]); // no per-frame copy
+                                d.usb_frame(ch, flags, &plbuf[..len], now_pass); // no per-frame copy
                             }
                         }
                         // Spurious wake, or a signal-interrupted read. ocbmd installs no signal
@@ -4840,7 +6281,11 @@ fn main() {
                                 fl |= p::F_NEW_SOURCE;
                                 d.av_conns[idx].2 = false;
                             }
-                            d.send(ch, fl, &avbuf[..n]);
+                            if ch == p::CH_METADATA {
+                                d.metadata_chunk(fl, &avbuf[..n]);
+                            } else {
+                                d.send(ch, fl, &avbuf[..n]);
+                            }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(_) => av_close.push(idx),
@@ -4848,6 +6293,101 @@ fn main() {
                 }
                 // Never asked for POLLIN: the output pipe is polled for room only.
                 Kind::AccOut => {}
+                // Authenticated Wi-Fi connections: links once this pass is over (indices stay put meanwhile).
+                Kind::LinkWake => {
+                    if let Some(l) = d.wifi.listener.as_mut() {
+                        l.drain_wake();
+                        while let Ok(a) = l.rx.try_recv() {
+                            links_new.push(a);
+                        }
+                    }
+                }
+                // A completed set-up exchange (M3): a set-up link once this pass is over.
+                Kind::SetupWake => {
+                    if let Some(l) = d.setup.listener.as_mut() {
+                        l.drain_wake();
+                        while let Ok(a) = l.rx.try_recv() {
+                            setup_new.push(a);
+                        }
+                    }
+                }
+                // A Wi-Fi link's input: its frames through the one-host gate (Daemon::admit), as USB's are.
+                Kind::Link(idx) => {
+                    let Some(link) = d.wifi.links.get_mut(idx) else { continue };
+                    let frames: Vec<(u16, u8, Vec<u8>)> = match (&link.from_host).read(&mut rbuf) {
+                        Ok(0) => {
+                            links_lost.push(idx);
+                            continue;
+                        }
+                        Ok(n) => {
+                            link.reasm.push(&rbuf[..n]);
+                            let mut v = Vec::new();
+                            while let Some((ch, flags, len)) = link.reasm.next(&mut plbuf) {
+                                v.push((ch, flags, plbuf[..len].to_vec()));
+                            }
+                            v
+                        }
+                        Err(ref e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
+                        Err(_) => {
+                            links_lost.push(idx);
+                            continue;
+                        }
+                    };
+                    for (ch, flags, pl) in frames {
+                        if !d.link_frame(idx, ch, flags, &pl, now_pass) {
+                            d.wifi.links[idx].close();
+                            links_lost.push(idx);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // The Wi-Fi links that ended (reverse index order keeps the rest valid), then the new ones, at most
+        // MAX_CANDIDATES waiting for their HELLO: the oldest waiting goes first.
+        links_lost.sort_unstable();
+        links_lost.dedup();
+        for &idx in links_lost.iter().rev() {
+            if idx < d.wifi.links.len() {
+                d.link_lost(idx);
+            }
+        }
+        for a in links_new {
+            d.wifi_band_heard(); // a completed handshake: a band on trial is kept if the AP runs it
+            let (id, peer) = (a.id, wifi::peer_short(&a.peer));
+            match wifi::start_link(a) {
+                Ok(l) => {
+                    while d.wifi.links.iter().filter(|l| !l.admitted).count() >= wifi::MAX_CANDIDATES {
+                        let Some(old) = d.wifi.links.iter().position(|l| !l.admitted) else { break };
+                        eprintln!("[ocbmd] wifi: link {} closed: too many links waiting for their HELLO", d.wifi.links[old].id);
+                        d.wifi.links.remove(old);
+                    }
+                    eprintln!("[ocbmd] wifi: link {id} from {peer} authenticated; waiting for its HELLO");
+                    d.wifi.links.push(l);
+                }
+                Err(e) => eprintln!("[ocbmd] wifi: link {id} from {peer} could not start ({e})"),
+            }
+        }
+        for a in setup_new {
+            d.setup_link(a);
+        }
+        if d.setup.active() || matches!(d.setup.phase, setup::Phase::Waiting(_)) {
+            d.setup_tick(Instant::now());
+        }
+        if d.wifi.on
+            || d.wifi.pending.is_some()
+            || !d.wifi.links.is_empty()
+            || d.wifi.restart_when_idle
+            || d.wifi.back.is_some()
+            || d.wifi.wake.is_some()
+        {
+            d.wifi_tick(Instant::now(), direct_io);
+        }
+        // The reader-only start's USB read, issued afresh every USB_REARM (start_acc_reader): USB's only ear there.
+        if let Some(h) = usb_reader.as_ref() {
+            if now_pass.duration_since(usb_rearmed) >= USB_REARM {
+                usb_rearmed = now_pass;
+                usb_rearm(h);
             }
         }
         // drop closed A/V connections (reverse index order keeps the rest valid)
@@ -4855,6 +6395,10 @@ fn main() {
         av_close.dedup();
         for &idx in av_close.iter().rev() {
             if idx < d.av_conns.len() {
+                // The metadata seam's producer gone (its carplayd's session over): what it said goes with it.
+                if d.av_conns[idx].1 == p::CH_METADATA {
+                    d.meta_keep.clear();
+                }
                 d.av_conns.remove(idx);
             }
         }
@@ -4868,6 +6412,10 @@ fn main() {
         // with orphaned local sockets.
         // `true` = fresh: its first forwarded frame gets F_NEW_SOURCE (see the `av_conns` field comment).
         for (s, ch) in av_new {
+            // A new metadata producer is a new session's (or a new stream): nothing kept from the last is replayed.
+            if ch == p::CH_METADATA {
+                d.meta_keep.clear();
+            }
             d.av_conns.retain(|(_, c, _)| *c != ch);
             d.av_conns.push((s, ch, true));
         }
@@ -5067,6 +6615,12 @@ mod tests {
             // ANSWERED_FILE to the two tests about them (host_frame_files_lock).
             heard: true,
             answered: true,
+            wifi: wifi::Side::off(),
+            selfs: None,
+            attach_live: false,
+            setup: setup::Setup::never(),
+            meta_keep: meta::MetaKeep::default(),
+            scan: scan::Scan::default(),
         }
     }
 
@@ -6767,5 +8321,2012 @@ mod tests {
         assert!(std::path::Path::new(ANSWERED_FILE).exists(), "the first non-HELLO frame is the answer");
         let _ = std::fs::remove_file(HEARD_FILE);
         let _ = std::fs::remove_file(ANSWERED_FILE);
+    }
+
+    // ---- the Wi-Fi link: one host at a time, and its set-up (wifi.rs) -------------------------------------------
+
+    /// A daemon in Wi-Fi mode with nobody holding the box: its output a sink, USB's kept aside.
+    fn td_wifi() -> Daemon {
+        let mut d = td();
+        d.wifi.on = true;
+        d.wifi.usb_out = Some(OpenOptions::new().write(true).open("/dev/null").unwrap());
+        d
+    }
+
+    /// What has reached a transport's output pipe, as frames.
+    fn frames_out(f: &mut File) -> Vec<(u16, u8, Vec<u8>)> {
+        let mut raw = Vec::new();
+        let mut b = [0u8; 4096];
+        while let Ok(n) = f.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&b[..n]);
+        }
+        let mut r = p::Reassembler::new();
+        r.push(&raw);
+        let mut out = vec![0u8; p::MAX_PAYLOAD];
+        let mut v = Vec::new();
+        while let Some((ch, fl, n)) = r.next(&mut out) {
+            v.push((ch, fl, out[..n].to_vec()));
+        }
+        v
+    }
+
+    #[test]
+    fn hello_ack_offers_the_wifi_link_capability() {
+        let mut d = td();
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x1111_0001, b""));
+        let ack = sent(&mut d).into_iter().find(|(_, _, pl)| pl.first() == Some(&p::CT_HELLO_ACK)).unwrap();
+        let caps = u32::from_le_bytes([ack.2[2], ack.2[3], ack.2[4], ack.2[5]]);
+        assert_ne!(caps & p::CAP_WIFI_LINK, 0);
+        assert_ne!(caps & p::CAP_WIFI_SCAN, 0, "MGMT_WIFI_SCAN (30 Nov 2026)");
+    }
+
+    /// MGMT_WIFI_SCAN through the daemon (scan.rs), its entry (wifi_sta.sh `scan`) stood in for by a script at the test
+    /// path that prints what the real one would: every reply at once or from the tick, with the pipe read as the loop
+    /// reads it. LAST with nothing known; FRESH answered SCANNING, its list then LAST's (and a FRESH within 10 s answered
+    /// with it, no new run); a busy and a failed FRESH (the list before kept); a malformed request; no name in a log.
+    #[test]
+    fn mgmt_wifi_scan_answers_at_once_and_its_fresh_scan_is_read_back_with_last() {
+        let _l = wifi_file_lock();
+        let entry = |out: &str| {
+            std::fs::write(scan::KEEPER, format!("printf '{out}'\necho \"$@\" > {}.args\n", scan::KEEPER)).unwrap();
+        };
+        let replies = |d: &mut Daemon| -> Vec<Vec<u8>> {
+            sent_lo(d).into_iter().filter(|(ch, _, pl)| *ch == p::CH_MGMT && pl[..2] == [p::MGMT_ACK, p::MGMT_WIFI_SCAN]).map(|f| f.2).collect()
+        };
+        // Ticks until the run is over (a test's child: a shell printing a few bytes).
+        let settle = |d: &mut Daemon| {
+            for _ in 0..250 {
+                std::thread::sleep(Duration::from_millis(20));
+                d.presence_tick(Instant::now());
+                if !d.scan.busy() {
+                    return;
+                }
+            }
+            panic!("the entry never ended");
+        };
+        let mut d = td();
+        let none = vec![p::MGMT_ACK, p::MGMT_WIFI_SCAN, p::WIFI_SCAN_OK, 0xff, 0xff, 0];
+        entry("none\\n");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_LAST]);
+        assert!(replies(&mut d).is_empty(), "a LAST asks the station first (the entry), answered from the tick");
+        settle(&mut d);
+        assert_eq!(replies(&mut d), vec![none.clone()], "nothing known: status 0, age 0xFFFF, no entry");
+        assert_eq!(std::fs::read_to_string(format!("{}.args", scan::KEEPER)).unwrap().trim(), "scan last");
+        // FRESH: SCANNING at once; the entry's list (2 entries, 3 s old), then LAST's.
+        let (_, list) = scan::encode(
+            vec![scan::Seen { name: b"Example Net".to_vec(), freq: 2437, level: -40, sec: p::WIFI_SEC_PSK, age: 3 }],
+            None,
+        );
+        let printf: String = [&b"L\x03\x00"[..], &list].concat().iter().map(|b| format!("\\{b:03o}")).collect();
+        entry(&printf);
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FRESH]);
+        let scanning = vec![p::MGMT_ACK, p::MGMT_WIFI_SCAN, p::WIFI_SCAN_SCANNING, 0xff, 0xff, 0];
+        assert_eq!(replies(&mut d), vec![scanning], "FRESH answers SCANNING at once");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_LAST]);
+        assert_eq!(replies(&mut d)[0][2], p::WIFI_SCAN_SCANNING, "a LAST meanwhile: SCANNING, no read of its own");
+        settle(&mut d);
+        assert_eq!(std::fs::read_to_string(format!("{}.args", scan::KEEPER)).unwrap().trim(), "scan fresh");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_LAST]);
+        let got = replies(&mut d);
+        assert_eq!(got.len(), 1, "the list is under a minute old: LAST answers it at once");
+        assert_eq!((got[0][2], got[0][5..].to_vec()), (p::WIFI_SCAN_OK, list.clone()));
+        assert!((3..=5).contains(&u16::from_le_bytes([got[0][3], got[0][4]])), "its age, from the entry's 3 s");
+        // Within 10 s of that scan's end a FRESH starts nothing and answers its list.
+        entry("busy\\n");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FRESH]);
+        assert!(!d.scan.busy() && replies(&mut d)[0][2] == p::WIFI_SCAN_OK, "no new run under 10 s");
+        // Busy, the no-link CarPlay AP (busy_ap), failed (no output at all) and no station: the FRESH's status, read
+        // with LAST (a fresh state each, past the 10 s).
+        for (out, want) in [
+            ("busy\\n", p::WIFI_SCAN_BUSY),
+            ("busy_ap\\n", p::WIFI_SCAN_BUSY_AP),
+            ("", p::WIFI_SCAN_FAILED),
+            ("none\\n", p::WIFI_SCAN_NO_RADIO),
+        ] {
+            d.scan = scan::Scan::default();
+            entry(out);
+            d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FRESH]);
+            settle(&mut d);
+            entry("none\\n");
+            d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_LAST]);
+            settle(&mut d);
+            let got = replies(&mut d);
+            assert_eq!(got.len(), 2, "{out:?}: SCANNING, then LAST's");
+            assert_eq!(got[1], [&[p::MGMT_ACK, p::MGMT_WIFI_SCAN, want][..], &[0xff, 0xff, 0]].concat(), "{out:?}");
+        }
+        for bad in [&[p::MGMT_WIFI_SCAN][..], &[p::MGMT_WIFI_SCAN, 3], &[p::MGMT_WIFI_SCAN, 0, 0], &[p::MGMT_WIFI_SCAN, 2, 0]] {
+            d.handle_mgmt(bad);
+            assert_eq!(replies(&mut d), vec![vec![p::MGMT_ACK, p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FAILED, 0xff, 0xff, 0]]);
+        }
+        let _ = std::fs::remove_file(scan::KEEPER);
+        let _ = std::fs::remove_file(format!("{}.args", scan::KEEPER));
+    }
+
+    /// MGMT_WIFI_SCAN FORCE (the owner's "Option B", 30 Nov 2026) through the daemon, its entry stood in for as above:
+    /// FRESH's replies (SCANNING at once, the outcome with LAST, a list under 10 s old answered with no new run: no second
+    /// restart); the entry asked `scan force`, or `scan force call` while the head unit's microphone stream to the phone
+    /// is open (carplayd's `uplink on`: a call, or Siri), whose busy is LAST's 1. A FRESH there still runs `scan fresh`.
+    #[test]
+    fn mgmt_wifi_scan_force_is_fresh_with_its_own_word_and_the_microphone_said() {
+        let _l = wifi_file_lock();
+        let entry = |out: &str| {
+            std::fs::write(scan::KEEPER, format!("printf '{out}'\necho \"$@\" > {}.args\n", scan::KEEPER)).unwrap();
+        };
+        let args = || std::fs::read_to_string(format!("{}.args", scan::KEEPER)).unwrap().trim().to_string();
+        let replies = |d: &mut Daemon| -> Vec<Vec<u8>> {
+            sent_lo(d).into_iter().filter(|(ch, _, pl)| *ch == p::CH_MGMT && pl[..2] == [p::MGMT_ACK, p::MGMT_WIFI_SCAN]).map(|f| f.2).collect()
+        };
+        let settle = |d: &mut Daemon| {
+            for _ in 0..250 {
+                std::thread::sleep(Duration::from_millis(20));
+                d.presence_tick(Instant::now());
+                if !d.scan.busy() {
+                    return;
+                }
+            }
+            panic!("the entry never ended");
+        };
+        let last = |d: &mut Daemon| {
+            entry("none\\n");
+            d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_LAST]);
+            settle(d);
+            replies(d).pop().unwrap()
+        };
+        let scanning = vec![p::MGMT_ACK, p::MGMT_WIFI_SCAN, p::WIFI_SCAN_SCANNING, 0xff, 0xff, 0];
+        let mut d = td();
+        // A FRESH in the BUSY_AP state: SCANNING, then 5 with LAST; FORCE is never implied.
+        entry("busy_ap\\n");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FRESH]);
+        assert_eq!(replies(&mut d), vec![scanning.clone()]);
+        settle(&mut d);
+        assert_eq!(args(), "scan fresh");
+        assert_eq!(last(&mut d), [p::MGMT_ACK, p::MGMT_WIFI_SCAN, p::WIFI_SCAN_BUSY_AP, 0xff, 0xff, 0]);
+        // FORCE: SCANNING at once, `scan force`, its list then LAST's.
+        let (_, list) = scan::encode(
+            vec![scan::Seen { name: b"Example Net".to_vec(), freq: 5180, level: -52, sec: p::WIFI_SEC_PSK, age: 2 }],
+            None,
+        );
+        let printf: String = [&b"L\x02\x00"[..], &list].concat().iter().map(|b| format!("\\{b:03o}")).collect();
+        entry(&printf);
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FORCE]);
+        assert_eq!(replies(&mut d), vec![scanning.clone()], "FORCE answers SCANNING at once, as FRESH");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FORCE]);
+        assert_eq!(replies(&mut d), vec![scanning.clone()], "a FORCE while it scans: SCANNING, never a second run");
+        settle(&mut d);
+        assert_eq!(args(), "scan force");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_LAST]);
+        let got = replies(&mut d);
+        assert_eq!((got[0][2], got[0][5..].to_vec()), (p::WIFI_SCAN_OK, list.clone()), "its list, LAST's at once");
+        // Within 10 s of that scan's end a FORCE starts nothing (no second restart) and answers its list.
+        entry("busy\\n");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FORCE]);
+        assert!(!d.scan.busy() && replies(&mut d)[0][2] == p::WIFI_SCAN_OK, "no new run under 10 s");
+        // The microphone stream to the phone open (a call or Siri): `scan force call`; the entry's busy is LAST's 1.
+        d.scan = scan::Scan::default();
+        d.on_mic_backchannel_line("uplink on 16000 1");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FORCE]);
+        settle(&mut d);
+        assert_eq!(args(), "scan force call");
+        assert_eq!(last(&mut d)[2], p::WIFI_SCAN_BUSY, "a call: BUSY, nothing restarted");
+        entry("busy_ap\\n");
+        d.scan = scan::Scan::default();
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FRESH]);
+        settle(&mut d);
+        assert_eq!(args(), "scan fresh", "a FRESH is told nothing of the call");
+        // The stream closed: `scan force` again.
+        d.on_mic_backchannel_line("uplink off");
+        d.scan = scan::Scan::default();
+        entry("busy\\n");
+        d.handle_mgmt(&[p::MGMT_WIFI_SCAN, p::WIFI_SCAN_FORCE]);
+        settle(&mut d);
+        assert_eq!(args(), "scan force");
+        let _ = std::fs::remove_file(scan::KEEPER);
+        let _ = std::fs::remove_file(format!("{}.args", scan::KEEPER));
+    }
+
+    #[test]
+    fn a_wifi_hosts_hello_takes_a_free_box_and_its_answer_goes_over_its_link() {
+        let mut d = td_wifi();
+        let (link, mut out, _host) = wifi::test_link(7);
+        d.wifi.links.push(link);
+        let t = Instant::now();
+        let hello7 = hello(0x0700_0007, b"");
+        assert_eq!(d.admit(Via::Wifi(7), p::CH_CTRL, &hello7, t), Admit::Take);
+        assert_eq!(d.wifi.via, Some(Via::Wifi(7)));
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello7);
+        d.drain();
+        let got = frames_out(&mut out);
+        assert!(got.iter().any(|(ch, _, pl)| *ch == p::CH_CTRL && pl.first() == Some(&p::CT_HELLO_ACK)), "{got:?}");
+    }
+
+    #[test]
+    fn a_wifi_links_first_frame_must_be_its_hello() {
+        let mut d = td_wifi();
+        let (link, _out, _host) = wifi::test_link(3);
+        d.wifi.links.push(link);
+        assert!(matches!(d.admit(Via::Wifi(3), p::CH_CTRL, &[p::CT_HEARTBEAT], Instant::now()), Admit::Refuse(_)));
+        assert_eq!(d.wifi.via, None);
+    }
+
+    #[test]
+    fn a_wifi_holder_keeps_the_box_from_wifi_hosts_until_it_goes_quiet_but_usb_always_takes_it() {
+        let mut d = td_wifi();
+        let (l1, _o1, _h1) = wifi::test_link(1);
+        let (l2, _o2, mut h2) = wifi::test_link(2);
+        d.wifi.links.push(l1);
+        d.wifi.links.push(l2);
+        let t = Instant::now();
+        // USB speaks first: it takes the free box (any frame, as in 2.7.1).
+        assert_eq!(d.admit(Via::Usb, p::CH_CTRL, &hello(0xAAAA_0001, b""), t), Admit::Take);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0xAAAA_0001, b""));
+        assert_eq!(d.wifi.via, Some(Via::Usb));
+        // A host over Wi-Fi is refused while USB has spoken within the hold, even one with USB's own instance nonce
+        // (the same-host move is gone: the listener closes it before its hello anyway, notes/ocbm.md).
+        let t5 = t + Duration::from_secs(5);
+        assert!(matches!(d.admit(Via::Wifi(1), p::CH_CTRL, &hello(0xBBBB_0002, b""), t5), Admit::Refuse(_)));
+        assert!(matches!(d.admit(Via::Wifi(1), p::CH_CTRL, &hello(0xAAAA_0001, b""), t5), Admit::Refuse(_)));
+        assert_eq!(d.wifi.via, Some(Via::Usb));
+        // USB quiet for HOLD_SILENCE: a Wi-Fi host's HELLO takes the box.
+        let late = t5 + wifi::HOLD_SILENCE;
+        assert_eq!(d.admit(Via::Wifi(2), p::CH_CTRL, &hello(0xCCCC_0003, b""), late), Admit::Take);
+        assert_eq!(d.wifi.via, Some(Via::Wifi(2)));
+        assert!(d.wifi.usb_out.is_some(), "USB's output kept aside");
+        // Another Wi-Fi host is refused while that one is fresh; USB is never: it takes the box at once, and the Wi-Fi
+        // holder's link closes.
+        assert!(matches!(d.admit(Via::Wifi(1), p::CH_CTRL, &hello(0xDDDD_0004, b""), late), Admit::Refuse(_)));
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_HEARTBEAT], late);
+        assert_eq!(d.wifi.via, Some(Via::Usb), "physical presence beats radio");
+        assert!(closed(&mut h2), "the Wi-Fi holder's link closed");
+    }
+
+    /// A USB host's frames are never dropped for the set-up window or a set-up link: its first frame ends the window
+    /// (even while it waits to be offered) and every set-up link, and is handled itself.
+    #[test]
+    fn a_usb_frame_ends_the_set_up_window_and_its_links_and_is_taken() {
+        let mut d = td();
+        d.setup.phase = setup::Phase::Offered(Instant::now() + setup::WINDOW);
+        let (mut out, mut host) = setup_link_on(&mut d, 1 << 39);
+        assert!(d.link_frame(0, p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x5e70_0002, b""), Instant::now()));
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x0123_4567, b""), Instant::now());
+        assert_eq!(d.setup.phase, setup::Phase::Over);
+        assert!(closed(&mut host), "the set-up link ended");
+        assert!(sent(&mut d).iter().any(|(_, _, pl)| pl.first() == Some(&p::CT_HELLO_ACK)), "USB's HELLO answered");
+        assert_eq!(d.host_instance, Some(0x0123_4567));
+        assert!(frames_out(&mut out).iter().all(|(_, _, pl)| pl.first() == Some(&p::CT_HELLO_ACK)), "only the set-up HELLO's answer went there");
+        let mut d = td();
+        d.setup.phase = setup::Phase::Waiting(Instant::now());
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_HEARTBEAT], Instant::now());
+        assert_eq!(d.setup.phase, setup::Phase::Over, "never offered after a USB host spoke");
+    }
+
+    #[test]
+    fn ct_stop_lets_the_box_go_and_the_output_goes_to_the_sink() {
+        let mut d = td_wifi();
+        let (l, _o, _h) = wifi::test_link(4);
+        d.wifi.links.push(l);
+        let t = Instant::now();
+        assert_eq!(d.admit(Via::Wifi(4), p::CH_CTRL, &hello(0x0400_0004, b""), t), Admit::Take);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x0400_0004, b""));
+        assert_eq!(d.admit(Via::Wifi(4), p::CH_CTRL, &[p::CT_STOP], t), Admit::Take);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert_eq!(d.wifi.via, None, "a host that stopped holds nothing");
+        // USB now takes the box with its first frame.
+        assert_eq!(d.admit(Via::Usb, p::CH_CTRL, &[p::CT_HEARTBEAT], t), Admit::Take);
+        assert_eq!(d.wifi.via, Some(Via::Usb));
+    }
+
+    #[test]
+    fn a_lost_link_frees_the_box_for_the_next_host() {
+        let mut d = td_wifi();
+        let (l, _o, _h) = wifi::test_link(5);
+        d.wifi.links.push(l);
+        let t = Instant::now();
+        assert_eq!(d.admit(Via::Wifi(5), p::CH_CTRL, &hello(0x0500_0005, b""), t), Admit::Take);
+        d.link_lost(0);
+        assert_eq!(d.wifi.via, None);
+        assert!(d.wifi.links.is_empty());
+        assert_eq!(d.admit(Via::Usb, p::CH_CTRL, &[p::CT_HEARTBEAT], t), Admit::Take);
+    }
+
+    /// The tests that write wifi::LINK_FILE, one at a time.
+    fn wifi_file_lock() -> std::sync::MutexGuard<'static, ()> {
+        static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        L.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// MGMT_WIFI_LINK v2 (mode `ap`): `[0E][02][key 32][band]`.
+    fn v2(key: u8, band: u8) -> Vec<u8> {
+        [&[p::MGMT_WIFI_LINK, 2][..], &[key; 32], &[band]].concat()
+    }
+
+    /// MGMT_WIFI_LINK v1, the hotspot form: `[0E][01][key 32][ssid_len][ssid][psk_len][psk]`.
+    fn v1(key: u8, ssid: &str, psk: &str) -> Vec<u8> {
+        let mut b = vec![p::MGMT_WIFI_LINK, 1];
+        b.extend_from_slice(&[key; 32]);
+        b.push(ssid.len() as u8);
+        b.extend_from_slice(ssid.as_bytes());
+        b.push(psk.len() as u8);
+        b.extend_from_slice(psk.as_bytes());
+        b
+    }
+
+    /// The AP a v2's ACK names, under wifi::AP_ROOT (held under wifi_file_lock): CarLink-0000, example-pass.
+    fn ap_named() {
+        let root = wifi::AP_ROOT;
+        let _ = std::fs::remove_dir_all(root);
+        std::fs::create_dir_all(format!("{root}/etc/ocbm")).unwrap();
+        std::fs::write(format!("{root}/etc/carplay_ident"), "CarLink-0000\n").unwrap();
+        std::fs::write(format!("{root}/etc/hostapd.conf"), "ssid=CarLink-0000\nwpa_passphrase=example-pass\nchannel=36\n").unwrap();
+    }
+
+    fn mgmt_acks(d: &mut Daemon) -> Vec<(u8, u8)> {
+        sent_lo(d).into_iter().filter(|(ch, _, pl)| *ch == p::CH_MGMT && pl.first() == Some(&p::MGMT_ACK)).map(|(_, _, pl)| (pl[1], pl[2])).collect()
+    }
+
+    #[test]
+    fn mgmt_wifi_link_is_stored_acked_then_applied_and_a_bad_body_changes_nothing() {
+        let _l = wifi_file_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        ap_named();
+        let mut d = td();
+        d.handle_mgmt(&[p::MGMT_WIFI_LINK, 2, 0]);
+        assert_eq!(mgmt_acks(&mut d), vec![(p::MGMT_WIFI_LINK, 1)]);
+        assert!(!std::path::Path::new(wifi::LINK_FILE).exists(), "a refused body writes nothing");
+        assert!(d.wifi.pending.is_none());
+
+        d.handle_mgmt(&v1(0x21, "Example Hotspot", &"ab".repeat(32)));
+        assert_eq!(mgmt_acks(&mut d), vec![(p::MGMT_WIFI_LINK, 0)]);
+        let c = wifi::read_link_conf(wifi::LINK_FILE).expect("stored");
+        assert_eq!((c.key.0, c.ssid.as_str(), c.ap), ([0x21; 32], "Example Hotspot", None));
+        let (at, came, before) = d.wifi.pending.clone().expect("an apply pending");
+        assert_eq!((came, before), (Some(Via::Usb), None), "set up over USB, nothing before");
+        // Not before its time: the ACK goes first.
+        d.wifi_tick(at - Duration::from_millis(100), false);
+        assert!(d.wifi.pending.is_some() && !d.wifi.on);
+        // Clear: stored at once, applied after.
+        d.handle_mgmt(&[p::MGMT_WIFI_LINK]);
+        assert_eq!(mgmt_acks(&mut d), vec![(p::MGMT_WIFI_LINK, 0)]);
+        assert!(!std::path::Path::new(wifi::LINK_FILE).exists());
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+    }
+
+    /// The hotspot mode again (round 3, 28 Nov 2026): the contract's pinned v1 vectors (notes/ocbm.md, fake values) are
+    /// taken, their ACK round 1's three bytes `820e00` (no tail), the hotspot mode stored and applied (the listener on
+    /// the station's network, MGMT_INFO round 1's object); a malformed v1 is status 1 and changes nothing. Status 2 is
+    /// never sent.
+    #[test]
+    fn a_v1_is_the_hotspot_mode_acked_as_in_round_1() {
+        let _l = wifi_file_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        ap_named();
+        let acks = |d: &mut Daemon| -> Vec<String> {
+            sent_lo(d).into_iter().filter(|(ch, _, pl)| *ch == p::CH_MGMT && pl.first() == Some(&p::MGMT_ACK)).map(|(_, _, pl)| ocbm_link::hex(&pl)).collect()
+        };
+        let unhex = |s: &str| -> Vec<u8> { (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect() };
+        let hotspot = unhex(&format!("0e01{}0f6578616d706c652d686f7473706f7440{}", "11".repeat(32), "30313233343536373839616263646566".repeat(4)));
+        let mut d = td();
+        d.handle_mgmt(&hotspot);
+        assert_eq!(acks(&mut d), vec!["820e00".to_string()], "the 115 B vector: status 0, no tail");
+        let c = wifi::read_link_conf(wifi::LINK_FILE).expect("stored");
+        assert_eq!((c.key.0, c.ssid.as_str(), c.psk.as_str(), c.ap), ([0x11; 32], "example-hotspot", "0123456789abcdef".repeat(4).as_str(), None));
+        let (at, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at, false);
+        let ap_flag = |d: &Daemon| d.wifi.shared.as_ref().map(|s| s.ap.load(std::sync::atomic::Ordering::Acquire));
+        assert!(d.wifi.on && ap_flag(&d) == Some(false) && !d.wifi.apk.restart, "listening on the station's network; no AP kept");
+        assert_eq!(d.wifi.info(), format!("{{\"mode\":\"hotspot\",\"state\":\"joining\",\"channel\":0,\"ap_channel\":{},\"usb_only\":false}}", wifi::ap_channel(&wifi::ap_conf_text(wifi::AP_SESSION_CONF, wifi::HOSTAPD_CONF))));
+        d.handle_mgmt(&unhex(&format!("0e01{}0000", "11".repeat(32))));
+        assert_eq!(acks(&mut d), vec!["820e00".to_string()], "the 36 B key-only vector: status 0");
+        let c = wifi::read_link_conf(wifi::LINK_FILE).expect("stored");
+        assert_eq!((c.ssid.as_str(), c.ap), ("", None), "the key alone: the hotspot mode with no hotspot");
+        let (at, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at, false);
+        assert!(d.wifi.info().starts_with("{\"mode\":\"hotspot\",\"state\":"), "{}", d.wifi.info());
+        let before = std::fs::read(wifi::LINK_FILE).unwrap();
+        for bad in [v1(0x62, "net", "short"), v1(0x62, "", &"ab".repeat(32)), vec![p::MGMT_WIFI_LINK, 1]] {
+            d.handle_mgmt(&bad);
+            assert_eq!(acks(&mut d), vec!["820e01".to_string()], "{} B: refused, status 1", bad.len());
+            assert!(d.wifi.pending.is_none());
+        }
+        assert_eq!(std::fs::read(wifi::LINK_FILE).unwrap(), before, "the link as it was");
+        d.wifi.stop();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+    }
+
+    /// The keeper watch (30 Nov 2026: a restart's keeper had left as "already running", and no keeper ran with the new
+    /// hotspot stored until the next boot): ocbmd, on its pass's tick, starts a keeper when none runs and a hotspot is
+    /// stored, at its first look KEEPER_FIRST on, never before; one running is left alone. The keeper's own script, in a
+    /// scratch root.
+    #[test]
+    fn the_daemon_starts_a_station_keeper_when_none_runs_with_a_hotspot_stored() {
+        let wait = |cond: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end && !cond() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            cond()
+        };
+        let mut d = td();
+        let k = wifi::keeper_scratch("watch", "Example Hotspot", "0.2");
+        d.wifi.keeper = k.clone();
+        d.wifi.conf = Some(wifi::LinkConf::on_hotspot(ocbm_link::LinkKey([0x4b; 32]), "Example Hotspot", &"cd".repeat(32)));
+        let log = || std::fs::read_to_string(&k.log).unwrap_or_default();
+        let t0 = Instant::now();
+        d.keeper_tick(t0);
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST - Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(wifi::keepers_running(&k).is_empty() && wifi::keeper_at(&k) == wifi::Keeper::None, "no look before KEEPER_FIRST");
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST);
+        assert!(wait(&|| matches!(wifi::keeper_at(&k), wifi::Keeper::Running(_))), "started at the first look:\n{}", log());
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST + wifi::KEEPER_LOOK * 3);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(wifi::keepers_running(&k).len(), 1, "one running: none more started");
+        assert_eq!(log().matches("keeping the station on the hotspot").count(), 1, "{}", log());
+        // Mode ap set up (no hotspot): its restart stops the keeper, and the watch starts none.
+        wifi::keeper_scratch_link(&k, "");
+        wifi::keeper_restart_now(&k);
+        d.wifi.conf = Some(wifi::LinkConf::on_ap(ocbm_link::LinkKey([0x4b; 32]), wifi::Band::G24, None));
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST * 9);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(wifi::keepers_running(&k).is_empty() && wifi::keeper_at(&k) == wifi::Keeper::None, "mode ap: no keeper\n{}", log());
+        wifi::keeper_scratch_end(&k);
+    }
+
+    /// The hotspot mode's fallback (2 Dec 2026, btd's link_fallback.rs): with the link given up for this boot the
+    /// daemon's watch starts no keeper (said once); a host's CT_STOP asks for the link again: the flag goes and a keeper
+    /// starts. The keeper's own script, in a scratch root.
+    #[test]
+    fn no_keeper_while_the_link_is_given_up_and_a_hosts_ct_stop_asks_for_it_again() {
+        let wait = |cond: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end && !cond() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            cond()
+        };
+        let mut d = td();
+        let k = wifi::keeper_scratch("parked", "Example Hotspot", "0.2");
+        d.wifi.keeper = k.clone();
+        d.wifi.conf = Some(wifi::LinkConf::on_hotspot(ocbm_link::LinkKey([0x4b; 32]), "Example Hotspot", &"cd".repeat(32)));
+        let log = || std::fs::read_to_string(&k.log).unwrap_or_default();
+        std::fs::write(&k.fallback, "channel=6 after=35\n").unwrap();
+        let t0 = Instant::now();
+        d.keeper_tick(t0);
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST);
+        assert!(d.wifi.kw.parked, "the first look: parked");
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST + wifi::KEEPER_LOOK);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(wifi::keepers_running(&k).is_empty() && wifi::keeper_at(&k) == wifi::Keeper::None, "no keeper\n{}", log());
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(!wifi::fallback_on(&k), "a host's CT_STOP removes the flag");
+        assert!(wait(&|| matches!(wifi::keeper_at(&k), wifi::Keeper::Running(_))), "a keeper again:\n{}", log());
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST + wifi::KEEPER_LOOK * 2);
+        assert!(!d.wifi.kw.parked, "the watch as before");
+        wifi::keeper_scratch_end(&k);
+    }
+
+    /// btd's fallback flag in the scratch adapter `k`, written `ago` before now (its mtime: the flag's time).
+    fn give_up_ago(k: &wifi::KeeperAt, ago: Duration) {
+        std::fs::write(&k.fallback, "channel=6 after=35\n").unwrap();
+        let f = std::fs::File::options().write(true).open(&k.fallback).unwrap();
+        f.set_modified(std::time::SystemTime::now() - ago).unwrap();
+    }
+
+    /// A scratch adapter in the hotspot mode for the fallback's lapse, this start of ocbmd beginning at `t0`.
+    fn lapse_scratch(name: &str, t0: Instant) -> (Daemon, wifi::KeeperAt) {
+        let mut d = td();
+        let k = wifi::keeper_scratch(name, "Example Hotspot", "0.2");
+        d.wifi.keeper = k.clone();
+        let key = ocbm_link::LinkKey([0x4b; 32]);
+        d.wifi.conf = Some(wifi::LinkConf::on_hotspot(key, "Example Hotspot", &"cd".repeat(32)));
+        d.wifi.started = t0;
+        (d, k)
+    }
+
+    /// The fallback's lapse (3 Dec 2026): btd's flag stands 60 s from its time with no host attached on any transport,
+    /// and ocbmd ends it as a host's CT_STOP would (the flag gone, a keeper started), marked lapsed first. The Carlink
+    /// with no USB bridge, subscribed over the hotspot link from before the flag (the link the fallback cut, its
+    /// subscription lingering until the heartbeat watchdog), holds nothing. A host's CT_STOP after leaves the marker.
+    #[test]
+    fn the_links_fallback_lapses_60_s_from_its_flag_with_no_host() {
+        let _flag = presence_flag_lock();
+        let wait = |cond: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end && !cond() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            cond()
+        };
+        let t0 = Instant::now();
+        let (mut d, k) = lapse_scratch("lapse", t0);
+        let lapsed = || std::path::Path::new(&k.lapsed).exists();
+        d.wifi.on = true;
+        d.wifi.via = Some(wifi::Via::Wifi(1));
+        d.subscribed = true;
+        give_up_ago(&k, Duration::from_secs(20));
+        d.keeper_tick(t0);
+        d.keeper_tick(t0 + wifi::KEEPER_FIRST);
+        assert!(d.wifi.kw.parked && wifi::fallback_on(&k), "the first look, 20 s from the flag's time: parked");
+        for s in [40, 50, 60, 69] {
+            d.keeper_tick(t0 + Duration::from_secs(s));
+        }
+        assert!(wifi::fallback_on(&k) && !lapsed(), "59 s from the flag's time: it stands");
+        assert!(wifi::keepers_running(&k).is_empty(), "and no keeper");
+        d.keeper_tick(t0 + Duration::from_secs(70));
+        assert!(!wifi::fallback_on(&k) && lapsed(), "60 s from the flag's time: lapsed, marked, the flag gone");
+        assert!(wait(&|| matches!(wifi::keeper_at(&k), wifi::Keeper::Running(_))), "a keeper: back to the hotspot");
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(lapsed(), "a host's CT_STOP leaves the marker: btd gives the link up no more this boot");
+        wifi::keeper_scratch_end(&k);
+    }
+
+    /// ...but a host that attaches while the flag stands holds it, and the fallback stays as before (until a host's
+    /// CT_STOP, a new set-up or a reboot): its CT_SUBSCRIBE over USB (the bridge's case; its heartbeat lost after) or
+    /// over Wi-Fi, or one subscribed over USB at a look.
+    #[test]
+    fn a_host_attached_while_the_links_fallback_stands_holds_it() {
+        let _flag = presence_flag_lock();
+        for how in ["usb_subscribe", "usb_at_a_look", "wifi_subscribe"] {
+            let t0 = Instant::now();
+            let (mut d, k) = lapse_scratch(how, t0);
+            give_up_ago(&k, Duration::from_secs(20));
+            d.keeper_tick(t0);
+            d.keeper_tick(t0 + wifi::KEEPER_FIRST);
+            match how {
+                "usb_subscribe" => {
+                    d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_SUBSCRIBE]);
+                    d.subscribed = false;
+                }
+                "usb_at_a_look" => d.subscribed = true,
+                _ => {
+                    d.wifi.on = true;
+                    d.wifi.via = Some(wifi::Via::Wifi(1));
+                    d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_SUBSCRIBE]);
+                    d.subscribed = false;
+                }
+            }
+            for s in (40..=400).step_by(5) {
+                d.keeper_tick(t0 + Duration::from_secs(s));
+            }
+            assert!(wifi::fallback_on(&k) && !std::path::Path::new(&k.lapsed).exists(), "{how}: the fallback stays");
+            wifi::keeper_scratch_end(&k);
+        }
+    }
+
+    /// No flag: nothing of a lapse (no marker), the keeper watch as before. A flag older than this start of ocbmd (it
+    /// restarted while the fallback stood): this start saw only part of the window, and a host may have attached before
+    /// it, so no lapse; the same flag with this ocbmd running all along: the lapse at its first look. A marker that
+    /// cannot be written: the fallback stays, tried once.
+    #[test]
+    fn no_lapse_with_no_flag_nor_for_a_flag_older_than_this_ocbmd() {
+        let t0 = Instant::now();
+        let (mut d, k) = lapse_scratch("noflag", t0);
+        for s in (0..=400).step_by(5) {
+            d.keeper_tick(t0 + Duration::from_secs(s));
+        }
+        assert!(!d.wifi.kw.parked && !std::path::Path::new(&k.lapsed).exists(), "no flag: no lapse, no marker");
+        wifi::keeper_scratch_end(&k);
+        for (up, lapses) in [(wifi::KEEPER_FIRST, false), (Duration::from_secs(600), true)] {
+            let (mut d, k) = lapse_scratch(&format!("old{}", up.as_secs()), t0);
+            give_up_ago(&k, Duration::from_secs(120));
+            d.keeper_tick(t0 + up - wifi::KEEPER_FIRST);
+            d.keeper_tick(t0 + up);
+            for s in 1..=12 {
+                d.keeper_tick(t0 + up + wifi::KEEPER_LOOK * s);
+            }
+            assert_eq!(!wifi::fallback_on(&k), lapses, "a flag 120 s old, ocbmd {} s: lapses {lapses}", up.as_secs());
+            assert_eq!(std::path::Path::new(&k.lapsed).exists(), lapses);
+            wifi::keeper_scratch_end(&k);
+        }
+        let (mut d, mut k) = lapse_scratch("nomark", t0);
+        k.lapsed = format!("{}/no_such_dir/wifi_link_fallback_lapsed", k.proc_dir);
+        d.wifi.keeper = k.clone();
+        give_up_ago(&k, Duration::from_secs(120));
+        d.keeper_tick(t0 + Duration::from_secs(570));
+        for s in 0..=12 {
+            d.keeper_tick(t0 + Duration::from_secs(600) + wifi::KEEPER_LOOK * s);
+        }
+        assert!(wifi::fallback_on(&k) && wifi::keepers_running(&k).is_empty(), "no marker: the fallback stays");
+        wifi::keeper_scratch_end(&k);
+    }
+
+    /// A new link set-up asks for the link again (2 Dec 2026): applying it removes btd's fallback flag, and the mark of
+    /// one that lapsed this boot (3 Dec 2026: the driver changed something); stored and not yet applied, both stand.
+    #[test]
+    fn a_new_link_set_up_ends_the_links_fallback() {
+        let _l = wifi_file_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let r = format!("/tmp/ocbmd_selftest_fallback_{}", std::process::id());
+        std::fs::create_dir_all(&r).unwrap();
+        let mut d = td();
+        d.wifi.keeper = wifi::KeeperAt {
+            fallback: format!("{r}/wifi_link_fallback"),
+            lapsed: format!("{r}/wifi_link_fallback_lapsed"),
+            ..wifi::KeeperAt::adapter()
+        };
+        std::fs::write(&d.wifi.keeper.fallback, "channel=6 after=35\n").unwrap();
+        std::fs::write(&d.wifi.keeper.lapsed, "1\n").unwrap();
+        let lapsed = |d: &Daemon| std::path::Path::new(&d.wifi.keeper.lapsed).exists();
+        d.handle_mgmt(&v1(0x74, "net", &"cd".repeat(32)));
+        assert!(wifi::fallback_on(&d.wifi.keeper) && lapsed(&d), "stored, not applied yet: the link still given up");
+        let (at, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at, false);
+        assert!(!wifi::fallback_on(&d.wifi.keeper), "applied: the link asked for again");
+        assert!(!lapsed(&d), "and btd may give it up again");
+        d.wifi.stop();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// Hotspot -> ap is a mode change, not a band change: the AP restarts on the band, no trial (the head unit joins the
+    /// AP by hand, as at a first set-up); a band change in mode ap is on trial; a v1 then ends the trial and leaves mode
+    /// ap (no AP kept, the listener back on the station's network, round 1's MGMT_INFO object).
+    #[test]
+    fn a_mode_change_is_no_trial_and_a_v1_ends_one() {
+        let _l = wifi_file_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        ap_named();
+        let mut d = td();
+        d.handle_mgmt(&v1(0x74, "net", &"cd".repeat(32)));
+        let (at, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at, false);
+        let ap_flag = |d: &Daemon| d.wifi.shared.as_ref().map(|s| s.ap.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(ap_flag(&d), Some(false), "the hotspot mode: the station's network");
+        let at = v2_applied(&mut d, 0x74, 0x05);
+        let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
+        assert_eq!((c.ap, c.band_prev, c.ssid.as_str()), (Some(wifi::Band::G5), None, ""), "hotspot -> ap on 5 GHz: no trial, no hotspot");
+        assert!(d.wifi.trial.is_none() && d.wifi.apk.restart && ap_flag(&d) == Some(true), "the AP to the band at once; the AP's network");
+        assert!(d.wifi.info().ends_with(",\"band_pending\":false,\"usb_only\":false}"), "{}", d.wifi.info());
+        d.wifi.apk.restart = false;
+        let at2 = v2_applied(&mut d, 0x74, 0x02);
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().band_prev, Some(wifi::Band::G5), "5 -> 2.4 in mode ap: on trial");
+        assert_eq!(d.wifi.trial, Some(at2));
+        assert!(at2 >= at);
+        let _ = mgmt_acks(&mut d); // the ACKs so far
+        d.handle_mgmt(&v1(0x74, "net", &"cd".repeat(32)));
+        assert_eq!(mgmt_acks(&mut d), vec![(p::MGMT_WIFI_LINK, 0)]);
+        let (at3, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at3, false);
+        let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
+        assert_eq!((c.ap, c.band_prev, c.ssid.as_str()), (None, None, "net"), "ap -> hotspot: no band, nothing on trial");
+        assert!(d.wifi.trial.is_none() && !d.wifi.apk.restart && ap_flag(&d) == Some(false), "the trial over; no AP kept");
+        assert!(d.wifi.info().starts_with("{\"mode\":\"hotspot\""), "{}", d.wifi.info());
+        d.wifi_tick(at3 + wifi::BAND_TRIAL, false);
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().ap, None, "nothing goes back after a mode change");
+        d.wifi.stop();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+    }
+
+    #[test]
+    fn a_wifi_hosts_own_new_key_closes_its_link_after_the_ack() {
+        let _l = wifi_file_lock();
+        ap_named();
+        let mut d = td_wifi();
+        let first = wifi::LinkConf::on_hotspot(ocbm_link::LinkKey([0x31; 32]), "net", &"cd".repeat(32));
+        wifi::store(Some(&first), wifi::LINK_FILE).unwrap();
+        d.wifi.conf = Some(first);
+        let (l, _o, mut host) = wifi::test_link(9);
+        d.wifi.links.push(l);
+        let t = Instant::now();
+        assert_eq!(d.admit(Via::Wifi(9), p::CH_CTRL, &hello(0x0900_0009, b""), t), Admit::Take);
+        // The same hotspot, a new key: stored, ACKed over the link, then the link closes.
+        d.handle_mgmt(&v1(0x32, "net", &"cd".repeat(32)));
+        let (at, came, _) = d.wifi.pending.clone().unwrap();
+        assert_eq!(came, Some(Via::Wifi(9)));
+        d.wifi_tick(at, false);
+        assert!(d.wifi.pending.is_none());
+        assert_eq!(d.wifi.conf.as_ref().map(|c| c.key.0), Some([0x32; 32]));
+        assert!(!d.wifi.apk.restart, "the hotspot mode: no AP kept, none restarted");
+        host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut b = [0u8; 16];
+        assert!(matches!(host.read(&mut b), Ok(0) | Err(_)), "the host's link was closed");
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+    }
+
+    /// ADDENDUM 24 (agent B's proposal as adopted): a v2 is mode `ap`, ACKed with the AP the head unit joins, B's ACK
+    /// vector byte for byte; one the box cannot name the AP for is refused and changes nothing; applied, the box takes
+    /// Wi-Fi hosts on its AP and restarts the AP on the band; the same v2 again names the AP again and moves nothing;
+    /// another band moves it.
+    #[test]
+    fn a_v2_is_mode_ap_and_its_ack_names_the_ap_the_head_unit_joins() {
+        let _l = wifi_file_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let root = wifi::AP_ROOT;
+        let _ = std::fs::remove_dir_all(root);
+        std::fs::create_dir_all(format!("{root}/etc/ocbm")).unwrap();
+        let v2 = |band: u8| [&[p::MGMT_WIFI_LINK, 2][..], &[0x11; 32], &[band]].concat();
+        let acks = |d: &mut Daemon| -> Vec<Vec<u8>> {
+            sent_lo(d).into_iter().filter(|(ch, _, pl)| *ch == p::CH_MGMT && pl.first() == Some(&p::MGMT_ACK)).map(|(_, _, pl)| pl).collect()
+        };
+        let mut d = td();
+        d.handle_mgmt(&v2(0x02));
+        assert_eq!(acks(&mut d), vec![vec![p::MGMT_ACK, p::MGMT_WIFI_LINK, 1]], "no name decided yet: refused");
+        assert!(!std::path::Path::new(wifi::LINK_FILE).exists() && d.wifi.pending.is_none(), "nothing changed");
+        std::fs::write(format!("{root}/etc/carplay_ident"), "CarLink-0000\n").unwrap();
+        std::fs::write(format!("{root}/etc/hostapd.conf"), "ssid=CarLink-0000\nwpa_passphrase=example-pass\nchannel=36\n").unwrap();
+        d.handle_mgmt(&v2(0x02));
+        let want = "820e000c4361724c696e6b2d303030300c6578616d706c652d70617373";
+        assert_eq!(acks(&mut d).iter().map(|a| ocbm_link::hex(a)).collect::<Vec<_>>(), vec![want.to_string()], "B's vector");
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).and_then(|c| c.ap), Some(wifi::Band::G24));
+        let (at, came, before) = d.wifi.pending.take().unwrap();
+        assert_eq!((came, before.is_none()), (Some(Via::Usb), true));
+        d.wifi_apply(came, before, at, false);
+        assert!(d.wifi.on && d.wifi.shared.is_some() && d.wifi.apk.restart, "listening on the AP; the AP to move to the band");
+        assert!(d.wifi.info().starts_with("{\"mode\":\"ap\",\"state\":\"off\",\"ap_band\":\"2.4\""), "{}", d.wifi.info());
+        // The same v2 again (over the USB session that holds the box): the AP named again, nothing moved.
+        d.wifi.apk.restart = false;
+        d.handle_mgmt(&v2(0x02));
+        assert_eq!(acks(&mut d).iter().map(|a| ocbm_link::hex(a)).collect::<Vec<_>>(), vec![want.to_string()]);
+        let (at, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at, false);
+        assert!(!d.wifi.apk.restart, "the same mode and band: the AP stays as it is");
+        // Another band: the AP moves.
+        d.handle_mgmt(&v2(0x05));
+        let (at, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at, false);
+        assert!(d.wifi.apk.restart && d.wifi.conf.as_ref().and_then(|c| c.ap) == Some(wifi::Band::G5));
+        d.wifi.stop();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The AP layer's mark the band's trial reads (wifi::AP_LINK_MARK, "<band asked> <channel run>"), set or removed;
+    /// held under wifi_file_lock.
+    fn ap_mark(m: Option<&str>) {
+        match m {
+            Some(t) => std::fs::write(wifi::AP_LINK_MARK, t).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(wifi::AP_LINK_MARK);
+            }
+        }
+    }
+
+    /// A v2 (`key`, `band`) stored over USB and applied, as the loop applies it half a second after the ACK; the apply's
+    /// time.
+    fn v2_applied(d: &mut Daemon, key: u8, band: u8) -> Instant {
+        d.handle_mgmt(&v2(key, band));
+        let (at, came, before) = d.wifi.pending.take().expect("stored");
+        d.wifi_apply(came, before, at, false);
+        at
+    }
+
+    /// The owner's rule of 27 Nov 2026: a band changed while a link exists is on trial (MGMT_INFO's band_pending), and
+    /// with no Wi-Fi host on the new band within BAND_TRIAL the box goes back to the band before by itself: on flash, the
+    /// key kept, the AP moved by ApKeep's rule for an AP of another band (`back`: not while a phone's CarPlay uses it).
+    #[test]
+    fn a_band_change_with_no_wifi_host_on_the_new_band_goes_back_by_itself() {
+        let _l = wifi_file_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        ap_named();
+        ap_mark(None);
+        let mut d = td();
+        v2_applied(&mut d, 0x71, 0x02);
+        assert!(d.wifi.trial.is_none() && d.wifi.info().ends_with(",\"band_pending\":false,\"usb_only\":false}"), "a first set-up: nothing to undo");
+        let at = v2_applied(&mut d, 0x71, 0x05);
+        let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
+        assert_eq!((c.ap, c.band_prev), (Some(wifi::Band::G5), Some(wifi::Band::G24)), "on flash: 5 GHz on trial, 2.4 kept");
+        assert_eq!(d.wifi.trial, Some(at), "its time runs from the apply");
+        assert!(d.wifi.apk.restart, "the AP moves to 5 GHz at once, as for any change asked");
+        let info = d.wifi.info();
+        assert!(info.contains("\"ap_band\":\"5\"") && info.ends_with(",\"band_pending\":true,\"usb_only\":false}"), "{info}");
+        d.wifi_tick(at + wifi::BAND_TRIAL - Duration::from_secs(1), false); // (ApKeep's look raises: no AP on the host)
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().ap, Some(wifi::Band::G5), "not before its time");
+        d.wifi_tick(at + wifi::BAND_TRIAL, false); // (ApKeep's next look is 2 s on: `back` left for it)
+        let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
+        assert_eq!((c.ap, c.band_prev, c.key.0), (Some(wifi::Band::G24), None, [0x71; 32]), "back to 2.4 GHz on flash, the key kept");
+        assert!(d.wifi.trial.is_none() && d.wifi.apk.back, "done once; the AP to move by the rule for another band's AP");
+        let info = d.wifi.info();
+        assert!(info.contains("\"ap_band\":\"2.4\"") && info.ends_with(",\"band_pending\":false,\"usb_only\":false}"), "{info}");
+        d.wifi.stop();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+    }
+
+    /// A Wi-Fi host's completed handshake keeps the band on trial, but only while the AP runs it (its mark): one made on
+    /// the band before, the AP not moved yet, keeps nothing; the bench lever's interface is not the AP (not testable
+    /// here: its file is a fixed path). Kept, the band before is forgotten on flash and nothing goes back.
+    #[test]
+    fn a_wifi_host_on_the_new_band_keeps_it_and_one_on_the_band_before_does_not() {
+        let _l = wifi_file_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        ap_named();
+        let mut d = td();
+        v2_applied(&mut d, 0x72, 0x02);
+        let at = v2_applied(&mut d, 0x72, 0x05);
+        ap_mark(Some("2.4 6\n"));
+        d.wifi_band_heard();
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().band_prev, Some(wifi::Band::G24), "the AP still on 2.4: nothing kept");
+        ap_mark(Some("5 36\n"));
+        d.handle_mgmt(&v2(0x72, 0x05)); // the same v2 again, its apply not yet due
+        d.wifi_band_heard();
+        assert!(d.wifi.trial.is_some(), "a set-up still to apply: nothing kept meanwhile");
+        let (pat, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, pat, false);
+        assert_eq!(d.wifi.trial, Some(at), "the same band again: the trial's time as it was");
+        d.wifi_band_heard();
+        let c = wifi::read_link_conf(wifi::LINK_FILE).unwrap();
+        assert_eq!((c.ap, c.band_prev), (Some(wifi::Band::G5), None), "the AP on 5 GHz: kept, 2.4 forgotten on flash");
+        assert!(d.wifi.trial.is_none() && d.wifi.info().ends_with(",\"band_pending\":false,\"usb_only\":false}"));
+        d.wifi_tick(at + wifi::BAND_TRIAL, false);
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().ap, Some(wifi::Band::G5), "nothing goes back");
+        // Kept, then 2.4 GHz again: on trial back to 5. The band before asked again by the host ends that trial.
+        v2_applied(&mut d, 0x72, 0x02);
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).unwrap().band_prev, Some(wifi::Band::G5));
+        v2_applied(&mut d, 0x72, 0x05);
+        assert!(d.wifi.trial.is_none() && wifi::read_link_conf(wifi::LINK_FILE).unwrap().band_prev.is_none(), "back by the host: no trial");
+        d.wifi.stop();
+        ap_mark(None);
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+    }
+
+    /// The trial survives a restart and a power cut in the link file (band_prev), and each start gives it the whole time
+    /// again (wifi::Side::resume_trial). A link file changed under ocbmd (a stick's OCBM_WIFI_RESET removed it) is never
+    /// written back by the trial; the link removed ends it.
+    #[test]
+    fn a_trial_kept_from_before_a_start_runs_again_and_a_file_removed_under_ocbmd_stays_removed() {
+        let _l = wifi_file_lock();
+        ap_named();
+        let on_trial = wifi::LinkConf::on_ap(ocbm_link::LinkKey([0x73; 32]), wifi::Band::G5, Some(wifi::Band::G24));
+        wifi::store(Some(&on_trial), wifi::LINK_FILE).unwrap();
+        let conf = wifi::read_link_conf(wifi::LINK_FILE);
+        assert_eq!(conf.as_ref(), Some(&on_trial), "the trial on flash, as the next start reads it");
+        let mut d = td_wifi();
+        d.wifi.conf = conf;
+        let t0 = Instant::now();
+        d.wifi.resume_trial(t0);
+        assert_eq!(d.wifi.trial, Some(t0), "the whole time again from this start");
+        let _ = std::fs::remove_file(wifi::LINK_FILE); // OCBM_WIFI_RESET on a stick, ocbmd still running
+        d.wifi_tick(t0 + wifi::BAND_TRIAL, false);
+        assert!(!std::path::Path::new(wifi::LINK_FILE).exists(), "not written back");
+        assert!(d.wifi.trial.is_none(), "and not tried again");
+        wifi::store(Some(&on_trial), wifi::LINK_FILE).unwrap();
+        d.wifi.trial = Some(t0);
+        d.handle_mgmt(&[p::MGMT_WIFI_LINK]);
+        let (at, came, before) = d.wifi.pending.take().unwrap();
+        d.wifi_apply(came, before, at, false);
+        assert!(d.wifi.trial.is_none() && d.wifi.conf.is_none(), "the link removed: no trial");
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+    }
+
+    #[test]
+    fn mgmt_info_carries_the_wifi_link_object() {
+        let d = td();
+        let j = d.box_info_json();
+        assert!(j.contains("\"wifi_link\":{\"mode\":\"off\",\"state\":\"off\",\"channel\":0,\"ap_channel\":"), "{j}");
+        assert!(j.ends_with("}}"), "{j}");
+    }
+
+    // ---- M2: the session this adapter starts with no host ----------------------------------------------------------
+
+    fn subscribe(d: &mut Daemon, cfg: &[u8]) {
+        let mut pl = vec![p::CT_SUBSCRIBE];
+        pl.extend_from_slice(cfg);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &pl);
+    }
+
+    fn sevs(d: &mut Daemon) -> Vec<u8> {
+        sent(d).into_iter().filter(|(_, _, pl)| pl.first() == Some(&p::CT_SESSION_EVENT)).map(|(_, _, pl)| pl[1]).collect()
+    }
+
+    #[test]
+    fn a_self_started_session_holds_presence_with_the_kept_config_and_no_heartbeat_watchdog() {
+        let _flag = presence_flag_lock();
+        std::fs::write(SESSION_CFG_FILE, b"cfg: kept\n").unwrap();
+        let mut d = td();
+        let t0 = Instant::now();
+        d.self_session_start(t0);
+        assert!(d.present && !d.subscribed && d.selfs.is_some());
+        assert_eq!(d.cfg, b"cfg: kept\n");
+        assert_eq!(std::fs::read_to_string(HOST_PRESENT_FLAG).unwrap().trim(), "1", "the supervisor's session start");
+        // No host, no heartbeat: nothing ends it before SELF_FIRST_WAIT.
+        d.presence_tick(t0 + HEARTBEAT_GRACE + Duration::from_secs(5));
+        assert!(d.present && d.selfs.is_some());
+        let _ = std::fs::remove_file(SESSION_CFG_FILE);
+    }
+
+    #[test]
+    fn a_kept_config_that_says_wireless_false_starts_nothing() {
+        let _flag = presence_flag_lock();
+        std::fs::write(SESSION_CFG_FILE, b"name: x\nwireless: false\n").unwrap();
+        let mut d = td();
+        d.self_session_start(Instant::now());
+        assert!(!d.present && d.selfs.is_none());
+        let _ = std::fs::remove_file(SESSION_CFG_FILE);
+        assert!(cfg_wireless_off(b"  Wireless:   FALSE") && !cfg_wireless_off(b"wireless: true\n"));
+    }
+
+    #[test]
+    fn a_host_with_the_same_config_attaches_to_the_running_session_without_a_restart() {
+        let _flag = presence_flag_lock();
+        std::fs::write(SESSION_CFG_FILE, b"cfg: kept\n").unwrap();
+        let mut d = td();
+        d.self_session_start(Instant::now());
+        let _ = sent(&mut d);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x2200_0001, b""));
+        subscribe(&mut d, b"cfg: kept\n");
+        assert!(d.rekey_av, "fresh A/V keys and a keyframe for the attached host");
+        assert!(d.attach_live, "the live CT_PROJ_MODE after the replay");
+        assert!(d.rearm_deadline.is_none(), "no presence dip: the session goes on");
+        assert!(d.present && d.subscribed && d.selfs.as_ref().is_some_and(|s| s.attached));
+        assert_eq!(sevs(&mut d), vec![p::SEV_HOST_PRESENT]);
+        let _ = std::fs::remove_file(SESSION_CFG_FILE);
+    }
+
+    #[test]
+    fn a_host_with_another_config_restarts_the_session_with_its_own() {
+        let _flag = presence_flag_lock();
+        let _ = std::fs::remove_file(SESSION_CFG_FILE);
+        let mut d = td();
+        d.self_session_start(Instant::now()); // no kept config: compiled defaults
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x2200_0002, b""));
+        subscribe(&mut d, b"cfg: the head unit's\n");
+        assert!(d.rearm_deadline.is_some(), "the supervisor's re-arm: the session starts again with the host's config");
+        assert!(!d.attach_live && !d.rekey_av);
+        assert_eq!(d.selfs.as_ref().unwrap().cfg, b"cfg: the head unit's\n");
+        assert_eq!(std::fs::read_to_string(HOST_PRESENT_FLAG).unwrap().trim(), "0", "the dip the supervisor sees");
+    }
+
+    #[test]
+    fn a_host_that_leaves_a_self_started_session_leaves_it_running_for_the_hold_then_it_ends() {
+        let _flag = presence_flag_lock();
+        let _ = std::fs::remove_file(SELF_OVER_FILE);
+        std::fs::write(SESSION_CFG_FILE, b"cfg: kept\n").unwrap();
+        let mut d = td();
+        d.self_session_start(Instant::now());
+        subscribe(&mut d, b"cfg: kept\n");
+        let _ = sent(&mut d);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(d.present && !d.subscribed, "CT_STOP: the session goes on, the host's subscription goes");
+        let left = d.selfs.as_ref().unwrap().left.expect("the hold runs");
+        assert!(sevs(&mut d).is_empty(), "a host that sent CT_STOP is not signalled");
+        d.presence_tick(left + SELF_HOLD - Duration::from_secs(1));
+        assert!(d.present, "within the hold");
+        // A host back within the hold attaches again.
+        subscribe(&mut d, b"cfg: kept\n");
+        assert!(d.selfs.as_ref().unwrap().attached && d.rekey_av);
+        // Its heartbeat stops: the session goes on again, and the stalled host is told to re-subscribe.
+        let _ = sent(&mut d);
+        d.last_hb = Some(Instant::now() - HEARTBEAT_GRACE - Duration::from_secs(1));
+        d.presence_tick(Instant::now());
+        assert!(d.present && !d.subscribed);
+        assert_eq!(sevs(&mut d), vec![p::SEV_HOST_GONE]);
+        // Nobody within SELF_HOLD: it ends, and none starts again this boot.
+        let left = d.selfs.as_ref().unwrap().left.unwrap();
+        d.presence_tick(left + SELF_HOLD);
+        assert!(!d.present && d.selfs.is_none());
+        assert_eq!(std::fs::read_to_string(HOST_PRESENT_FLAG).unwrap().trim(), "0");
+        assert!(std::path::Path::new(SELF_OVER_FILE).exists() && !self_start_wanted());
+        let _ = std::fs::remove_file(SELF_OVER_FILE);
+        let _ = std::fs::remove_file(SESSION_CFG_FILE);
+    }
+
+    /// One metadata seam record of JSON: `[u32 BE "META"][u32 BE len][0x02][json]`.
+    fn meta_rec(json: &str) -> Vec<u8> {
+        let mut r = b"META".to_vec();
+        r.extend_from_slice(&((1 + json.len()) as u32).to_be_bytes());
+        r.push(0x02);
+        r.extend_from_slice(json.as_bytes());
+        r
+    }
+
+    /// The CH_METADATA bytes queued for the host, as one stream.
+    fn meta_out(d: &mut Daemon) -> Vec<u8> {
+        sent_lo(d).into_iter().filter(|(ch, _, _)| *ch == p::CH_METADATA).flat_map(|(_, _, pl)| pl).collect()
+    }
+
+    /// ADDENDUM 8 (a): in Wi-Fi mode what the phone said on the metadata seam while no host held the box goes to a host
+    /// that attaches, after its SUBSCRIBE; to the same host back after a lost link; and, asked for inside a record, at
+    /// that record's end. The session's end empties it.
+    #[test]
+    fn the_sessions_metadata_goes_to_a_host_that_attaches_and_to_the_same_host_back() {
+        let _flag = presence_flag_lock();
+        std::fs::write(SESSION_CFG_FILE, b"cfg: kept\n").unwrap();
+        let np = meta_rec(r#"{"kind":"nowPlaying","title":"t","playbackStatus":1}"#);
+        let loc = meta_rec(r#"{"kind":"location","state":"start"}"#);
+        let both = [&np[..], &loc[..]].concat();
+        let mut d = td_wifi();
+        d.self_session_start(Instant::now());
+        // As the loop forwards the :9004 seam while the session runs parked: as it came (to the sink: nobody holds it).
+        d.metadata_chunk(p::F_SOM | p::F_EOM, &both);
+        assert_eq!(meta_out(&mut d), both);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x2200_0003, b""));
+        subscribe(&mut d, b"cfg: kept\n");
+        assert!(d.attach_live && d.rekey_av);
+        assert_eq!(meta_out(&mut d), both, "replayed after the SUBSCRIBE");
+        // Its link lost with no CT_STOP (ss.attached stays true); the same host back within the heartbeat grace, with a
+        // record of the seam half through.
+        d.attach_live = false;
+        let tick = meta_rec(r#"{"kind":"nowPlaying","elapsedMs":5}"#);
+        d.metadata_chunk(p::F_SOM | p::F_EOM, &tick[..7]);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x2200_0003, b""));
+        assert!(d.host_reattached);
+        subscribe(&mut d, b"cfg: kept\n");
+        assert!(d.selfs.as_ref().is_some_and(|s| s.attached), "not the attach branch: the same host's own");
+        assert!(d.attach_live, "C: the live CT_PROJ_MODE for the same host back as well");
+        assert!(meta_out(&mut d).is_empty(), "the replay waits for the end of the record under way");
+        let veh = meta_rec(r#"{"kind":"vehicleStatus","state":"start","want":[3]}"#);
+        d.metadata_chunk(p::F_SOM | p::F_EOM, &[&tick[7..], &veh[..]].concat());
+        let want = [&tick[7..], &np[..], &loc[..], &tick[..], &veh[..]].concat();
+        assert_eq!(meta_out(&mut d), want, "the record's end, the replay (that record in it), then the rest");
+        d.go_idle(false);
+        assert!(d.meta_keep.replay().is_empty(), "the session is over");
+        let _ = std::fs::remove_file(SESSION_CFG_FILE);
+
+        // A box with no Wi-Fi link set up is 2.7.1's: the seam passes untouched, nothing is kept, a reattach gets no
+        // replay.
+        let mut usb = td();
+        usb.metadata_chunk(p::F_SOM | p::F_NEW_SOURCE, &both);
+        assert_eq!(sent_lo(&mut usb), vec![(p::CH_METADATA, p::F_SOM | p::F_NEW_SOURCE, both.clone())]);
+        assert!(usb.meta_keep.replay().is_empty());
+        for _ in 0..2 {
+            usb.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x2200_0004, b""));
+            subscribe(&mut usb, b"cfg: x\n");
+        }
+        assert!(meta_out(&mut usb).is_empty() && usb.rekey_av);
+        assert!(!usb.attach_live, "C: nor the live mode (USB-only: 2.7.1's reattach)");
+        usb.go_idle(false);
+    }
+
+    /// C: in Wi-Fi mode the same host back over a session it started itself (no M2) gets the live CT_PROJ_MODE after
+    /// the replay as well; a fresh session, and a config re-push with no HELLO, do not.
+    #[test]
+    fn the_same_host_back_over_a_running_session_is_told_it_runs_at_once() {
+        let _flag = presence_flag_lock();
+        let mut d = td_wifi();
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x2200_0005, b""));
+        subscribe(&mut d, b"cfg: y\n");
+        assert!(!d.attach_live, "a fresh session: nothing to attach to");
+        subscribe(&mut d, b"cfg: y\n");
+        assert!(!d.attach_live, "a config re-push (no HELLO): the host never left");
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x2200_0005, b""));
+        subscribe(&mut d, b"cfg: y\n");
+        assert!(d.attach_live && d.rekey_av, "the same host back: told at once, fresh keys");
+        d.go_idle(false);
+    }
+
+    #[test]
+    fn a_self_started_session_no_host_comes_to_ends_after_the_first_wait() {
+        let _flag = presence_flag_lock();
+        let _ = std::fs::remove_file(SELF_OVER_FILE);
+        let mut d = td();
+        let t0 = Instant::now();
+        d.self_session_start(t0);
+        d.presence_tick(t0 + SELF_FIRST_WAIT - Duration::from_secs(1));
+        assert!(d.present);
+        d.presence_tick(t0 + SELF_FIRST_WAIT);
+        assert!(!d.present && d.selfs.is_none());
+        let _ = std::fs::remove_file(SELF_OVER_FILE);
+    }
+
+    /// ADDENDUM 9: the hotspot heard on another channel than the AP's and no host attached: the session starts again,
+    /// once (the supervisor's re-arm), so the AP's next start takes the hotspot's channel; never on a stale word, never
+    /// twice, and its first wait runs again from there. The parked mark is there while no host is attached.
+    #[test]
+    fn a_self_started_session_with_no_host_starts_again_once_when_the_hotspot_is_heard_elsewhere() {
+        let _flag = presence_flag_lock();
+        let _ = std::fs::remove_file(SELF_OVER_FILE);
+        let parked = || std::path::Path::new(wifi::PARKED_FLAG).exists();
+        let state = |at: u64| format!("iface=sta0\nstate=joining\nchannel=0\nseen=6 {at}\nelsewhere=6 {at}\n");
+        let now_s = box_common::timeline::now_ms().unwrap() / 1000;
+        let mut d = td();
+        let t0 = Instant::now();
+        d.self_session_start(t0);
+        assert!(parked(), "the adapter's own session, no host: parked");
+        std::fs::write(wifi::STA_STATE, state(now_s.saturating_sub(SELF_MOVE_FRESH + 5))).unwrap();
+        d.presence_tick(t0 + Duration::from_secs(1));
+        assert!(d.rearm_deadline.is_none() && !d.selfs.as_ref().unwrap().moved, "the keeper's word too old: nothing");
+        std::fs::write(wifi::STA_STATE, state(now_s)).unwrap();
+        d.presence_tick(t0 + Duration::from_secs(2));
+        assert!(d.rearm_deadline.is_none(), "read again only every SELF_MOVE_LOOK");
+        let moved = t0 + Duration::from_secs(4);
+        d.presence_tick(moved);
+        assert!(d.rearm_deadline.is_some() && d.present, "the re-arm: the flag dips, the host-facing presence stays");
+        assert_eq!(std::fs::read_to_string(HOST_PRESENT_FLAG).unwrap().trim(), "0");
+        assert!(d.selfs.as_ref().is_some_and(|s| s.moved && s.started == moved) && parked());
+        d.presence_tick(moved + REARM_HOLD + Duration::from_secs(1));
+        let flag = || std::fs::read_to_string(HOST_PRESENT_FLAG).unwrap().trim().to_string();
+        assert_eq!(flag(), "1", "back up: the session starts again");
+        d.presence_tick(moved + Duration::from_secs(10));
+        assert!(d.rearm_deadline.is_none(), "never twice");
+        d.presence_tick(moved + SELF_FIRST_WAIT - Duration::from_secs(1));
+        assert!(d.selfs.is_some(), "its first wait runs from the move");
+        d.presence_tick(moved + SELF_FIRST_WAIT);
+        assert!(d.selfs.is_none() && !parked(), "then it ends, and the mark goes");
+        let _ = std::fs::remove_file(SELF_OVER_FILE);
+        let _ = std::fs::remove_file(wifi::STA_STATE);
+    }
+
+    #[test]
+    fn a_self_started_session_a_host_is_attached_to_is_never_moved() {
+        let _flag = presence_flag_lock();
+        let _ = std::fs::remove_file(SELF_OVER_FILE);
+        std::fs::write(SESSION_CFG_FILE, b"cfg: kept\n").unwrap();
+        let now_s = box_common::timeline::now_ms().unwrap() / 1000;
+        let mut d = td();
+        let t0 = Instant::now();
+        d.self_session_start(t0);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x2200_0009, b""));
+        subscribe(&mut d, b"cfg: kept\n");
+        assert!(!std::path::Path::new(wifi::PARKED_FLAG).exists(), "a host attached: not parked");
+        let word = format!("iface=sta0\nstate=joining\nchannel=0\nelsewhere=6 {now_s}\n");
+        std::fs::write(wifi::STA_STATE, word).unwrap();
+        d.presence_tick(t0 + Duration::from_secs(3));
+        assert!(d.rearm_deadline.is_none() && !d.selfs.as_ref().unwrap().moved, "nothing moves under a host");
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(std::path::Path::new(wifi::PARKED_FLAG).exists(), "the host left: parked again");
+        d.go_idle(false);
+        d.selfs = None;
+        wifi::set_parked(false);
+        let _ = std::fs::remove_file(SESSION_CFG_FILE);
+        let _ = std::fs::remove_file(wifi::STA_STATE);
+    }
+
+    #[test]
+    fn the_keepers_elsewhere_word_is_read_with_its_age() {
+        let full = "iface=sta0\nstate=joining\nchannel=0\nseen=6 100\nelsewhere=6 100\n";
+        assert_eq!(wifi::elsewhere(full, 120, 30), Some(6));
+        assert_eq!(wifi::elsewhere("elsewhere=11 100\n", 131, 30), None, "older than 30 s");
+        assert_eq!(wifi::elsewhere("elsewhere=11 100\n", 101, 30), Some(11));
+        assert_eq!(wifi::elsewhere("elsewhere=11 200\n", 101, 30), None, "said after now: not this boot's");
+        assert_eq!(wifi::elsewhere("seen=6 100\n", 100, 30), None);
+        assert_eq!(wifi::elsewhere("elsewhere=0 100\n", 100, 30), None);
+        assert_eq!(wifi::elsewhere("elsewhere=x 100\n", 100, 30), None);
+        let s = wifi::parse_sta_state(full);
+        assert!(!s.joined && s.channel == 0 && s.iface == "sta0", "the lines after channel= change nothing else");
+    }
+
+    #[test]
+    fn the_session_config_is_kept_only_while_the_link_is_set_up() {
+        let _flag = presence_flag_lock();
+        let _ = std::fs::remove_file(SESSION_CFG_FILE);
+        let mut d = td();
+        subscribe(&mut d, b"cfg: a\n");
+        assert!(!std::path::Path::new(SESSION_CFG_FILE).exists(), "no link: the config stays ephemeral, as in 2.7.1");
+        d.wifi.conf = Some(wifi::LinkConf::on_hotspot(ocbm_link::LinkKey([1; 32]), "", ""));
+        subscribe(&mut d, b"cfg: b\n");
+        assert_eq!(std::fs::read(SESSION_CFG_FILE).unwrap(), b"cfg: b\n");
+        let _ = std::fs::remove_file(SESSION_CFG_FILE);
+    }
+
+    // ---- M3: a set-up session over the set-up network ----------------------------------------------------------------
+
+    /// A set-up link pushed on `d` as the loop's set-up links are: its output's read end, the host's socket.
+    fn setup_link_on(d: &mut Daemon, id: u64) -> (File, TcpStream) {
+        let (mut l, out, host) = wifi::test_link(id);
+        l.setup = true;
+        d.wifi.links.push(l);
+        (out, host)
+    }
+
+    fn closed(host: &mut TcpStream) -> bool {
+        host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut b = [0u8; 16];
+        matches!(host.read(&mut b), Ok(0) | Err(_))
+    }
+
+    /// Through the loop's own per-frame call (Daemon::link_frame): the set-up session's HELLO and MGMT_WIFI_LINK are
+    /// answered on its link, with CAP_WIFI_LINK alone, and nothing of the daemon's own session changes (its queues,
+    /// sequence, host instance, the install's heard/answered records, USB's output); then the box takes Wi-Fi hosts,
+    /// the window ends, and the set-up link closes.
+    #[test]
+    fn a_set_up_session_is_answered_on_its_link_and_touches_nothing_of_the_session() {
+        let _l = wifi_file_lock();
+        let _flag = presence_flag_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        ap_named();
+        let mut d = td(); // no Wi-Fi mode: the loop's output is USB's
+        d.setup.phase = setup::Phase::Offered(Instant::now() + setup::WINDOW);
+        (d.heard, d.answered) = (false, false); // a fresh boot's: no host heard yet
+        d.send(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_HEARTBEAT]); // a frame queued for USB's host
+        let (seq, queued) = (d.seq, d.out_hi.len());
+        let (mut out, mut host) = setup_link_on(&mut d, 1 << 33);
+        let t = Instant::now();
+        assert!(d.link_frame(0, p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x5e70_0001, b"head unit"), t));
+        assert!(d.link_frame(0, p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x5e70_0001, b"head unit"), t), "a HELLO again (Carlink's 500 ms)");
+        // The hotspot mode's set-up (v1) over the set-up network, as in round 1 (v2's is the next test).
+        assert!(d.link_frame(0, p::CH_MGMT, p::F_SOM | p::F_EOM, &v1(0x41, "Example Hotspot", &"ef".repeat(32)), t));
+        let got = frames_out(&mut out);
+        let acks: Vec<_> = got.iter().filter(|(_, _, pl)| pl.first() == Some(&p::CT_HELLO_ACK)).collect();
+        assert_eq!(acks.len(), 2, "{got:?}");
+        assert_eq!(u32::from_le_bytes([acks[0].2[2], acks[0].2[3], acks[0].2[4], acks[0].2[5]]), p::CAP_WIFI_LINK, "no other capability");
+        let mgmt: Vec<_> = got.iter().filter(|(ch, _, _)| *ch == p::CH_MGMT).map(|(_, _, pl)| pl.clone()).collect();
+        assert_eq!(mgmt, vec![vec![p::MGMT_ACK, p::MGMT_WIFI_LINK, 0]], "{got:?}");
+        assert_eq!(wifi::read_link_conf(wifi::LINK_FILE).map(|c| (c.ssid, c.ap)), Some(("Example Hotspot".to_string(), None)));
+        assert_eq!((d.seq, d.out_hi.len()), (seq, queued), "the session's sequence and queues untouched");
+        assert!(d.host_instance.is_none() && d.host_name.is_none() && !d.heard && !d.answered, "no host for the install's trials");
+        assert!(d.wifi.via.is_none() && d.wifi.usb_out.is_none(), "it never held the box");
+        let (at, came, _) = d.wifi.pending.clone().unwrap();
+        assert_eq!(came, Some(Via::Wifi(1 << 33)));
+        d.wifi_tick(at, false);
+        assert!(d.wifi.on, "the box takes Wi-Fi hosts now");
+        assert!(d.wifi.usb_out.is_some(), "USB's output waits aside, as at a Wi-Fi-mode start");
+        assert_eq!(d.setup.phase, setup::Phase::Over, "one set-up a window");
+        assert!(closed(&mut host), "the set-up link closed after its ACK");
+        d.wifi.stop();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+    }
+
+    /// ADDENDUM 24 over the set-up network: its two messages as before, the v2 answered on the set-up link with the AP
+    /// the head unit then joins; applied, the box listens on that AP and raises it on the band (its set-up network goes).
+    #[test]
+    fn a_set_up_session_takes_a_v2_and_its_ack_names_the_real_ap() {
+        let _l = wifi_file_lock();
+        let _flag = presence_flag_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let root = wifi::AP_ROOT;
+        let _ = std::fs::remove_dir_all(root);
+        std::fs::create_dir_all(format!("{root}/etc/ocbm")).unwrap();
+        std::fs::write(format!("{root}/etc/carplay_ident"), "CarLink-0000\n").unwrap();
+        std::fs::write(format!("{root}/etc/hostapd.conf"), "ssid=CarLink-0000\nwpa_passphrase=example-pass\n").unwrap();
+        let mut d = td();
+        d.setup.phase = setup::Phase::Offered(Instant::now() + setup::WINDOW);
+        let (mut out, mut host) = setup_link_on(&mut d, 1 << 34);
+        let t = Instant::now();
+        assert!(d.link_frame(0, p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x5e70_0002, b"head unit"), t));
+        let v2 = [&[p::MGMT_WIFI_LINK, 2][..], &[0x11; 32], &[0x02]].concat();
+        assert!(d.link_frame(0, p::CH_MGMT, p::F_SOM | p::F_EOM, &v2, t));
+        let got = frames_out(&mut out);
+        let want = "820e000c4361724c696e6b2d303030300c6578616d706c652d70617373";
+        assert!(got.iter().any(|(ch, _, pl)| *ch == p::CH_MGMT && ocbm_link::hex(pl) == want), "{got:?}");
+        let (at, came, _) = d.wifi.pending.clone().unwrap();
+        d.wifi_apply(came, None, at, false);
+        assert!(d.wifi.on && d.wifi.apk.restart && d.wifi.shared.is_some());
+        assert_eq!(d.setup.phase, setup::Phase::Over, "one set-up a window");
+        assert!(closed(&mut host), "the set-up link closed after its ACK");
+        d.wifi.stop();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Two messages and nothing else: the clock, the info (bonded phones' addresses, the serial), the console, a
+    /// subscription or a removal close the set-up link, and nothing is answered or done.
+    #[test]
+    fn a_set_up_session_carries_hello_and_mgmt_wifi_link_and_nothing_else() {
+        let mut d = td();
+        d.setup.phase = setup::Phase::Offered(Instant::now() + setup::WINDOW);
+        let mut settime = vec![p::CT_SETTIME];
+        settime.extend_from_slice(&1_700_000_000u64.to_le_bytes());
+        for (ch, pl) in [
+            (p::CH_CTRL, settime),
+            (p::CH_MGMT, vec![p::MGMT_GET_INFO]),
+            (p::CH_CTRL, vec![p::CT_MODE_SELECT, p::MODE_CONSOLE]),
+            (p::CH_CTRL, vec![p::CT_SUBSCRIBE]),
+            (p::CH_MGMT, vec![p::MGMT_WIFI_LINK]), // the removal: no body
+            (p::CH_FILE, vec![p::FILE_OPEN]),
+        ] {
+            let (mut out, _host) = setup_link_on(&mut d, 1 << 34);
+            assert!(!d.link_frame(0, ch, p::F_SOM | p::F_EOM, &pl, Instant::now()), "ch {ch:#06x} {:02x?}", &pl[..1]);
+            assert!(frames_out(&mut out).is_empty() && d.out_lo.is_empty() && d.out_hi.is_empty(), "nothing answered");
+            d.wifi.links.clear();
+        }
+        assert!(d.wifi.pending.is_none() && d.ptm.is_none() && !d.subscribed);
+    }
+
+    /// TO_LINK from the exchange's end, in all: with no Wi-Fi mode, the window over, and a MGMT_WIFI_LINK stored,
+    /// there is still no set-up link past it. A second set-up link, or one after the window, is closed at once.
+    #[test]
+    fn a_set_up_link_has_its_limit_whatever_the_window_and_only_one_is_open() {
+        let mut d = td();
+        let (_out, mut host) = setup_link_on(&mut d, 1 << 35);
+        wifi::test_opened(&d.wifi.links[0]); // a head unit's: its first record opened
+        assert_eq!(setup::TO_LINK, Duration::from_secs(180), "ADDENDUM 5: the driver compares the code first");
+        let since = d.wifi.links[0].since;
+        d.setup.linked = true; // no exemption once its MGMT_WIFI_LINK was stored
+        d.wifi_tick(since + setup::TO_LINK - Duration::from_secs(1), false);
+        host.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let mut b = [0u8; 16];
+        assert!(matches!(host.read(&mut b), Err(_)), "still open before its limit");
+        d.wifi_tick(since + setup::TO_LINK, false);
+        assert!(closed(&mut host), "closed at TO_LINK, the window over (phase {:?})", d.setup.phase);
+        // The window open, one set-up link already: the next exchange's link is closed at once; and after the window.
+        d.wifi.links.clear();
+        d.setup.phase = setup::Phase::Offered(Instant::now() + setup::WINDOW);
+        let (_out1, _host1) = setup_link_on(&mut d, 1 << 38);
+        let (authed, mut second) = test_authed(1 << 36);
+        d.setup_link(authed);
+        assert!(closed(&mut second) && d.wifi.links.len() == 1, "one set-up link at a time");
+        d.wifi.links.clear();
+        d.setup.phase = setup::Phase::Over;
+        let (authed, mut late) = test_authed(1 << 37);
+        d.setup_link(authed);
+        assert!(closed(&mut late) && d.wifi.links.is_empty(), "none after the window");
+    }
+
+    /// A serializing driver (AccIo::Direct): a link set up over USB starts no listener beside the loop's own reads of
+    /// the device (a silent USB host would stall every Wi-Fi host); ocbmd restarts into Wi-Fi mode once that host is
+    /// quiet. After a set-up on a reader-only start (usb_direct, as the set-up window's start on such a driver is), Wi-Fi
+    /// hosts are taken at once and no USB output is kept: a USB host's frame restarts ocbmd instead.
+    #[test]
+    fn on_a_serializing_driver_no_listener_runs_beside_the_loops_own_reads_of_the_device() {
+        let _l = wifi_file_lock();
+        let c = wifi::LinkConf::on_ap(ocbm_link::LinkKey([0x51; 32]), wifi::Band::G24, None);
+        wifi::store(Some(&c), wifi::LINK_FILE).unwrap();
+        let mut d = td();
+        d.wifi_apply(Some(Via::Usb), None, Instant::now(), true);
+        assert!(!d.wifi.on && d.wifi.listener.is_none() && d.wifi.restart_when_idle, "the listener waits for the next start");
+        // A band change on trial set up so: no trial in this start (it takes no Wi-Fi host); the next start's.
+        let on_trial = wifi::LinkConf::on_ap(c.key.clone(), wifi::Band::G5, Some(wifi::Band::G24));
+        wifi::store(Some(&on_trial), wifi::LINK_FILE).unwrap();
+        let mut d = td();
+        d.wifi_apply(Some(Via::Usb), Some(c.clone()), Instant::now(), true);
+        assert!(d.wifi.trial.is_none() && d.wifi.info().ends_with(",\"band_pending\":true,\"usb_only\":true}"), "on flash, not run here");
+        wifi::store(Some(&c), wifi::LINK_FILE).unwrap();
+        let mut d = td();
+        d.wifi.usb_direct = true;
+        d.wifi_apply(Some(Via::Wifi(1 << 40)), None, Instant::now(), true);
+        assert!(d.wifi.on && d.wifi.usb_out.is_none() && !d.wifi.restart_when_idle, "Wi-Fi hosts at once, nothing kept for USB");
+        d.wifi.stop();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+    }
+
+    // ---- ADDENDUM 7: USB heard on a reader-only start whatever the Wi-Fi hosts did -----------------------------
+
+    /// The tests that write wifi::USB_ONCE_FLAG (a reader-only start's restart for a USB host), one at a time.
+    fn usb_once_lock() -> std::sync::MutexGuard<'static, ()> {
+        static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        L.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A reader-only start's daemon (a driver that serializes reads and writes, Wi-Fi mode): no USB output kept, and a
+    /// USB host's frame restarts ocbmd, where the tests stop at the decision (Daemon::take_box: USB_ONCE_FLAG written).
+    fn td_reader_only() -> Daemon {
+        let mut d = td();
+        d.wifi.on = true;
+        d.wifi.usb_direct = true;
+        d
+    }
+
+    /// The loop's part for `within`: USB's pipe read into the reassembler and each frame to `usb_frame` (main's
+    /// Kind::Acc, line for line), and the reader re-armed every `rearm` (the loop's USB_REARM). True once a USB frame
+    /// made ocbmd restart for one USB-only start; false if the reader's pipe ended (the loop's usb_gone: USB unread
+    /// from then on).
+    fn usb_pump(
+        d: &mut Daemon,
+        from_host: &File,
+        reader: &std::thread::JoinHandle<()>,
+        rearm: Duration,
+        within: Duration,
+    ) -> bool {
+        let mut reasm = p::Reassembler::new();
+        let (mut rbuf, mut plbuf) = (vec![0u8; p::HDR_LEN + p::MAX_PAYLOAD], vec![0u8; p::MAX_PAYLOAD]);
+        let (start, mut rearmed) = (Instant::now(), Instant::now());
+        let restarted = || std::path::Path::new(wifi::USB_ONCE_FLAG).exists();
+        while start.elapsed() < within && !restarted() {
+            if rearmed.elapsed() >= rearm {
+                rearmed = Instant::now();
+                usb_rearm(reader);
+            }
+            let mut src = from_host;
+            match src.read(&mut rbuf) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    reasm.push(&rbuf[..n]);
+                    while let Some((ch, flags, len)) = reasm.next(&mut plbuf) {
+                        d.usb_frame(ch, flags, &plbuf[..len], Instant::now());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => panic!("USB's pipe: {e}"),
+            }
+        }
+        restarted()
+    }
+
+    /// The USB host's HELLO as the bytes it puts on the cable.
+    fn usb_hello(inst: u32) -> Vec<u8> {
+        let mut f = Vec::new();
+        p::frame_into(&mut f, p::CH_CTRL, p::F_SOM | p::F_EOM, 0, &hello(inst, b""));
+        f
+    }
+
+    /// The reader ends once the loop's end of its pipe has gone (only at ocbmd's exit there): re-armed, it looks.
+    fn reader_ends_with_its_pipe(from_host: File, reader: std::thread::JoinHandle<()>) {
+        drop(from_host);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !reader.is_finished() && Instant::now() < deadline {
+            usb_rearm(&reader);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(reader.is_finished(), "the reader ends with the loop's end of its pipe");
+    }
+
+    /// ADDENDUM 7's bench (24 Nov): a Wi-Fi host holds the box and leaves by CT_STOP, another holds it and leaves by a
+    /// dead link (its writer's send failed), then a USB host speaks, and nothing ever answered it. ocbmd's own gate
+    /// takes USB after both (the tests above, and this one); what failed was the reader-only start's one read of the
+    /// device, parked since ocbmd's start, which the driver never completed. The fake: a pipe whose reader sees
+    /// nothing, ever (that read), and the device opened again, where the host's bytes land. Before the re-arm, they
+    /// were never read.
+    #[test]
+    fn a_usb_host_is_heard_after_wifi_hosts_left_though_the_read_parked_before_them_never_completes() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let (stale, stale_w) = cloexec_pipe().unwrap(); // nothing is ever written to it: the read the driver keeps
+        let (fresh, host) = cloexec_pipe().unwrap();
+        let _fresh = fresh.try_clone().unwrap(); // the host's bytes always land, read or not
+        let (from_host, reader) = start_acc_reader(stale, move || fresh.try_clone()).unwrap();
+        let mut d = td_reader_only();
+        let t = Instant::now();
+        // A Wi-Fi host holds the box and leaves by CT_STOP; its link then ends.
+        let (l1, _o1, _h1) = wifi::test_link(1);
+        d.wifi.links.push(l1);
+        assert_eq!(d.admit(Via::Wifi(1), p::CH_CTRL, &hello(0x0100_0001, b""), t), Admit::Take);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x0100_0001, b""));
+        assert_eq!(d.admit(Via::Wifi(1), p::CH_CTRL, &[p::CT_STOP], t), Admit::Take);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        d.link_lost(0);
+        assert_eq!(d.wifi.via, None, "a host that stopped holds nothing");
+        // Another holds it and leaves by a dead link: its writer is gone, the box's next send fails (the bench's "send
+        // failed: Broken pipe"), and the loop drops the link.
+        let (l2, o2, _h2) = wifi::test_link(2);
+        d.wifi.links.push(l2);
+        assert_eq!(d.admit(Via::Wifi(2), p::CH_CTRL, &hello(0x0200_0002, b""), t), Admit::Take);
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x0200_0002, b""));
+        drop(o2);
+        d.drain();
+        d.link_lost(0);
+        assert_eq!(d.wifi.via, None, "a host whose link died holds nothing");
+        // The USB host speaks: heard within the re-arm (the loop's every USB_REARM; here every 200 ms).
+        (&host).write_all(&usb_hello(0x05b0_0001)).unwrap();
+        assert!(
+            usb_pump(&mut d, &from_host, &reader, Duration::from_millis(200), Duration::from_secs(5)),
+            "the USB host's HELLO restarts ocbmd for one USB-only start"
+        );
+        assert!(wifi::take_usb_once());
+        reader_ends_with_its_pipe(from_host, reader);
+        drop(stale_w);
+    }
+
+    /// USB always wins (decision B), also while a Wi-Fi host holds the box, and after a read of the device that ended
+    /// (a gadget torn down or reset: EIO, ENODEV, or here an end of stream): the device is opened again a second
+    /// later. Before, the loop read the pipe's end as "USB gone" and left USB unread until the box was idle.
+    #[test]
+    fn a_usb_host_takes_the_box_from_a_wifi_holder_after_the_read_of_the_device_ended() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let (gone, gone_w) = cloexec_pipe().unwrap();
+        drop(gone_w); // the gadget went: that read ends at once
+        let (fresh, host) = cloexec_pipe().unwrap();
+        let _fresh = fresh.try_clone().unwrap(); // the host's bytes always land, read or not
+        let (from_host, reader) = start_acc_reader(gone, move || fresh.try_clone()).unwrap();
+        let mut d = td_reader_only();
+        let (l, _o, _h) = wifi::test_link(3);
+        d.wifi.links.push(l);
+        assert_eq!(d.admit(Via::Wifi(3), p::CH_CTRL, &hello(0x0300_0003, b""), Instant::now()), Admit::Take);
+        assert_eq!(d.wifi.via, Some(Via::Wifi(3)));
+        (&host).write_all(&usb_hello(0x05b0_0002)).unwrap();
+        assert!(
+            usb_pump(&mut d, &from_host, &reader, USB_REARM, Duration::from_secs(5)),
+            "the USB host's HELLO restarts ocbmd for one USB-only start, a Wi-Fi host holding the box or not"
+        );
+        assert!(wifi::take_usb_once());
+        reader_ends_with_its_pipe(from_host, reader);
+    }
+
+    // ---- 1 Dec 2026: a reader-only start takes a USB host at its HELLO, or at frames that keep coming --------------
+
+    /// Has a reader-only start decided to restart for one USB-only start (Daemon::take_box: USB_ONCE_FLAG written)?
+    fn usb_once_set() -> bool {
+        std::path::Path::new(wifi::USB_ONCE_FLAG).exists()
+    }
+
+    /// Frames a USB host sends that are no HELLO: a heartbeat, a CT_STOP and a MGMT request.
+    fn no_hellos() -> [(u16, Vec<u8>); 3] {
+        [(p::CH_CTRL, vec![p::CT_HEARTBEAT]), (p::CH_CTRL, vec![p::CT_STOP]), (p::CH_MGMT, vec![p::MGMT_GET_INFO])]
+    }
+
+    /// (a) On a reader-only start a CT_HEARTBEAT, a CT_STOP or a MGMT request on USB is no host's: alone or together,
+    /// each is set aside (not handled: nothing answered, no host frame noted) and nothing restarts. A host's HELLO
+    /// restarts ocbmd for one USB-only start.
+    #[test]
+    fn on_a_reader_only_start_a_heartbeat_stop_or_mgmt_frame_is_set_aside_and_a_hello_restarts() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let mut d = td_reader_only();
+        let t0 = Instant::now();
+        // Each alone, more than USB_LIVE_GAP apart (a run of its own each), then the three at once.
+        for (i, (ch, pl)) in no_hellos().iter().enumerate() {
+            d.usb_frame(*ch, p::F_SOM | p::F_EOM, pl, t0 + (wifi::USB_LIVE_GAP + Duration::from_secs(1)) * i as u32);
+            assert!(!usb_once_set(), "frame {i} alone: no restart");
+        }
+        let t1 = t0 + Duration::from_secs(60);
+        for (ch, pl) in no_hellos() {
+            d.usb_frame(ch, p::F_SOM | p::F_EOM, &pl, t1);
+        }
+        assert!(!usb_once_set(), "the three together: no restart");
+        assert_eq!(d.wifi.usb_aside, 6, "all six set aside");
+        assert!(sent(&mut d).is_empty() && sent_lo(&mut d).is_empty(), "nothing answered: none was handled");
+        assert!(d.last_frame.is_none() && d.wifi.via.is_none(), "no host frame noted, nobody holds the box");
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x05b0_0003, b""), t1 + Duration::from_secs(1));
+        assert!(wifi::take_usb_once(), "a host's HELLO restarts ocbmd for one USB-only start");
+    }
+
+    /// (b) The 1 Dec 2026 bench as a test. Back to Wi-Fi hosts after a USB host's CT_STOP and 10 s of quiet, the
+    /// reader-only start's first read of the device failed ("USB's read ended (read failed: Resource temporarily
+    /// unavailable (os error 11))"), and the device opened again handed it a frame left over from before: the start
+    /// went straight back to USB only, three times, and TCP 7020 never stayed open. The fake: an empty O_NONBLOCK
+    /// pipe whose write end stays open (EAGAIN at once), then a pipe already holding a CT_STOP and a heartbeat (the last
+    /// host's sequence numbers). Both are set aside and nothing restarts within 3 s; then a host's HELLO restarts it.
+    #[test]
+    fn leftover_frames_after_a_failed_read_are_set_aside_and_a_hello_still_restarts() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let (empty, _empty_w) = cloexec_pipe().unwrap(); // its write end kept open: no end of stream, EAGAIN
+        set_nonblocking(&empty);
+        let (fresh, host) = cloexec_pipe().unwrap();
+        let _fresh = fresh.try_clone().unwrap(); // the host's bytes always land, read or not
+        let mut kept = Vec::new();
+        p::frame_into(&mut kept, p::CH_CTRL, p::F_SOM | p::F_EOM, 811, &[p::CT_STOP]);
+        p::frame_into(&mut kept, p::CH_CTRL, p::F_SOM | p::F_EOM, 812, &[p::CT_HEARTBEAT]);
+        (&host).write_all(&kept).unwrap();
+        let (from_host, reader) = start_acc_reader(empty, move || fresh.try_clone()).unwrap();
+        let mut d = td_reader_only();
+        assert!(!usb_pump(&mut d, &from_host, &reader, USB_REARM, Duration::from_secs(3)), "no restart within 3 s");
+        assert_eq!(d.wifi.usb_aside, 2, "the kept CT_STOP and heartbeat were read, and set aside");
+        (&host).write_all(&usb_hello(0x05b0_0004)).unwrap();
+        assert!(usb_pump(&mut d, &from_host, &reader, USB_REARM, Duration::from_secs(5)), "a host's HELLO restarts it");
+        assert!(wifi::take_usb_once());
+        reader_ends_with_its_pipe(from_host, reader);
+    }
+
+    /// usb_listen's word after a read that failed: the first whole frame header to follow, across reads and past bytes
+    /// that are none, by its channel and sequence number; at most a header's worth kept while none has come.
+    #[test]
+    fn the_first_frame_header_after_a_failed_read_is_found_across_reads() {
+        let mut f = Vec::new();
+        p::frame_into(&mut f, p::CH_MGMT, p::F_SOM | p::F_EOM, 812, &[p::MGMT_GET_INFO]);
+        let mut seen = Vec::new();
+        assert_eq!(first_header(&mut seen, &[0x55; 40]), None, "no header in these");
+        assert_eq!(seen.len(), p::HDR_LEN - 1, "a header's worth at most kept");
+        assert_eq!(first_header(&mut seen, &f[..7]), None, "half a header");
+        assert_eq!(first_header(&mut seen, &f[7..]), Some((p::CH_MGMT, 812)), "its other half in the next read");
+    }
+
+    /// (c) A reader-only start that offers the set-up network (M3 on a driver that serializes reads and writes, main's
+    /// `setup_on`: no link yet, so no Wi-Fi host either): a heartbeat on USB, or a leftover CT_STOP, is no host speaking.
+    /// The window, its set-up link and its network stay, and nothing restarts. A host's HELLO ends the window and its
+    /// link and restarts ocbmd for one USB-only start, as any USB frame did before. (A start on the relay threads still
+    /// ends its window at any USB frame: a_usb_frame_ends_the_set_up_window_and_its_links_and_is_taken.)
+    #[test]
+    fn a_reader_only_starts_set_up_window_survives_a_heartbeat_and_ends_at_a_hello() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let mut d = td();
+        d.wifi.usb_direct = true;
+        d.setup.phase = setup::Phase::Offered(Instant::now() + setup::WINDOW);
+        let (_out, mut host) = setup_link_on(&mut d, 1 << 44);
+        let t = Instant::now();
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_HEARTBEAT], t);
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP], t + Duration::from_millis(500));
+        assert!(matches!(d.setup.phase, setup::Phase::Offered(_)), "the window goes on: {:?}", d.setup.phase);
+        assert!(!d.wifi.links[0].is_closed() && !usb_once_set(), "its set-up link too, and nothing restarts");
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x05b0_0005, b""), t + Duration::from_secs(1));
+        assert_eq!(d.setup.phase, setup::Phase::Over, "a host's HELLO ends the window");
+        assert!(closed(&mut host), "and its set-up link");
+        assert!(wifi::take_usb_once(), "and restarts ocbmd for one USB-only start");
+    }
+
+    /// (e) A host whose session outlived an ocbmd relaunch (the supervisor's L2 restart, a respawn) beats on at 1 Hz
+    /// with no HELLO: its beats restart ocbmd once they have kept coming USB_LIVE_FOR, at the fourth beat 3 s on, and
+    /// not before. The USB-only start then answers a beat with SEV_HOST_GONE, and the host SUBSCRIBEs again.
+    #[test]
+    fn a_1_hz_heartbeat_with_no_hello_restarts_after_about_3_s_and_not_before() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let mut d = td_reader_only();
+        let t0 = Instant::now();
+        let beat = |d: &mut Daemon, s: u64| {
+            d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_HEARTBEAT], t0 + Duration::from_secs(s));
+        };
+        for s in 0..3 {
+            beat(&mut d, s);
+            assert!(!usb_once_set(), "the beat at {s} s: not yet");
+        }
+        beat(&mut d, 3);
+        assert!(wifi::take_usb_once(), "the beat at 3 s: a live host; ocbmd restarts for one USB-only start");
+        // That start (no usb_direct, the link stored): the host's next beat is answered.
+        let mut d = td_usb_only(Instant::now());
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_HEARTBEAT], Instant::now());
+        assert!(
+            sent(&mut d).iter().any(|(_, _, pl)| pl[..] == [p::CT_SESSION_EVENT, p::SEV_HOST_GONE]),
+            "SEV_HOST_GONE: the host SUBSCRIBEs again"
+        );
+    }
+
+    /// (f) A burst of leftover frames within 1 s (heartbeats, a CT_STOP, a touch, a MGMT request), then silence: never
+    /// a restart, however long the start runs on.
+    #[test]
+    fn a_burst_of_leftover_frames_then_silence_never_restarts() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let mut d = td_reader_only();
+        let t0 = Instant::now();
+        let mut kinds = no_hellos().to_vec();
+        kinds.push((p::CH_INPUT, vec![0; 12]));
+        for i in 0..10u32 {
+            let (ch, pl) = &kinds[i as usize % kinds.len()];
+            d.usb_frame(*ch, p::F_SOM | p::F_EOM, pl, t0 + Duration::from_millis(100) * i);
+        }
+        for s in [1, 5, 60, 3600] {
+            d.wifi_tick(t0 + Duration::from_secs(s), true);
+        }
+        assert!(!usb_once_set(), "no restart");
+        assert_eq!(d.wifi.usb_aside, 10, "all ten set aside");
+    }
+
+    /// (g) Two bursts more than USB_LIVE_GAP apart do not add up to a live host, though together they span more than
+    /// USB_LIVE_FOR: a host's beat is frames that keep coming, not frames now and then.
+    #[test]
+    fn two_bursts_more_than_2_s_apart_are_no_live_host() {
+        let _once = usb_once_lock();
+        let _ = std::fs::remove_file(wifi::USB_ONCE_FLAG);
+        let mut d = td_reader_only();
+        let t0 = Instant::now();
+        for ms in [0, 400, 800, 1_000, 3_100, 3_500, 3_900, 4_300] {
+            d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_HEARTBEAT], t0 + Duration::from_millis(ms));
+        }
+        assert!(!usb_once_set(), "2.1 s between the bursts: two runs, no restart");
+        let run = d.wifi.usb_run.map(|r| (r.frames, r.first));
+        assert_eq!(run, Some((4, t0 + Duration::from_millis(3_100))), "the second burst a run of its own");
+    }
+
+    // ---- 30 Nov 2026: a USB-only start goes back to Wi-Fi hosts once its USB host has left --------------------------
+
+    /// The tests that write or read wifi::BACK_AFTER_STOP_FLAG (the exits after a USB host's CT_STOP), one at a time.
+    fn back_after_stop_lock() -> std::sync::MutexGuard<'static, ()> {
+        static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        L.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A USB-only start's daemon (main: a USB host took the box on a serializing driver, a link stored): no Wi-Fi side,
+    /// and its USB host away from `t` until its HELLO or SUBSCRIBE (wifi::Side::back).
+    fn td_usb_only(t: Instant) -> Daemon {
+        let mut d = td();
+        d.wifi.conf = Some(wifi::LinkConf::on_ap(ocbm_link::LinkKey([0x52; 32]), wifi::Band::G24, None));
+        d.wifi.back = Some(t);
+        d
+    }
+
+    /// The truck, 30 Nov: Carlink fell back to USB, the adapter went USB only, Carlink's CT_STOP left it there ("14 s
+    /// of silence", no restart) and every Wi-Fi try was refused for the rest of the boot. Now: once its USB host has
+    /// said CT_STOP, HOLD_SILENCE with no USB frame (a frame after it starts the time again) and no host's session
+    /// takes the box back to Wi-Fi hosts; a start whose USB host never spoke goes back as well. The alarm that ends a
+    /// read the driver keeps follows the time (here its field: the tests send no signal). After its host's CT_STOP the
+    /// exit leaves the mark that keeps the next start from paging a phone (the owner's decision, 30 Nov); with no host
+    /// in the start, none.
+    #[test]
+    fn a_usb_only_start_goes_back_to_wifi_hosts_once_its_usb_host_has_left_and_usb_is_quiet() {
+        let _flag = presence_flag_lock();
+        let _mark = back_after_stop_lock();
+        let _ = std::fs::remove_file(wifi::BACK_AFTER_STOP_FLAG);
+        let t0 = Instant::now();
+        let mut d = td_usb_only(t0);
+        assert_eq!(d.back_at(), Some(t0 + wifi::HOLD_SILENCE), "no host yet: from the start");
+        d.wifi_tick(t0 + wifi::HOLD_SILENCE - Duration::from_millis(1), true);
+        assert!(d.wifi.back.is_some(), "not before");
+        assert_eq!(d.wifi.wake, Some(t0 + wifi::HOLD_SILENCE), "the alarm set for it");
+        d.wifi_tick(t0 + wifi::HOLD_SILENCE, true);
+        assert!(d.wifi.back.is_none(), "back to Wi-Fi hosts (the tests stop at the decision)");
+        assert!(!wifi::take_back_after_stop(), "no host ended a session here: the next start's own session runs");
+        // A host's session, then its CT_STOP.
+        let mut d = td_usb_only(Instant::now());
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x0700_0001, b""), Instant::now());
+        subscribe(&mut d, b"cfg: usb\n");
+        assert!(d.present && d.back_at().is_none());
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        let stop = d.wifi.back.expect("its CT_STOP: away from now");
+        assert!(!d.present && d.back_at() == Some(stop + wifi::HOLD_SILENCE));
+        d.wifi_tick(stop + Duration::from_secs(1), true);
+        assert_eq!(d.wifi.wake, Some(stop + wifi::HOLD_SILENCE));
+        // A USB frame after it (a late beat): the quiet time runs from it.
+        d.last_frame = Some(stop + Duration::from_secs(5));
+        d.wifi_tick(stop + Duration::from_secs(14), true);
+        assert!(d.wifi.back.is_some() && d.wifi.wake == Some(stop + Duration::from_secs(15)), "the alarm moved with it");
+        assert!(!std::path::Path::new(wifi::BACK_AFTER_STOP_FLAG).exists(), "no mark before the exit");
+        d.wifi_tick(stop + Duration::from_secs(15), true);
+        assert!(d.wifi.back.is_none(), "back");
+        assert!(wifi::take_back_after_stop(), "after its CT_STOP: the next start begins no session without a host");
+        assert!(!wifi::take_back_after_stop(), "taken once");
+        let _ = std::fs::remove_file(CARPLAY_CFG_FILE);
+    }
+
+    /// A link set up over USB on such a driver restarts ocbmd once its USB host is quiet (restart_when_idle), which
+    /// after that host's CT_STOP comes before the return: the same mark, so the start it restarts into pages no phone
+    /// either. A host whose heartbeat stopped (no CT_STOP) ended nothing on purpose: no mark.
+    #[test]
+    fn a_link_set_up_over_usb_restarts_after_its_hosts_ct_stop_with_the_same_mark() {
+        let _flag = presence_flag_lock();
+        let _mark = back_after_stop_lock();
+        let _ = std::fs::remove_file(wifi::BACK_AFTER_STOP_FLAG);
+        // A plain USB start (no link at its start) whose host set the link up over USB: Wi-Fi hosts from the next start.
+        let usb_set_up = || {
+            let mut d = td();
+            d.wifi.conf = Some(wifi::LinkConf::on_ap(ocbm_link::LinkKey([0x53; 32]), wifi::Band::G24, None));
+            d.wifi.restart_when_idle = true;
+            d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x0700_0003, b""), Instant::now());
+            subscribe(&mut d, b"cfg: usb\n");
+            d
+        };
+        let mut d = usb_set_up();
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        let stop = d.wifi.back.expect("its CT_STOP");
+        d.last_frame = Some(stop);
+        d.wifi_tick(stop + wifi::HOLD_SILENCE - Duration::from_millis(1), true);
+        assert!(!std::path::Path::new(wifi::BACK_AFTER_STOP_FLAG).exists(), "not before");
+        d.wifi_tick(stop + wifi::HOLD_SILENCE, true);
+        assert!(wifi::take_back_after_stop(), "the restart after its CT_STOP: the next start pages no phone");
+        // Its heartbeat stopped instead.
+        let mut d = usb_set_up();
+        d.go_idle(true);
+        let t = Instant::now();
+        d.last_frame = Some(t);
+        d.wifi_tick(t + wifi::HOLD_SILENCE, true);
+        assert!(!d.present && !wifi::take_back_after_stop(), "no CT_STOP: the next start's own session runs");
+        let _ = std::fs::remove_file(CARPLAY_CFG_FILE);
+    }
+
+    /// The start ocbmd goes back to after its USB host's CT_STOP (the mark taken) begins no session without a host: no
+    /// presence, no parked mark, no phone paged, and the boot's M2 not spent. A host's SUBSCRIBE then starts its own
+    /// session, as with M2 switched off, and its CT_STOP ends it at once (no hold). Any other start in Wi-Fi mode begins
+    /// the adapter's own session as at power-up; a start not in Wi-Fi mode, none.
+    #[test]
+    fn the_start_after_a_usb_hosts_ct_stop_pages_no_phone_until_a_host_comes() {
+        let _flag = presence_flag_lock();
+        let _ = std::fs::remove_file(SELF_OVER_FILE);
+        std::fs::write(SESSION_CFG_FILE, b"cfg: kept\n").unwrap();
+        let parked = || std::path::Path::new(wifi::PARKED_FLAG).exists();
+        wifi::set_parked(false);
+        let mut d = td_wifi();
+        d.self_session_at_start(true, Instant::now());
+        assert!(!d.present && d.selfs.is_none() && !parked(), "no session without a host: no phone paged");
+        assert!(self_start_wanted(), "the boot's own session not spent: a later start's runs");
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x2200_0003, b""));
+        subscribe(&mut d, b"cfg: kept\n");
+        assert!(d.present && d.subscribed && d.selfs.is_none(), "the host's own session");
+        assert_eq!(std::fs::read_to_string(HOST_PRESENT_FLAG).unwrap().trim(), "1", "the supervisor's session start");
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(!d.present && d.selfs.is_none(), "its CT_STOP ends it at once");
+        // Any other Wi-Fi-mode start: the adapter's own session, as at power-up.
+        let mut d = td_wifi();
+        d.self_session_at_start(false, Instant::now());
+        assert!(d.present && d.selfs.is_some() && parked(), "M2 as before");
+        wifi::set_parked(false);
+        // Not in Wi-Fi mode (no link, a USB-only start): none either way.
+        let mut d = td();
+        d.self_session_at_start(false, Instant::now());
+        assert!(!d.present && d.selfs.is_none());
+        let _ = std::fs::remove_file(SESSION_CFG_FILE);
+        let _ = std::fs::remove_file(CARPLAY_CFG_FILE);
+    }
+
+    /// Never while a USB host is there: from its HELLO (or SUBSCRIBE) the start stays USB only, session or not, silent
+    /// or not (heartbeats are frames; a silence past the grace is the heartbeat watchdog's, and its host GONE sends
+    /// nothing back), until its CT_STOP; nor while a session's re-arm is pending; never in Wi-Fi mode or with no link.
+    /// The alarm is cancelled at the HELLO, so it never lands in a session's reads.
+    #[test]
+    fn a_usb_host_that_is_there_keeps_a_usb_only_start_whatever_its_silence() {
+        let _flag = presence_flag_lock();
+        let t0 = Instant::now();
+        let mut d = td_usb_only(t0);
+        d.wifi_tick(t0, true);
+        assert!(d.wifi.wake.is_some());
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &hello(0x0700_0002, b""), t0);
+        assert!(d.wifi.back.is_none() && d.back_at().is_none(), "a HELLO: USB holds this start");
+        d.wifi_tick(t0, true);
+        assert_eq!(d.wifi.wake, None, "the alarm cancelled");
+        d.wifi_tick(t0 + Duration::from_secs(3600), true);
+        assert!(d.wifi.back.is_none(), "a host that spoke and went silent (a console, `ocbm-host info`): no restart");
+        subscribe(&mut d, b"cfg: usb\n");
+        d.go_idle(true); // its heartbeats stopped past the grace
+        d.wifi_tick(t0 + Duration::from_secs(3600), true);
+        assert!(d.wifi.back.is_none() && !d.present, "the watchdog's GONE sends nothing back");
+        // Its CT_STOP, then a host's SUBSCRIBE with no HELLO (one subscribed to the ocbmd before, heartbeating on): it
+        // is there as one with a HELLO is.
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(d.wifi.back.is_some());
+        subscribe(&mut d, b"cfg: usb\n");
+        assert!(d.present && d.wifi.back.is_none() && d.back_at().is_none(), "a session: never");
+        // A session up, or its re-arm pending: never, whatever the time says.
+        d.wifi.back = Some(t0);
+        assert_eq!(d.back_at(), None, "presence");
+        d.present = false;
+        d.rearm_deadline = Some(t0);
+        assert_eq!(d.back_at(), None, "a re-arm pending");
+        d.rearm_deadline = None;
+        assert!(d.back_at().is_some());
+        // Wi-Fi mode, or no link: a CT_STOP sends nothing back.
+        let mut d = td_wifi();
+        d.wifi.conf = Some(wifi::LinkConf::on_ap(ocbm_link::LinkKey([0x52; 32]), wifi::Band::G24, None));
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(d.wifi.back.is_none() && d.back_at().is_none(), "Wi-Fi mode");
+        d.wifi.on = false;
+        d.wifi.conf = None;
+        d.handle(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_STOP]);
+        assert!(d.wifi.back.is_none(), "no link: the USB daemon of 2.7.1");
+        d.wifi.back = Some(t0);
+        assert_eq!(d.back_at(), None, "  and nothing to go back to");
+        let _ = std::fs::remove_file(CARPLAY_CFG_FILE);
+    }
+
+    /// MGMT_INFO's `wifi_link` says which: `usb_only` last, true in a USB-only start, false in Wi-Fi mode, and no such
+    /// key with no link (round 1's object, byte for byte).
+    #[test]
+    fn mgmt_info_says_usb_only_with_a_link_and_nothing_without_one() {
+        let mut d = td_usb_only(Instant::now());
+        assert!(d.wifi.info().ends_with(",\"band_pending\":false,\"usb_only\":true}"), "{}", d.wifi.info());
+        assert!(d.box_info_json().contains(",\"usb_only\":true}}"), "the last key of the last object");
+        d.wifi.conf = Some(wifi::LinkConf::on_hotspot(ocbm_link::LinkKey([0x52; 32]), "net", &"cd".repeat(32)));
+        assert!(d.wifi.info().starts_with("{\"mode\":\"hotspot\"") && d.wifi.info().ends_with(",\"usb_only\":true}"));
+        d.wifi.on = true;
+        assert!(d.wifi.info().ends_with(",\"usb_only\":false}"), "Wi-Fi mode: {}", d.wifi.info());
+        d.wifi.on = false;
+        d.wifi.conf = None;
+        assert!(d.wifi.info().starts_with("{\"mode\":\"off\"") && !d.wifi.info().contains("usb_only"), "{}", d.wifi.info());
+    }
+
+    /// The set-up code's digits as the armed btd would read them, None with no file.
+    fn code_up() -> Option<String> {
+        std::fs::read_to_string(setup::CODE_FILE).ok().map(|t| t.trim().to_string())
+    }
+
+    /// The window open, and a set-up link `id` whose exchange gave the note's fixed points (its code: 2092).
+    fn setup_session(d: &mut Daemon, id: u64) -> (File, TcpStream) {
+        let (_, host_pub) = ocbm_link::setup_keypair_from(&[0x11; 32]).unwrap();
+        let (_, box_pub) = ocbm_link::setup_keypair_from(&[0x22; 32]).unwrap();
+        d.setup.transcripts.lock().unwrap().push((id, ocbm_link::Transcript { host_pub, box_pub }));
+        setup_link_on(d, id)
+    }
+
+    /// ADDENDUM 5: the code goes on the adapter's Bluetooth only once the set-up link's first record has opened (the
+    /// head unit holds the exchange's keys), stays while the session runs, and comes off when it ends: here its link
+    /// dying; a USB host speaking, the ACK's apply and the abuse limit take it off too (below). Nothing on flash.
+    #[test]
+    fn a_set_up_code_goes_on_bluetooth_at_the_first_record_and_off_when_the_session_ends() {
+        let _c = setup::code_file_lock();
+        let _ = std::fs::remove_file(setup::CODE_FILE);
+        let mut d = td();
+        d.setup.phase = setup::Phase::Offered(Instant::now() + setup::WINDOW);
+        let (_out, _host) = setup_session(&mut d, 1 << 41);
+        let t = d.wifi.links[0].since;
+        d.wifi_tick(t + Duration::from_millis(500), false);
+        assert_eq!((d.setup.code_for, code_up()), (None, None), "no record yet: no code");
+        wifi::test_opened(&d.wifi.links[0]);
+        d.wifi_tick(t + Duration::from_secs(1), false);
+        assert_eq!(d.setup.code_for, Some(1 << 41));
+        assert_eq!(code_up().as_deref(), Some("2092"), "the transcript's code, for the armed btd");
+        d.wifi_tick(t + Duration::from_secs(170), false);
+        assert_eq!(code_up().as_deref(), Some("2092"), "up while the session runs, past the old 60 s");
+        d.link_lost(0);
+        assert_eq!((d.setup.code_for, code_up()), (None, None), "the session over: the normal name back");
+        assert_eq!(d.setup.failed, 1, "it showed a code and set nothing up");
+        assert!(d.setup.active(), "the window goes on for the next client");
+        // A USB host speaking ends the next session's code at once, and the window.
+        let (_out, _host) = setup_session(&mut d, 1 << 42);
+        wifi::test_opened(&d.wifi.links[0]);
+        d.wifi_tick(Instant::now(), false);
+        assert_eq!(code_up().as_deref(), Some("2092"));
+        d.usb_frame(p::CH_CTRL, p::F_SOM | p::F_EOM, &[p::CT_HEARTBEAT], Instant::now());
+        assert_eq!((d.setup.code_for, code_up(), &d.setup.phase), (None, None, &setup::Phase::Over));
+        d.link_lost(0);
+        assert_eq!(d.setup.failed, 1, "a session the window's end cut is no failed one");
+    }
+
+    /// The set-up session's MGMT_WIFI_LINK stored and applied: the code comes off with the window, and that session is
+    /// no failed one.
+    #[test]
+    fn a_set_up_that_is_done_takes_its_code_off_and_counts_no_failure() {
+        let _l = wifi_file_lock();
+        let _c = setup::code_file_lock();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        ap_named();
+        let mut d = td();
+        d.setup.phase = setup::Phase::Offered(Instant::now() + setup::WINDOW);
+        let (_out, _host) = setup_session(&mut d, 1 << 43);
+        wifi::test_opened(&d.wifi.links[0]);
+        d.wifi_tick(Instant::now(), false);
+        assert_eq!(code_up().as_deref(), Some("2092"));
+        assert!(d.link_frame(0, p::CH_MGMT, p::F_SOM | p::F_EOM, &v2(0x43, 0x02), Instant::now()));
+        let (at, _, _) = d.wifi.pending.clone().unwrap();
+        d.wifi_tick(at, false);
+        assert_eq!((d.setup.code_for, code_up(), &d.setup.phase), (None, None, &setup::Phase::Over), "done: off with the window");
+        d.link_lost(0);
+        assert_eq!(d.setup.failed, 0);
+        d.wifi.stop();
+        let _ = std::fs::remove_file(wifi::LINK_FILE);
+        let _ = std::fs::remove_dir_all(wifi::AP_ROOT);
+    }
+
+    /// A set-up link whose first record has not opened 6 s after its exchange is closed (bytes but no record: no
+    /// Carlink, which keeps alive after 1 s), no code shown and no failure counted; one that opened keeps its 180 s.
+    /// 6 s, the link's dead rule's figure (3 s before 1 Dec 2026): 5.6 s with no record keeps it.
+    #[test]
+    fn a_set_up_link_with_no_record_in_six_seconds_is_closed_and_shows_nothing() {
+        let _c = setup::code_file_lock();
+        let mut d = td();
+        d.setup.phase = setup::Phase::Offered(Instant::now() + setup::WINDOW);
+        let (_out, mut host) = setup_session(&mut d, 1 << 44);
+        let t = d.wifi.links[0].since;
+        assert_eq!(setup::FIRST_RECORD_WITHIN, Duration::from_secs(6));
+        d.wifi_tick(t + Duration::from_millis(5_600), false);
+        host.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let mut b = [0u8; 16];
+        assert!(matches!(host.read(&mut b), Err(_)), "still open 5.6 s on");
+        d.wifi_tick(t + setup::FIRST_RECORD_WITHIN - Duration::from_millis(100), false);
+        assert!(matches!(host.read(&mut b), Err(_)), "still open within its 6 s");
+        d.wifi_tick(t + setup::FIRST_RECORD_WITHIN, false);
+        assert!(closed(&mut host), "no record in 6 s: closed");
+        assert_eq!(d.setup.code_for, None);
+        d.link_lost(0);
+        assert_eq!((d.setup.failed, code_up()), (0, None), "it never showed a code");
+    }
+
+    /// The abuse limit: the fifth session in one window that showed a code and set nothing up closes the set-up network,
+    /// and no ocbmd offers it again before the next power-up.
+    #[test]
+    fn five_sessions_that_showed_a_code_and_set_nothing_up_close_the_set_up_network_until_the_next_power_up() {
+        let _c = setup::code_file_lock();
+        let _ = std::fs::remove_file(setup::CLOSED_FOR_BOOT);
+        let mut d = td();
+        d.setup.phase = setup::Phase::Offered(Instant::now() + setup::WINDOW);
+        for n in 1..=setup::FAILED_LIMIT {
+            let (_out, _host) = setup_session(&mut d, (1 << 45) + u64::from(n));
+            wifi::test_opened(&d.wifi.links[0]);
+            d.wifi_tick(Instant::now(), false);
+            assert!(code_up().is_some(), "session {n}: its code (a second handshake replaces the first's)");
+            d.link_lost(0);
+            assert_eq!(d.setup.failed, n);
+            assert_eq!(d.setup.active(), n < setup::FAILED_LIMIT, "after session {n}");
+        }
+        assert_eq!((&d.setup.phase, code_up()), (&setup::Phase::Over, None));
+        assert!(std::path::Path::new(setup::CLOSED_FOR_BOOT).exists(), "kept for this power-up (tmpfs)");
+        assert!(!setup::wanted(), "no window again before the next power-up");
+        let _ = std::fs::remove_file(setup::CLOSED_FOR_BOOT);
+    }
+
+    /// The 10 minutes over with a session in progress: no new client, but the set-up network stays until that session
+    /// ends (within its own 180 s), then goes. With none in progress it goes at once.
+    #[test]
+    fn a_session_in_progress_at_the_window_s_end_may_finish_then_the_network_goes() {
+        let _c = setup::code_file_lock();
+        let mut d = td();
+        let due = Instant::now();
+        d.setup.phase = setup::Phase::Offered(due);
+        let (_out, mut host) = setup_session(&mut d, 1 << 46);
+        wifi::test_opened(&d.wifi.links[0]);
+        d.wifi_tick(due, false);
+        d.setup_tick(due);
+        assert_eq!(d.setup.phase, setup::Phase::Finishing);
+        assert!(d.setup.up() && !d.setup.active(), "up for the session, taking no one new");
+        host.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let mut b = [0u8; 16];
+        assert!(matches!(host.read(&mut b), Err(_)), "the session goes on");
+        assert_eq!(code_up().as_deref(), Some("2092"), "its code stays up");
+        let (authed, mut late) = test_authed(1 << 47);
+        d.setup_link(authed);
+        assert!(closed(&mut late), "no new set-up link after the 10 minutes");
+        d.link_lost(0);
+        assert_eq!((&d.setup.phase, code_up()), (&setup::Phase::Over, None), "its end takes the network down");
+        let mut d = td();
+        d.setup.phase = setup::Phase::Offered(due);
+        d.setup_tick(due);
+        assert_eq!(d.setup.phase, setup::Phase::Over, "nothing in progress: down at once");
+    }
+
+    /// A finished exchange as the listener hands it over, and the host's end of its socket.
+    fn test_authed(id: u64) -> (wifi::Authed, TcpStream) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (stream, peer) = l.accept().unwrap();
+        let session = ocbm_link::Session { tx: ocbm_link::Sealer::new(&[1; 32]), rx: ocbm_link::Opener::new(&[2; 32]) };
+        (wifi::Authed { id, peer, stream, session }, host)
     }
 }

@@ -805,6 +805,142 @@ canonical control, box-autonomous page-on-boot) are **not** open items and are n
 
 ### Wireless transport — the RCS DataStream and the BT→WiFi path
 
+- **The Wi-Fi link (branch `wifi-link`, 24-28 Nov 2026): built and unit-tested, NOT benched in its round-3 form.** Two
+  modes since 28 Nov: the hotspot mode (MGMT_WIFI_LINK v1: the adapter a station on the phone's hotspot, the head unit
+  on the same hotspot; retired 27 Nov, restored on the owner's word 28 Nov) and mode `ap` (v2: the head unit on the
+  adapter's own AP; docs/wireless/01_BT_AND_RADIO.md, "The Wi-Fi link in mode ap"). Open: (1) THE 2.4 GHZ FAULT, ROOT
+  CAUSE FOUND 28 Nov (ADDENDUM 29): the IW416 firmware's energy detect (ED-MAC) read every 2.4 GHz channel 92-100 % busy
+  on this board, so the AP sent nothing and the station's joins crawled or failed (ADDENDA 10-28's fault, on two units).
+  With a link set up `ocbmd edmac` turns it off before the first 2.4 GHz use of each driver load
+  (docs/wireless/01_BT_AND_RADIO.md, "The IW416's 2.4 GHz energy detect"). Benched by hand on the dev adapter (a bench
+  tool, three boots): the 2.4 GHz AP on the air, a client join with DHCP and no ping loss. Not yet: the shipped carrier
+  on the box, the truck's unit, a phone or a head unit on the 2.4 GHz AP, CarPlay over it, more than 8 minutes; and one
+  hard reset, unexplained, about 75 s after NXP's ETSI values were sent by hand (not repeated). **REGULATORY, CLOSED
+  1 Dec 2026, the owner's decision: shipped as is.** OCBM serves vehicles in the United States only, with no regional
+  variants. Energy detect is a regulatory requirement in ETSI countries; this build turns it off, on both bands until
+  the driver loads again, whenever a Wi-Fi link is set up (adapters with no link keep the firmware's default); NXP's own
+  ETSI values silence this board as the default does. The README and the 3.0.0 release notes say so in one sentence
+  each; (2) the hotspot mode (round 1's
+  code, its bench levers dropped), with the fix: the station's join at 2.4 GHz (the owner's truck runs its hotspot
+  there), the AP following the station's channel (ADDENDUM 6: never a radar channel, 20 MHz at 2.4 GHz, one channel
+  shared by the phone's CarPlay, the station and the head unit), the adapter's own session waiting for the station's
+  first look at power-up (ADDENDUM 9), the hidden hotspot found by its kept address (ADDENDUM 11), the waits and the
+  hold around hostapd's start (ADDENDUM 13, its defaults); WPA3-only hotspots are not supported (WPA2 and mixed are: the
+  box gets the PBKDF2 hash, the supplicant has no SAE); the bundled supplicant (`/usr/sbin/ocbm-wpa_supplicant`,
+  wpa_supplicant 2.11 with libnl 3.12.0, 545,712 B; never `/usr/sbin/wpa_supplicant`, which flips the IW416 driver mode
+  on every unit; `tools/build_wpa_supplicant.sh` checks its downloaded sources against the SHA-256 pinned 24 Nov) costs
+  376 KB of an update's room; (3) mode `ap`: CarPlay and a head unit together on the uAP at 2.4 GHz channel 6 HT20 (the
+  video over one channel twice), the AP up from power-up and between sessions (its draw, a phone that stays on it after
+  its session), the head unit's join with the password Carlink shows, a band change while a phone projects, and the
+  set-up network on channel 6 (off in 3.0.0, (6)), which (no link on its adapter) runs without the 2.4 GHz fix: silent
+  at 2.4 GHz on the IW416; (4) the band's trial (27 Nov: a band changed while a mode-ap link exists goes
+  back to the band before after 180 s with no Wi-Fi host on the new one): whether 180 s covers a head unit's rejoin and
+  Carlink's next link, the AP's move once no phone's CarPlay session uses it, and a change made over USB (kept only once
+  Carlink links over Wi-Fi in the time, a USB holder keeping Wi-Fi hosts out); (5) M2's self-started session: the
+  phone's audio goes nowhere while no host is attached (60 s / 180 s holds); (6) M3 (the set-up network) is built, not
+  benched, and OFF in 3.0.0. **DECIDED 2 Dec 2026 (the release review's R1, and the owner's decision that day that the
+  first Wi-Fi set-up needs USB):** it was on by default on a never-used adapter and an open door (first-come trust over
+  an exchange nothing authenticates: anyone in radio range could store a link key and then hold the box), silent on the
+  IW416 only because the 2.4 GHz fix needs a link ((3) above), while an RTL8822CS unit, which the installer accepts,
+  would have put it on the air. Every OCBM start now writes `/etc/ocbm/wifi_setup_off` (ocbm_dispatch.sh `setup_lock`),
+  `radio_hal.sh setup_ap_on` refuses without the bench switch, `OCBM_WIFI_RESET` removes the link alone, and Carlink
+  4.00 hides its set-up row (docs/carplay/01_OCBM_PROTOCOL.md, "The Wi-Fi link"; the bench's way back on in
+  docs/ops/02_TESTING.md). Before it may be offered again: an authenticated exchange, the 2.4 GHz fix with no link, a
+  bench. Open with it, for that day: whether the stock hostapd
+  takes `ap_isolate=1` (it refuses an unknown key, and then no set-up network is
+  offered), and what the set-up AP raised 20 s into a boot with no host yet costs a head unit that connects later; its
+  set-up code (24 Nov, ADDENDUM 5) is built, not benched: UNMEASURED whether a phone's Bluetooth list (and the car's)
+  shows the adapter's changed name `CarLink code NNNN` in reasonable time, and whether it lists a controller in inquiry
+  scan alone (no page scan, chosen so nothing can connect or bond to the code's name) by its EIR name; the code needs
+  btd's armed state, so an adapter whose Bluetooth is not armed (the preload or the arm switched off, an arm that
+  failed) shows none and the driver cannot confirm (the set-up then fails safe); (7) on a serializing USB driver
+  (AccIo::Direct, the truck's) a USB host's HELLO, or its frames with no HELLO that keep coming for 3 s, restarts ocbmd
+  for one plain USB start, and any other USB frame is set aside (1 Dec: three times that day a CT_STOP or a heartbeat
+  left over from before the return to Wi-Fi hosts sent the adapter straight back to USB only; not benched: the
+  rule itself, and that a Carlink session which outlived an ocbmd relaunch is served about 3 s later than before, at
+  its fourth beat); the restart ends a self-started (M2)
+  session: the phone's session starts again under that host, so M2's attach is not kept for USB hosts there (the loop
+  cannot write the device while a reader thread waits in acc_read; interrupting that reader is the one route, untried
+  for writes). Wi-Fi hosts attach as on other units. Benched 24 Nov (ADDENDUM 7): after Wi-Fi hosts, a USB host got no
+  answer and no log line for 7 minutes; the reader's one read, parked since ocbmd's start, never completed. Now its read
+  is issued afresh, the device opened again, every 10 s (a signal ends it: EINTR) and a second after a failed read. Not
+  benched: that this module completes the fresh read, and that its wait takes the signal. That USB-only start now goes
+  back to Wi-Fi hosts 10 s after its USB host's CT_STOP with no USB frame (30 Nov: the truck stayed USB only for the
+  rest of each boot after one fall-back; MGMT_INFO `wifi_link` `usb_only`), and the start it goes back to begins no M2
+  session (the owner's decision, 30 Nov: a display-off stop paged the phone into CarPlay for up to 180 s), so a host
+  coming back within those 180 s gets a cold start (the phone paged at its SUBSCRIBE), not an attach; not benched: the
+  return and that start on either unit, and that the SIGALRM that ends the loop's own read of the device at the 10 s
+  mark is taken by the truck's module (its quiet restart after a USB set-up on 30 Nov, inferred from Carlink's log,
+  suggests its loop did not wait in that read); (8) the dead-link rule is 6 s since 1 Dec (was 3 s; the owner's
+  decision, Carlink `0169e95` the same): nothing received for 6 s, or a send to the host that moved nothing for 6 s,
+  ends a link (a stall that never ends fails a record's write 6 to 12 s in: a send that moved part of it returns, and
+  the rest's send waits afresh), so a head unit's own Wi-Fi scan (3.4 to 4.6 s with nothing through on the 30 Nov and
+  1 Dec benches) should end none from either side; not benched. A host that is really gone now holds the box against
+  Wi-Fi hosts until 5 to 6 s after it went (was 2 to 3 s; USB hosts as before, not held off by it), and a link that does
+  end leaves its host 3 to 4 s of the 10 s heartbeat grace to attach again (was 6 to 7 s). Audio is never read-gated:
+  what a stall queues (about 0.2 MB of AAC in 6 s, under the 1 MiB OUT_QUEUE_CAP) now arrives late, in one burst, where
+  the dead link used to clear it, and the 1 Dec bench heard music stay about 3 s behind after a stall. Carlink `c972741`
+  skips it at the sink, the box unchanged (it forwards seam bytes unparsed, and what sits in its pipe and socket buffers
+  is past its reach): its Wi-Fi transport calls a record after 1.5 s of nothing a stall (this box sends one each second
+  at least), and for 3 s after it each audio stream skips, before decrypt, the packets whose clear RTP timestamp puts
+  them more than their ordinary spread + 100 ms (150-600 ms) behind their baseline, until its first live one; one
+  `audio catch-up:` line each. Not benched. The 1 Dec bench also saw an outage of about 3.5 s reach Carlink as more
+  than 6 s of silence (closed by its dead rule; the box's rtt 34-45 ms, retrans 0/7 just before), most likely the box's
+  TCP backing its retransmissions off (with that RTT about 0.24, 0.72, 1.7, 3.6, 7.4 s after the first loss; inferred,
+  not measured); (9) NOT FIXED FOR 3.0.0 (the release review, 2 Dec 2026): an update pushed over the Wi-Fi link is not
+  rolled back when the new version's Wi-Fi side is dead. The trial's self-test (`ocbm_selftest.sh`: the gadget, the
+  node, ocbmd, the radio descriptor) and the dispatcher's `answer_watch` (ocbm_dispatch.sh: a host's HELLO and its
+  answer, `/tmp/ocbmd_heard` and `/tmp/ocbmd_answered`, then btd) look only at what a USB host also shows, and a start
+  that hears no host keeps the trial open. So such a version waits in its trial until a USB session reaches it, whose
+  answer then commits it, its Wi-Fi still dead; with no USB session (without the bridge, until USB direct is chosen in
+  Carlink, Android's own USB prompt) it stays in its trial. 3.0.0's own update comes from 2.7.1 over USB and is
+  unaffected, and its release text says so; the fix (a trial that came over Wi-Fi
+  waiting for a Wi-Fi host, or rolled back without one) can ship with the next package; (10) in the Hotspot mode
+  carplayd's receiver is reachable from every device on the hotspot (the release review, 2 Dec 2026). It listens on
+  `[::]:5000`, every interface (`run_pairing_server`, ccpa/carplayd/src/main.rs, about line 1656; its fixed setup code
+  3939, its pair records on flash), and its mDNS `_airplay._tcp` advert goes out on every interface
+  (`enable_interface(IfKind::All)`, ccpa/carplayd/src/discovery.rs, about line 767), and the hotspot's other clients
+  share the station's subnet: another device there could keep CarPlay from starting, or pair itself with the adapter.
+  **DECIDED 2 Dec 2026, the owner: it ships in 3.0.0 as a known limit** (both release texts say so under Known limits,
+  and the README in one sentence), **and the fix comes in a later version**: the receiver's listener and its mDNS advert
+  limited to the adapter's own Wi-Fi interface (the AP's). It is a carplayd change, so that version's package carries
+  carplayd (2.7.1's until then) and needs a bench of its own; (11) the truck's misses of 2 Dec 2026 (a phone on no
+  Wi-Fi network went to the channel where it last used the AP's name, not the one the 0x5703 named, and timed out
+  there; the phone's own log) and what answers them, built that day and tested in the suites only
+  (docs/wireless/01_BT_AND_RADIO.md, "The AP's name follows its channel", "How the phone learns the channel", "The
+  hotspot mode's fallback"): the AP that follows the hotspot named for its channel (`CarLink-xxxx-Ch6`; the plain name
+  with no link, on the AP's own channel and in mode `ap`, the owner's decision), no 0x5703 before the AP is enabled on
+  the channel it names (btd asks the seam's rescue itself), and the fallback (no join 35 s after a 0x5703 that named
+  the link's channel: the link given up, the AP back as with no link, the phone paged at once; a host's CT_STOP, a new
+  link set-up or a reboot tries the link again). The 3.0.0 release review's fixes (3 Dec 2026, suites only as well):
+  past the 5 s bound the 0x5703 goes to a hostapd the AP layer counts up on its channel though it wrote no
+  `AP-ENABLED` to the box log (one that buffers its output, or never writes the line; the installer takes RTL8822CS
+  units, and no RTL8822CS unit's hostapd has been benched); the fallback lapses when no host attached on any transport
+  within 60 s of it (Carlink without the bridge reaches the adapter only over the link the fallback cut), the station
+  joining again, and the link is given up no more that boot (`/tmp/wifi_link_fallback_lapsed`, until a new link set-up
+  or a reboot); a 0x5703 for another AP drops the watch; a flag that cannot be written is no fallback. Owed at the
+  bench: the truck's case at 2.4 GHz with the phone on no Wi-Fi network (it should join `-Ch6` in time); the reply's
+  wait on a cold boot (no later picture when the AP is up first; its lines when not); the fallback end to end (its
+  lines, CarPlay on the AP on 36 with Carlink on USB through the bridge, Reset connection bringing the link back), for
+  which a phone that does not join is needed and no switch-free way to make one is known yet; the lapse (Carlink
+  without the bridge: the station back about 60 s after the fallback and Carlink attached over the hotspot, no second
+  fallback that boot; with the bridge, Carlink on USB within the 60 s holding it), which the flag written over the
+  console with no host attached also starts (docs/ops/02_TESTING.md); on the truck's serializing USB driver, whether
+  Carlink's USB HELLO after a fallback ends a CarPlay session already up on the AP on 36 (the USB-only restart's
+  presence edge, (7)); whether iOS
+  keeps one known network per name, so one per channel the hotspot has used; and a phone whose memory of the plain
+  name is on another channel than 36 (earlier builds ran the plain name on the hotspot's channels, and mode `ap` runs
+  it on 6 at 2.4 GHz), which may miss the fallback's AP too while on no network (no watch then, so no loop: it fails
+  as before). The Adapter's Wi-Fi mode keeps its plain name on both bands (the owner's decision, 2 Dec); naming its
+  2.4 GHz AP `-Ch6` as well is a proposal, not built, since Carlink shows that name and the head unit joins by it. The
+  update package needs room
+  for the supplicant again (round 1: 3,880 KB of a final adapter's 3,900; round 2, without it: 3,447; this round's
+  figure in the hand-off notes; 30 Nov, MGMT_WIFI_SCAN: 3,900 exactly, and the owner raised the planning estimate to
+  3,950, `ccpa/installer/update_budget`, whose note has the measured margins). Those are the figures from 1.0.1; since
+  1 Dec the 3.0.0 package updates from 2.7.1 alone (two steps for older adapters, the owner's decision), so 3.0.0
+  needs the 2.7.1 figure, 1,967 KB at `6993910`, and the 1.0.1 figure (3,917) binds the bench package only
+  (docs/ops/00_BUILD_AND_DEPLOY.md, "Update packages"). A newer driver (the plan's option 2) was judged a no-go on 27 Nov.
+
 - **An inbound RCS `'sync'` obliges a `'rply'`; the box logs and does not send one — BLOCKED, not
   merely unstarted.** `_controlServer_sendResponseInternal` writes `messageType = 0` while the
   phone's only RCS inbound dispatch accepts `'cmnd'`/`'died'`; both cannot be true, and a malformed
@@ -1132,6 +1268,32 @@ The macOS host app (`host/MacHost`) left the tree in OCBM 1.0.5; its items are a
 - **No Linux CI job runs the BusyBox suites under BusyBox 1.32.1, the adapter's.** `shell-tests.yml` runs
   the shell suites on macOS under sh and dash only, so an applet difference (1.32.1's `tr` has no
   `[:print:]`, found in the Mac's round 2 for 2.6.0, `e27af19`) is not caught in CI. Not in 2.6.0.
+
+- **Two-step updates from 2.7.1 (the owner's decision, 1 Dec 2026): the firmware side is done; Carlink's side and a
+  bench are open.** Done: the recipe (the 3.0.0 package names 2.7.1's published sums alone, FROM_MIN 2.7.1),
+  `make_ocbm_update.sh`'s guards for it, `update_budget`'s corrected free-flash note, and offline tests that every
+  published updater refuses such a package cleanly and 2.7.1's takes it (docs/ops/00_BUILD_AND_DEPLOY.md, "Update
+  packages"). Open: Carlink pins v2.7.1's package beside v3.0.0's, offers 2.7.1 as "step 1 of 2" to an adapter
+  older than 2.7.1, and offers step 2 only after step 1 has committed, with its own confirm, never unasked; and a bench
+  of both steps over USB and from a stick (two passes) on an adapter on 2.7.0 or older, with the free flash before and
+  after each step.
+
+- **Licence notices: two known gaps, kept for 3.0.0 (the owner's decision, 2 Dec 2026).** (1) `ocbm-wpa_supplicant`
+  shows wpa_supplicant's own copyright line (`-v`, its usage) and not libnl's, where the LGPL-2.1 (section 6) asks a work
+  that displays copyright notices as it runs to include the library's among them, with a pointer to the licence.
+  (2) The update package (`make_ocbm_update.sh`) carries no notice file: the notices travel in the installer image
+  (`tmp/ocbm/NOTICE.*`, beside the payload, never placed) and in each release's notes, while 3.0.0's package places
+  `ocbm-wpa_supplicant`. Done for 3.0.0, the same day: the image's `NOTICE.musl` (`ccpa/musl/musl.NOTICE`, the C library
+  zig links into every program), beside `NOTICE.fdk-aac` and `NOTICE.wpa_supplicant`, and the supplicant's compiler
+  pinned for its rebuild with a modified libnl (zig 0.17.0, `tools/build_wpa_supplicant.sh`). Also done for 3.0.0, the
+  same day (the owner's choice to close it now): the Rust programs' notice, `ccpa/rust/rust.NOTICE` (the crates,
+  the Rust standard library, libunwind and zig's runtime in `ocbmd`, `btd` and `carplayd`), written by
+  `tools/rust_notice.py`, checked against `Cargo.lock` in `tools/run_tests.sh` and CI, in the image as `NOTICE.rust`
+  and attached to both releases. (3) It does not cover `iap2d` and `iap_role_switch`, which OCBM carries as 2.0.0's
+  builds, made with another toolchain (`iap2d`'s `.comment` names rustc 1.101.0-nightly (1c3a65069 2026-11-02) and
+  clang 21.1.0, `iap_role_switch`'s clang 21.1.0; zig 0.17.0's is 22.1.8): what they link cannot be established from
+  this tree, so they are listed as not covered. The gap closes when they are next built from this tree and the notice
+  is written then.
 
 ---
 
@@ -1537,6 +1699,10 @@ still open is §4 of this file, not this list.
   correction (`0x81/0x01`, not `0x83/0x02`):
   [`../host/01_ANDROID_AND_AAOS.md`](https://github.com/enigy/carlink/blob/main/docs/ANDROID_AND_AAOS.md).
   Adapter side needs no change (the `0x1314:0x2d00` identity is already correct — docs/carplay/00_ARCHITECTURE.md).
+  **3 Dec 2026, the owner's truck (Carlink 3.37, USB direct):** Android's own prompt came up for Carlink's
+  `requestPermission()`, one OK opened the adapter, and the Wi-Fi link was set up over that session, then used with no
+  USB. The silent grant above is the USB bridge's, and Carlink's README now calls the bridge optional (Carlink's
+  ANDROID_AND_AAOS.md, "The 3 Dec 2026 vehicle test: USB direct, then Wi-Fi").
 
 ### Android host app (`host/CarlinkAndroid`) — 2026-09-18 session
 

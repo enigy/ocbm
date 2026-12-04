@@ -32,6 +32,9 @@
 # stick handler (update_box.sh, still run by mdev) switches the USB port to stick sharing when a
 # stick without an image goes in, and Carlink loses the adapter.
 #
+# In every OCBM mode it also writes /etc/ocbm/wifi_setup_off before OCBM starts (setup_lock, below):
+# OCBM 3.0.0 ships with the set-up network off.
+#
 # The install leaves /etc/inittab alone, and the stock one has no respawn lines, so this script runs
 # run_ocbmd.sh and run_supervisor.sh in loops of its own: the same restart-when-dead that
 # ocbm_install.sh gets from ::respawn.
@@ -369,7 +372,32 @@ final_note() {  # OCBM_RESTORE.txt on the stick: what OCBM_RESTORE does on a fin
 # nothing on the stick to say why. A final boot runs it for the note alone.
 restore_watch() {
   while :; do
-    if stick_in && [ -e "$STICK/OCBM_RESTORE" ]; then
+    # OCBM_WIFI_RESET on a stick removes the Wi-Fi link: its key and hotspot, the kept session config, channel and
+    # addresses. It offers no set-up network (setup_lock, above; the release review's R1, 2 Dec 2026): before 3.0.0 it
+    # also removed the record that a host had used the adapter and left wifi_setup_once, which together re-armed the
+    # set-up network at the next start whatever the adapter's history. Now that record stays, and a leave an earlier
+    # build wrote goes; the link is set up again over USB. One use: renamed .done, with a note. The shell's own test of
+    # each file comes first, so a look with neither on a stick forks nothing (stick_in's grep).
+    # THE RENAME FIRST (the release review's R2, 2 Dec 2026). On a stick that cannot be written (mounted read-only, or
+    # full) the rename failed unchecked, the file stayed, and the reset ran again at every look (POLL, 2 s): the link's
+    # files removed and the flash written and synced each time, and a link set up again gone within seconds. Now the
+    # reset follows only a rename that took. A refused rename skips it with one line, and that stick's file is not
+    # looked at again ($RUN/ocbm_wifi_reset.skipped) until a look no longer finds it: the stick taken out.
+    if [ -e "$RUN/ocbm_wifi_reset.skipped" ]; then
+      [ -e "$STICK/OCBM_WIFI_RESET" ] || rm -f "$RUN/ocbm_wifi_reset.skipped"
+    elif [ -e "$STICK/OCBM_WIFI_RESET" ] && stick_in; then
+      if mv -f "$STICK/OCBM_WIFI_RESET" "$STICK/OCBM_WIFI_RESET.done" 2>/dev/null; then
+        rm -f "$EO/wifi_link" "$EO/wifi_link.tmp" "$EO/wifi_session.yaml" "$EO/wifi_link_channel" "$EO/wifi_link_bssid" \
+          "$EO/wifi_link_sta" "$EO/wifi_setup_once"
+        echo "The adapter's Wi-Fi link was removed. Power the adapter off and on: from then on it takes Carlink over USB only. To use Wi-Fi again, connect the adapter to Carlink over USB and set Wi-Fi up there (Settings > Adapter Config > Adapter connection). The adapter offers no set-up network of its own." > "$STICK/OCBM_WIFI_RESET.txt"
+        sync
+        log "OCBM_WIFI_RESET found on the stick: the Wi-Fi link removed (no set-up network: Wi-Fi is set up again over USB)"
+      else
+        { true > "$RUN/ocbm_wifi_reset.skipped"; } 2>/dev/null
+        log "OCBM_WIFI_RESET found on the stick, but it could not be renamed (the stick read-only, or full?): the reset skipped, nothing changed; it runs from a stick that takes the rename"
+      fi
+    fi
+    if [ -e "$STICK/OCBM_RESTORE" ] && stick_in; then
       if [ "$(cat "$S/ocbm_mode" 2>/dev/null)" = final ]; then
         [ -e "$STICK/OCBM_RESTORE.txt" ] || final_note
       else
@@ -449,6 +477,37 @@ stick_update() {
 
 respawn() { while :; do "$@"; sleep 1; done; }
 
+# THE SET-UP NETWORK, OFF (2 Dec 2026, the release review's R1). M3's set-up network (ocbmd setup.rs) gave the Wi-Fi
+# link to whoever reached a never-used adapter first, over an exchange nothing authenticates, and that link then had the
+# console, file pushes and updates. OCBM 3.0.0 ships it off, and Carlink 4.00 sets the Wi-Fi link up over USB only (the
+# owner's decision of 2 Dec 2026). So every OCBM start writes /etc/ocbm/wifi_setup_off before OCBM starts, where it is
+# not: the first start after an install, an update's first trial start (2.7.1's updater, which placed it, knows nothing
+# of it), every start after. ocbmd reads it first and offers nothing (setup.rs wanted()); radio_hal.sh's setup_ap_on
+# refuses while it is there, and without the bench switch below even where it is not (the second lock). A go-back to
+# stock and the stock restore remove it with the Wi-Fi link's other files (stock reads none of them), and OCBM's first
+# start after an install writes it again; an update's rollback leaves it (the version before reads nothing of it).
+# THE BENCH'S WAY BACK ON (docs/ops/02_TESTING.md, "The set-up network (M3)"): /etc/ocbm/bench_wifi_setup_off reading
+# "off", written by hand over the console, as round 4's switches that are on by default are turned off. Each start
+# then removes the lock instead, and says so; with the switch gone the next start writes it again. Nothing in a release
+# writes the switch, and no owner is offered it.
+setup_lock() {
+  _sb=""; [ -e "$EO/bench_wifi_setup_off" ] && read -r _sb 2>/dev/null < "$EO/bench_wifi_setup_off"
+  if [ "$_sb" = off ]; then
+    [ -e "$EO/wifi_setup_off" ] && rm -f "$EO/wifi_setup_off" && sync
+    log "[bench] the set-up network may be offered: $EO/bench_wifi_setup_off reads off, so there is no $EO/wifi_setup_off (docs/ops/02_TESTING.md)"
+    return 0
+  fi
+  [ -e "$EO/wifi_setup_off" ] && return 0
+  if { echo "no set-up network (OCBM 3.0.0; ocbm_dispatch.sh writes this at every start)" > "$EO/wifi_setup_off.new" \
+       && mv -f "$EO/wifi_setup_off.new" "$EO/wifi_setup_off"; } 2>/dev/null; then
+    sync
+    log "the set-up network is off: $EO/wifi_setup_off written"
+  else
+    rm -f "$EO/wifi_setup_off.new"
+    log "could not write $EO/wifi_setup_off (flash full?): radio_hal.sh refuses the set-up network all the same"
+  fi
+}
+
 # ---------------------------------------------------------------------------------------------
 mode=$(cat "$S/ocbm_mode" 2>/dev/null)
 case "$mode" in
@@ -475,6 +534,7 @@ if [ "$mode" != final ]; then
 fi
 
 touch "$RUN/not_change_mass_storage"
+setup_lock   # before ocbm_boot.sh starts ocbmd, whose set-up network reads it once, at its start
 if [ -z "$ROOT" ]; then   # the first lines of stock's start script (and ccpa/rootfs's owned one)
   date -s "2020-01-02 $(date +%T)" >/dev/null 2>&1 &
   rm -f /dev/random && ln -s /dev/urandom /dev/random &                 # non-blocking openssl RNG
@@ -505,6 +565,7 @@ if [ "$mode" = final ]; then
   if [ "$update_trial" = 1 ]; then
     selftest </dev/null >/dev/null 2>&1 &
     answer_watch </dev/null >/dev/null 2>&1 &
+    restore_watch </dev/null >/dev/null 2>&1 &   # OCBM_WIFI_RESET, and OCBM_RESTORE's note (no update from the stick)
   else
     { [ "$stick_job" = 1 ] && stick_update; restore_watch; } </dev/null >/dev/null 2>&1 &
   fi

@@ -35,7 +35,9 @@ make_box() {  # $1 dir, $2 mode ('' = stock): a converted adapter, stick in and 
   cp "$INST/ocbm_revert.sh" "$R/script/ocbm_revert.sh"
   chmod 755 "$R/script/start_main_service.sh" "$R/script/ocbm_revert.sh"
   stand_in "$R/script/start_main_service.stock.sh" "$d/m.stock"
-  stand_in "$R/script/ocbm_boot.sh" "$d/m.boot" "echo \"gpio_done=\${OCBM_GPIO_DONE:-}\" >> '$d/m.boot.env'"
+  # It notes the GPIO mark it was told of, and whether the set-up network's lock was on flash as it ran (ocbmd's start).
+  stand_in "$R/script/ocbm_boot.sh" "$d/m.boot" "echo \"gpio_done=\${OCBM_GPIO_DONE:-}\" >> '$d/m.boot.env'
+[ -e '$R/etc/ocbm/wifi_setup_off' ] && echo setup_off=there >> '$d/m.boot.env'; exit 0"
   stand_in "$R/script/init_gpio.sh" "$d/m.gpio" "sleep 0.3; echo gpio-end >> '$d/m.gpio'"
   for k in run_ocbmd run_supervisor; do stand_in "$R/script/$k.sh" "$d/m.$k" 'exec sleep 30'; done
   # the self-test stand-in: fails when $d/st.fail exists, hangs when $d/st.hang exists
@@ -68,6 +70,23 @@ reverted() {  # $1 dir: on stock, recorded for once.sh's same-version guard, rep
     && grep -q '^OCBM install: BACK TO STOCK' "$1/root/etc/ocbm/pending_result.txt" \
     && grep -qx 'wpa_passphrase=stock-pass' "$1/root/etc/hostapd.conf" && [ ! -e "$1/root/etc/ocbm/boot_attempts" ]
 }
+# The set-up network (M3), off in 3.0.0 (the release review's R1): the real radio_hal.sh, its paths moved into the box.
+# setup_asked runs its setup_ap_on as ocbmd would ask for a set-up network; no_setup_network: refused at its gate,
+# before any lock, nothing of a set-up network there, whatever ocbmd decided (the second lock). gate_says: the gate alone.
+hal_moved() {  # $1 dir (through a placeholder, so a scratch path under /tmp is never moved twice)
+  sed -e "s#/etc/ocbm#@B@/root/etc/ocbm#g; s#/tmp/#@B@/run/#g; s#/proc/#@B@/proc/#g; s#/sys/#@B@/sys/#g" \
+      -e "s#/script/#@B@/root/script/#g; s#@B@#$1#g" "$REPO/ccpa/rootfs/script/radio_hal.sh" > "$1/radio_hal.moved.sh"
+}
+setup_asked() {  # $1 shell, $2 dir
+  hal_moved "$2"; "$1" "$2/radio_hal.moved.sh" setup_ap_on > "$2/setup.out" 2>&1; echo $? > "$2/setup.rc"
+}
+no_setup_network() {  # $1 dir
+  [ "$(cat "$1/setup.rc")" = 1 ] && grep -qF "setup_ap_on: refused: the set-up network is off ($1/root/etc/ocbm/wifi_setup_off)" "$1/setup.out" \
+    && [ ! -e "$1/run/.radio_lock_wlan" ] && [ ! -e "$1/run/.radio_setup_ap" ] && [ ! -e "$1/run/hostapd_setup.conf" ]
+}
+gate_says() {  # $1 shell, $2 dir: the gate's exit code, its line in $2/gate.out
+  hal_moved "$2"; env RADIO_HAL_FUNCS=1 "$1" -c '. "$1"; setup_allowed' sh "$2/radio_hal.moved.sh" > "$2/gate.out" 2>&1; echo $?
+}
 
 . "$HERE/test_shells.sh"
 for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
@@ -77,6 +96,7 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   d="$T/$sh-stock"; make_box "$d" ""; boot "$sh" "$d"
   check '[ -e "$d/m.stock" ] && [ ! -e "$d/m.boot" ] && [ ! -e "$d/run/not_change_mass_storage" ]' \
     "start_main_service.stock.sh runs, OCBM does not, stick sharing is left to stock"
+  check '[ ! -e "$d/root/etc/ocbm/wifi_setup_off" ]' "  and no set-up network lock is written for it (stock reads none)"
   d="$T/$sh-odd"; make_box "$d" "sideways"; boot "$sh" "$d"
   check '[ -e "$d/m.stock" ] && [ ! -e "$d/m.boot" ]' "an unknown mode starts stock"
 
@@ -93,8 +113,15 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
   check 'grep -q "^self-test: PASSED, 42 s after power-on" "$d/stick/OCBM_RESULT.txt"' "the verdict says when, counted from power-on"
   check '[ ! -e "$d/root/etc/ocbm/boot_attempts" ] && mode_is "$d" trial && [ ! -e "$d/rebooted" ] && grep -q "PASSED" "$d/root/etc/ocbm/first_start.txt"' \
     "a pass clears the start counter and stays in the trial"
+  # The set-up network, off in 3.0.0 (the release review's R1): once.sh leaves no lock, and this first start writes it.
+  check '[ -e "$d/root/etc/ocbm/wifi_setup_off" ] && grep -qx setup_off=there "$d/m.boot.env" && grep -q "the set-up network is off: .*wifi_setup_off written" "$d/run/ocbm_dispatch.log"' \
+    "the first start after an install writes the set-up network's lock, before ocbm_boot.sh starts ocbmd, and says so"
+  setup_asked "$sh" "$d"
+  check 'no_setup_network "$d"' "  and setup_ap_on, asked as ocbmd would, refuses at its gate before any lock: no set-up network"
   restart "$d"; boot "$sh" "$d"; sleep 3
   check '[ "$(grep -c "^--- first start" "$d/stick/OCBM_RESULT.txt")" = 1 ]' "later starts do not add it again"
+  check 'grep -qx setup_off=there "$d/m.boot.env" && ! grep -q "wifi_setup_off written" "$d/run/ocbm_dispatch.log"' \
+    "  and find the lock there before ocbm_boot.sh, writing nothing"
   d="$T/$sh-conf"; make_box "$d" confirmed; boot "$sh" "$d"
   check 'waitfor "[ -e $d/m.selftest ]" 5 && [ -e "$d/m.boot" ]' "confirmed starts OCBM and still runs the self-test"
 
@@ -161,6 +188,19 @@ for sh in ${SHELLS:-$(distinct_shells sh dash)}; do
     "the third start goes straight to stock, without a restart"
   check 'grep -q "started 2 times in a row" "$d/root/etc/ocbm/last_result.txt"' "and says why"
 
+  # The trial with no room left on the flash. Each file the start and the go-back write is a directory here, holding
+  # one of the same name where a cp writes into it, so no write lands (no mv or cp replaces one, root's included).
+  # The go-back's switch is a deletion, /script/ocbm_mode removed, which needs no room.
+  echo "== $sh: a trial start on a flash that takes no write: a failed self-test still goes back to stock"
+  d="$T/$sh-fullflash"; make_box "$d" trial; touch "$d/st.fail"
+  for f in boot_attempts.new wifi_setup_off.new last_result.txt pending_result.txt.new; do mkdir -p "$d/root/etc/ocbm/$f/x"; done
+  mkdir -p "$d/root/etc/hostapd.conf.new/hostapd.conf"
+  boot "$sh" "$d"
+  check 'waitfor "[ -e $d/rebooted ]" 5 && [ ! -e "$d/root/script/ocbm_mode" ] && grep -q "could not count this start (flash full?)" "$d/run/ocbm_dispatch.log" && grep -q "could not write .*wifi_setup_off (flash full?)" "$d/run/ocbm_dispatch.log"' \
+    "the start uncounted and the lock unwritten (each said), the self-test fails, and the go-back removes the mode and restarts"
+  restart "$d"; boot "$sh" "$d"
+  check '[ -e "$d/m.stock" ] && [ ! -e "$d/m.boot" ]' "  the next start is stock"
+
   echo "== $sh: a host ocbmd hears and never answers sends the trial back (the truck adapter, 2 Nov)"
   d="$T/$sh-deaf"; make_box "$d" trial; boot "$sh" "$d"
   check 'waitfor "grep -q PASSED $d/root/etc/ocbm/first_start.txt 2>/dev/null" 5' "the self-test passes: it has no host to ask"
@@ -195,6 +235,68 @@ echo 40 > '$d/run/ocbmd_heard'; exit 1"
   touch "$d/stick/OCBM_RESTORE"
   check 'waitfor "[ -e $d/rebooted ]" 5 && reverted "$d"' "also when the stick goes in later"
 
+  # Since 3.0.0 it removes the link alone (the release review's R1): it no longer re-arms the set-up network.
+  echo "== $sh: OCBM_WIFI_RESET on a stick (the Wi-Fi link's reset; no set-up network offered after it)"
+  for m in trial final; do
+    d="$T/$sh-wreset-$m"; make_box "$d" "$m"
+    wf="wifi_link wifi_session.yaml wifi_link_channel wifi_link_bssid wifi_link_sta"
+    for f in $wf host_seen; do echo x > "$d/root/etc/ocbm/$f"; done
+    echo reset > "$d/root/etc/ocbm/wifi_setup_once"   # a leave an earlier build's reset left
+    touch "$d/stick/OCBM_WIFI_RESET"; boot "$sh" "$d"
+    check 'waitfor "[ -e $d/stick/OCBM_WIFI_RESET.txt ]" 5 && [ -e "$d/stick/OCBM_WIFI_RESET.done" ] && [ ! -e "$d/stick/OCBM_WIFI_RESET" ]' \
+      "$m: used once (renamed .done), a note beside it"
+    check '( for f in $wf; do [ ! -e "$d/root/etc/ocbm/$f" ] || exit 1; done )' \
+      "$m: the link, its kept config, channel and addresses go"
+    check '[ -e "$d/root/etc/ocbm/host_seen" ] && [ ! -e "$d/root/etc/ocbm/wifi_setup_once" ] && [ -e "$d/root/etc/ocbm/wifi_setup_off" ]' \
+      "$m: nothing re-armed: the record that a host used the adapter stays, an earlier build's leave goes, the lock stays"
+    check 'grep -q "over USB" "$d/stick/OCBM_WIFI_RESET.txt" && grep -q "no set-up network" "$d/stick/OCBM_WIFI_RESET.txt" && ! grep -q "CarLink-Setup" "$d/stick/OCBM_WIFI_RESET.txt" && mode_is "$d" "$m" && [ ! -e "$d/rebooted" ]' \
+      "$m: the note says Wi-Fi is set up again over USB, and no set-up network; nothing else changed"
+    restart "$d"; boot "$sh" "$d"
+    check 'grep -qx setup_off=there "$d/m.boot.env" && [ ! -e "$d/root/etc/ocbm/wifi_setup_once" ]' \
+      "$m: the start after it: the lock there before ocbm_boot.sh starts ocbmd, no leave"
+    setup_asked "$sh" "$d"
+    check 'no_setup_network "$d"' "$m:   setup_ap_on refuses at its gate: no set-up network"
+  done
+  # A stick that does not take the rename (the release review's R2: read-only, or full; here OCBM_WIFI_RESET.done is a
+  # directory holding one of the same name, which no mv replaces, root's included): the reset skipped with one line,
+  # never repeated while that stick shows the file (it ran again at every look, deleting a link set up again), and
+  # done once the stick is taken out and a stick that takes the rename goes in.
+  echo "== $sh: OCBM_WIFI_RESET on a stick that does not take the rename"
+  d="$T/$sh-wreset-ro"; make_box "$d" trial
+  for f in wifi_link wifi_session.yaml wifi_link_channel; do echo x > "$d/root/etc/ocbm/$f"; done
+  touch "$d/stick/OCBM_WIFI_RESET"; mkdir -p "$d/stick/OCBM_WIFI_RESET.done/OCBM_WIFI_RESET"; boot "$sh" "$d"; sleep 5
+  check '[ -e "$d/root/etc/ocbm/wifi_link" ] && [ -e "$d/root/etc/ocbm/wifi_session.yaml" ] && [ -e "$d/stick/OCBM_WIFI_RESET" ] && [ ! -e "$d/stick/OCBM_WIFI_RESET.txt" ] && [ -e "$d/run/ocbm_wifi_reset.skipped" ]' \
+    "the rename refused: the reset skipped, the link and the stick as they were"
+  check '[ "$(grep -c "OCBM_WIFI_RESET found on the stick, but it could not be renamed" "$d/run/ocbm_dispatch.log")" = 1 ] && ! grep -q "the Wi-Fi link removed" "$d/run/ocbm_dispatch.log"' \
+    "  said once over five looks, never repeated"
+  rm -rf "$d/stick/OCBM_WIFI_RESET.done"; sleep 3
+  check '[ -e "$d/root/etc/ocbm/wifi_link" ] && [ -e "$d/stick/OCBM_WIFI_RESET" ] && [ "$(grep -c "could not be renamed" "$d/run/ocbm_dispatch.log")" = 1 ]' \
+    "  the same stick still in: left alone, as said"
+  mv "$d/stick/OCBM_WIFI_RESET" "$d/stick.reset"
+  check 'waitfor "[ ! -e $d/run/ocbm_wifi_reset.skipped ]" 5' "  the stick taken out: the next look forgets it"
+  mv "$d/stick.reset" "$d/stick/OCBM_WIFI_RESET"
+  check 'waitfor "[ -e $d/stick/OCBM_WIFI_RESET.txt ]" 5 && [ -e "$d/stick/OCBM_WIFI_RESET.done" ] && [ ! -e "$d/root/etc/ocbm/wifi_link" ] && [ ! -e "$d/root/etc/ocbm/wifi_session.yaml" ] && [ ! -e "$d/root/etc/ocbm/wifi_link_channel" ]' \
+    "  a stick that takes the rename: the reset done, its note written"
+  check 'waitfor "grep -q \"the Wi-Fi link removed\" $d/run/ocbm_dispatch.log" 5 && sleep 2 && [ "$(grep -c "the Wi-Fi link removed" "$d/run/ocbm_dispatch.log")" = 1 ]' \
+    "  once (said after its sync)"
+
+  # The developer's way back on (docs/ops/02_TESTING.md): the bench switch reading "off", on flash, by hand.
+  echo "== $sh: the set-up network's bench switch"
+  d="$T/$sh-setupbench"; make_box "$d" trial
+  check '[ "$(gate_says "$sh" "$d")" = 1 ] && grep -q "setup_ap_on: refused: the set-up network is off in this release (no " "$d/gate.out"' \
+    "no lock on flash and no bench switch (a start that could not write it): radio_hal.sh's gate refuses all the same"
+  echo "no set-up network" > "$d/root/etc/ocbm/wifi_setup_off"; echo off > "$d/root/etc/ocbm/bench_wifi_setup_off"
+  boot "$sh" "$d"
+  check '[ ! -e "$d/root/etc/ocbm/wifi_setup_off" ] && ! grep -q setup_off= "$d/m.boot.env" && grep -q "\[bench\] the set-up network may be offered: .*bench_wifi_setup_off reads off" "$d/run/ocbm_dispatch.log"' \
+    "/etc/ocbm/bench_wifi_setup_off reading off: the start removes the lock before ocbm_boot.sh, and says so"
+  check '[ "$(gate_says "$sh" "$d")" = 0 ] && grep -q "\[bench\] setup_ap_on: the set-up network allowed" "$d/gate.out"' \
+    "  and radio_hal.sh's gate lets setup_ap_on go on, as before 3.0.0"
+  echo on > "$d/root/etc/ocbm/bench_wifi_setup_off"; restart "$d"; boot "$sh" "$d"
+  check 'grep -qx setup_off=there "$d/m.boot.env" && [ "$(gate_says "$sh" "$d")" = 1 ]' \
+    "  any other text in it (here on): the next start writes the lock again, and the gate refuses"
+  rm -f "$d/root/etc/ocbm/bench_wifi_setup_off"; restart "$d"; boot "$sh" "$d"
+  check 'grep -qx setup_off=there "$d/m.boot.env" && [ "$(gate_says "$sh" "$d")" = 1 ]' "  the switch gone: the same"
+
   echo "== $sh: missing pieces"
   d="$T/$sh-noocbmd"; make_box "$d" trial; rm -f "$d/root/usr/sbin/ocbmd"; boot "$sh" "$d"
   check '[ -e "$d/m.stock" ] && [ ! -e "$d/m.boot" ] && reverted "$d" && grep -q "/usr/sbin/ocbmd is missing" "$d/root/etc/ocbm/last_result.txt"' \
@@ -210,6 +312,7 @@ echo 40 > '$d/run/ocbmd_heard'; exit 1"
   echo "== $sh: final mode"
   d="$T/$sh-final"; make_box "$d" final; touch "$d/st.fail" "$d/stick/OCBM_RESTORE"; boot "$sh" "$d"
   check 'waitfor "[ -e $d/m.run_ocbmd ]" 5 && [ -e "$d/m.boot" ]' "OCBM starts and is respawned"
+  check 'grep -qx setup_off=there "$d/m.boot.env"' "  the set-up network's lock written before it, as in a trial"
   sleep 3
   check '[ ! -e "$d/root/etc/ocbm/boot_attempts" ] && [ ! -e "$d/m.selftest" ] && mode_is "$d" final && [ ! -e "$d/rebooted" ] && [ -e "$d/stick/OCBM_RESTORE" ]' \
     "no counter, no self-test, OCBM_RESTORE left as it is"
@@ -293,6 +396,9 @@ echo 40 > '$d/run/ocbmd_heard'; exit 1"
   check '[ $rc = 1 ] && mode_is "$d" confirmed && stock_left "$d" && grep -q "running: riddle_top" "$d/fin.out"' "refuses while a Carlinkit daemon runs, nothing removed"
   d="$T/$sh-fin-noocbmd"; fin_box "$d" confirmed; rm -f "$d/root/usr/sbin/ocbmd"; run_finish "$d"; rc=$?
   check '[ $rc = 1 ] && mode_is "$d" confirmed && stock_left "$d"' "refuses without ocbmd, nothing removed"
+  d="$T/$sh-fin-full"; fin_box "$d" confirmed; mkdir -p "$d/root/script/ocbm_mode.new/x"; run_finish "$d"; rc=$?   # no room for the mode
+  check '[ $rc = 1 ] && mode_is "$d" confirmed && stock_left "$d" && [ ! -e "$d/root/etc/ocbm/finish_pending" ] && grep -q "could not write the mode; nothing removed" "$d/fin.out"' \
+    "no room to write the mode final: refused, nothing removed, still confirmed with stock kept"
   d="$T/$sh-fin-lock"; fin_box "$d" confirmed; mkdir "$d/run/ocbm_mode.lock"; run_finish "$d"
   check 'mode_is "$d" confirmed && stock_left "$d" && [ -d "$d/run/ocbm_mode.lock" ]' "waits its turn behind a revert, and leaves that revert's lock alone"
   env ROOT="$d/root" RUN="$d/run" REBOOT="touch $d/rebooted" "$sh" "$d/root/script/ocbm_revert.sh" "test" > "$d/rv.out" 2>&1; rc=$?
@@ -327,6 +433,18 @@ echo 40 > '$d/run/ocbmd_heard'; exit 1"
   gadget accessory 2d00; : > "$d/dev/usb_accessory"; "$d/bin/$name" 30 & ocbmd_pid=$!
   selftest; rc=$?
   check '[ $rc = 0 ] && [ "$(tail -1 "$d/st.out")" = "PASSED in 0 s" ] && grep -q "running (pid" "$d/st.out"' "passes on a working adapter"
+  # The Wi-Fi link keeper's `ocbmd wpa` runs are no daemon (its supplicant's monitor lives all along, ADDENDUM 11).
+  mkdir -p "$d/proc/$ocbmd_pid"
+  printf 'ocbmd\0wpa\0-p\0/var/run/wpa_supplicant\0sta0\0events\0%s\0' 0 > "$d/proc/$ocbmd_pid/cmdline"
+  selftest PROC="$d/proc"; rc=$?
+  check '[ $rc = 1 ] && tail -1 "$d/st.out" | grep -q "ocbmd is not running$"' \
+    "an ocbmd wpa run (the keeper's monitor) is not the daemon"
+  printf 'ocbmd\0edmac\0wlan0\0' > "$d/proc/$ocbmd_pid/cmdline"; selftest PROC="$d/proc"; rc=$?
+  check '[ $rc = 1 ] && tail -1 "$d/st.out" | grep -q "ocbmd is not running$"' \
+    "  nor an ocbmd edmac run (the radio scripts' 2.4 GHz fix, ADDENDUM 29)"
+  printf '/usr/sbin/ocbmd\0' > "$d/proc/$ocbmd_pid/cmdline"; selftest PROC="$d/proc"; rc=$?
+  check '[ $rc = 0 ] && [ "$(tail -1 "$d/st.out")" = "PASSED in 0 s" ]' "  the daemon itself is"
+  rm -rf "$d/proc"
   gadget mass_storage a4a5; selftest; rc=$?
   check '[ $rc = 1 ] && tail -1 "$d/st.out" | grep -q "^FAILED after 1 s: the USB gadget is not the OCBM accessory$"' "fails while the port is in stick sharing"
   gadget accessory 2d00 12d1; selftest; rc=$?
