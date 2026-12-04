@@ -111,11 +111,11 @@ have their release texts in `releases/` only.
     adapters, and its guards.
   Protocol additions, nothing retired: MGMT_WIFI_LINK 0x0E, MGMT_WIFI_SCAN 0x0F, CAP_WIFI_LINK 0x800, CAP_WIFI_SCAN
   0x1000, MGMT_INFO's `wifi_link`.
-- **Carlink 4.00 (v400): `wifi-link`, <CARLINK_COMMITS> commits on 3.31 (8f5bdd8) at <CARLINK_COMMIT> (dbc5290 on 1 Dec,
+- **Carlink 4.00 (v400): `wifi-link`, 123 commits on 3.31 (8f5bdd8) at 409fa44, merged to main as ce7c253 (dbc5290 on 1 Dec,
   then the README's and SECURITY's Wi-Fi link texts, the set-up row hidden (1c1a838) and the first release review's
   fixes, then Carlink's own restart on the link (127b8c6 to 869fd8b), the USB direct wording of 3 Dec (0dee2fa to
   a4f6b94) and the README's corrections from the second release review (409fa44, the branch's head now); 7fb2d72,
-  6d53e9a and aa0deea are its [335] to [337], the Wi-Fi link test builds 3.35 to 3.37), plus the [400] commit**
+  6d53e9a and aa0deea are its [335] to [337], the Wi-Fi link test builds 3.35 to 3.37), plus the [400] commit, 18af8d9**
   (version 4.00; the v2.7.1, v3.0.0 and installer-3.0.0 pins). It is v331 plus:
   - Adapter connection: Wi-Fi, USB direct (609a149) or USB bridge; the Wi-Fi link's two modes, Hotspot and Adapter's
     Wi-Fi (e05f1d7, eb843ce, 504afba to ae61e85, f0ae407, 948a429, 4b44415, 2574802); the set-up with no USB (3d489f7,
@@ -217,7 +217,7 @@ v3.0.0 attaches it, as it names the supplicant's licences in its body.
 
 Their placeholders were filled from the Mac's release build of 4 Dec: the commit (3ec9858, main's merge of PR 14;
 in each OCBM text) and the package's need (2,002 KB, twice in v3.0.0.md). This file's own were filled then too (Before
-merging's sums, sizes and bench result), but <CARLINK_COMMITS> and <CARLINK_COMMIT>, which wait for the [400] commit.
+merging's sums, sizes and bench result), and Carlink's commits once [400] existed (18af8d9).
 The two source archives are the ones `tools/build_wpa_supplicant.sh` pins (SHA-256 912ea06f... and
 fc51ca71...).
 
@@ -376,8 +376,9 @@ bench package from every published version stopped at about 3,952 KB, over final
 - [x] The docs that called the 2.4 GHz energy detect "the owner's decision before any release" record the 1 Dec decision
   (shipped as is, US vehicles only, no regional variants): wifi-link 45c6284, with one sentence in its README; both OCBM
   release texts here say it in one sentence too.
-- [ ] [400] pins v2.7.1's package (FROM_MIN 1.0.1, need_kb 3349), v3.0.0's (FROM_MIN 2.7.1, need_kb 2002) and
-  installer-3.0.0's image; check_pins.py; the Mac's gate.
+- [x] [400] pins v2.7.1's package (FROM_MIN 1.0.1, need_kb 3349), v3.0.0's (FROM_MIN 2.7.1, need_kb 2002) and
+  installer-3.0.0's image; check_pins.py; the Mac's gate. Done 4 Dec at 18af8d9: every pin equals the release files,
+  and the gate passed with 1668 app tests and 42 bridge tests (two tests that read a single pin now state both).
 - [ ] Scott OKs the release texts and gives the go. The Mac merges both PRs (OCBM wifi-link, "OCBM 3.0.0: ...", and
   Carlink's), publishes v3.0.0 and installer-3.0.0 with gh from `releases/` (drafts first), and tags v400 from
   `releases/carlink-v400.txt`.
