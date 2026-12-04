@@ -69,6 +69,8 @@ cat > "$S/fw_loader_linux" <<'EOF'
 # The Bluetooth firmware push: FW_SECS long, noting whether the Wi-Fi interface was there and moal still loading. Each
 # run this boot is numbered: FW_FAIL names runs that fail as a boot loader that never answers does (its message, rc 255:
 # a chip that already runs its firmware most likely answers so too), FW_HANG runs that never return and ignore TERM.
+# FW_UNTIL: a line of the calls the push goes on for after FW_SECS, a look every 0.1 s, 80 looks at most (8 s, under the
+# seam's 10 s bound), so a case can have a bring-up start while the firmware is still being pushed, however slow the host.
 R=$STUB_R
 n=$(( $(cat "$R/state/fw_runs" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$R/state/fw_runs"
 i=no; [ -e "$R/sys/class/net/sta0" ] && i=yes
@@ -80,6 +82,9 @@ case " ${FW_HANG:-} " in *" $n "*)
   while :; do sleep 0.1; done ;;
 esac
 sleep "${FW_SECS:-0.8}"
+if [ -n "${FW_UNTIL:-}" ]; then
+  u=0; while [ "$u" -lt 80 ] && ! grep -qF -- "$FW_UNTIL" "$R/calls"; do u=$((u + 1)); sleep 0.1; done
+fi
 case " ${FW_FAIL:-} " in *" $n "*)
   echo "0xa5,0xaa,0xab or 0xa7 is not received in 4000 ms"; [ -n "${FW_SAY:-}" ] && echo "$FW_SAY"; echo "Download Error"
   echo "fw fail $n" >> "$R/calls"; exit 255 ;;
@@ -502,7 +507,12 @@ case_host() {
   # ---- a host before, during and after the boot preload --------------------------------------------------------------
   echo "== $SH: a host during the boot preload"
   unit
-  ( WLAN_SECS=0.8 FW_SECS=1.6 hal preload ) &
+  # The firmware push goes on until the AP has started (FW_UNTIL; 1.6 s at least, 8 s at most), so the AP starting while
+  # it is still being pushed rests on the preload letting its wlan lock go at the Wi-Fi interface, not on the host's
+  # speed: a preload that kept the lock through its push has the AP start after the push's end all the same. With the
+  # 1.6 s alone the AP had 0.8 s after the interface, which a loaded host's bring-up overran (here, 3 Dec 2026: 6 of 32
+  # runs under 20 and 40 load jobs, none unloaded).
+  ( WLAN_SECS=0.8 FW_SECS=1.6 FW_UNTIL="ap start" hal preload ) &
   pre=$!
   waitfor 'called "insmod moal start"' 50
   t0=$(date +%s)
