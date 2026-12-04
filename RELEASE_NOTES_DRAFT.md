@@ -7,7 +7,7 @@ have their release texts in `releases/` only.
 ## What shipped
 
 - **OCBM 3.0.0: `wifi-link`** (a merge-commit PR to main, "OCBM 3.0.0: ..."; the release files are the Mac's build from
-  <COMMIT>, main's merge commit). The changes are ff18b22 to 8a8c92d, 113 commits on 2.7.1 (main 440a0ad; v2.7.1 is
+  3ec9858, main's merge commit). The changes are ff18b22 to 8a8c92d, 113 commits on 2.7.1 (main 440a0ad; v2.7.1 is
   7012dcf), then the two-step text named 3.0.0 (4ab1c30), the macOS CI's list (d1a18c2) and the version (30aa391,
   ccpa/installer/VERSION and MIGRATING.md's label), then the supplicant's notice (62b18a2:
   ccpa/wpa_supplicant/wpa_supplicant.NOTICE, wpa_supplicant's BSD terms and libnl's LGPL-2.1, the image's
@@ -207,7 +207,7 @@ Both bodies name their files ("Files on this release") before the licences. The 
 2.5.0. Both name musl too (2 Dec: MIT, its COPYRIGHT in full, word for word as zig 0.17.0 carries it, which the image
 holds as NOTICE.musl) for the programs zig links it into, with no source attached (it is in zig, lib/libc/musl), and
 the zig the supplicant's rebuild needs, 0.17.0, pinned in `tools/build_wpa_supplicant.sh`. NOTICE.rust, on both
-releases, is `ccpa/rust/rust.NOTICE` at <COMMIT>, byte for byte the image's `tmp/ocbm/NOTICE.rust`: the crates, the
+releases, is `ccpa/rust/rust.NOTICE` at 3ec9858, byte for byte the image's `tmp/ocbm/NOTICE.rust`: the crates, the
 Rust standard library, LLVM's libunwind and zig's runtime in ocbmd, btd and carplayd, each entry's licence texts in full
 (tools/rust_notice.py writes it, its test checks it against Cargo.lock). The update package carries no notice file, so
 v3.0.0 attaches it, as it names the supplicant's licences in its body.
@@ -215,11 +215,10 @@ v3.0.0 attaches it, as it names the supplicant's licences in its body.
   Its subject is the release title and its body the notes; the workflow adds the commit list. The tagged commit's
   subject starts "[400]".
 
-They hold two placeholders for the Mac's build: <COMMIT> (three times in each OCBM text) and <NEED_KB> (twice in
-v3.0.0.md). This file holds its own, for the Mac to fill at release: <CARLINK_COMMITS> and <CARLINK_COMMIT>, and Before
-merging's sums, sizes and bench result, bench_wifi27's among them (<BENCH27_BTD_SHA256>, <BENCH27_OCBMD_SHA256>,
-<BENCH27_WPA_SHA256>, <BENCH27_CARPLAYD_SHA256>, from the Mac's bench folder, and <BENCH27_RESULT>, its bench on the dev
-adapter). The two source archives are the ones `tools/build_wpa_supplicant.sh` pins (SHA-256 912ea06f... and
+Their placeholders were filled from the Mac's release build of 4 Dec: the commit (3ec9858, main's merge of PR 14;
+in each OCBM text) and the package's need (2,002 KB, twice in v3.0.0.md). This file's own were filled then too (Before
+merging's sums, sizes and bench result), but <CARLINK_COMMITS> and <CARLINK_COMMIT>, which wait for the [400] commit.
+The two source archives are the ones `tools/build_wpa_supplicant.sh` pins (SHA-256 912ea06f... and
 fc51ca71...).
 
 The figures in them come from the docs: the step 1 needs (2,467 to 3,349 KB, docs/ops/00_BUILD_AND_DEPLOY.md), a final
@@ -247,7 +246,7 @@ bench package from every published version stopped at about 3,952 KB, over final
 ## Upgrade notes
 
 - **Updating from 2.7.1:** Carlink 4.00 offers it in the app (Settings › Adapter Config). An adapter still in its
-  install trial finishes its install first (Remove stock CarPlay): the package needs about <NEED_KB> KB of flash, and a
+  install trial finishes its install first (Remove stock CarPlay): the package needs about 2,002 KB of flash, and a
   trial adapter has 1252 KB.
 - **Updating from 2.7.0 or older: two steps.** The published v2.7.1 package first (FROM_MIN 1.0.1; 2,467 to 3,349 KB by
   version), then v3.0.0 once 2.7.1's trial has committed. Carlink 4.00 says "Step 1 of 2"; from a stick it is two passes.
@@ -295,23 +294,24 @@ bench package from every published version stopped at about 3,952 KB, over final
 
 ## Before merging
 
-- [ ] The release set's programs byte-identical to bench_wifi27's (the Mac's bench_wifi27, "3.0.0 ocbm 7c21bcf"): btd
-  <BENCH27_BTD_SHA256>, ocbmd <BENCH27_OCBMD_SHA256>, ocbm-wpa_supplicant <BENCH27_WPA_SHA256>, carplayd
-  <BENCH27_CARPLAYD_SHA256>; 2.0.0's builds: iap2d 69bcbdaa, iap_role_switch 7b8e00e9. bench_wifi27 differs from the
+- [x] The release set's programs byte-identical to bench_wifi27's (the Mac's bench_wifi27, "3.0.0 ocbm 7c21bcf"): btd
+  32c404a5, ocbmd 481b6e8a, ocbm-wpa_supplicant 1e964621, carplayd
+  c59dd2fe; 2.0.0's builds: iap2d 69bcbdaa, iap_role_switch 7b8e00e9. bench_wifi27 differs from the
   vehicle-tested bench_wifi26 ("3.0.0 ocbm d25cbf6") in btd, ocbmd and wifi_sta.sh only, the second review's fixes
   (37d6d38 to c82d96a), to be checked from the two builds: radio_hal.sh, radio_ap_up.sh, session_supervisor.sh, iap2d,
   iap_role_switch, carplayd and the supplicant as bench_wifi26 has them. Against bench_wifi24's (8a8c92d: btd
   9a2465d2, ocbmd 34c33e8e, ocbm-wpa_supplicant 1e964621, carplayd c59dd2fe, 2.7.1's), 28b4ac5 to 6372e61 and then
   0f006c3 change btd and ocbmd and each add a constant to crates/box-common, which carplayd links too: carplayd must
   still be 2.7.1's (v3.0.0.md's 13 files and "unchanged" count on it). Commits after 7c21bcf, if any, change only
-  tests and docs. Built from <COMMIT>: btd <BTD_SHA256>, ocbmd <OCBMD_SHA256>, carplayd <CARPLAYD_SHA256>,
-  ocbm-wpa_supplicant <WPA_SHA256>.
-- [ ] The release build bears that out: the release image's tmp/ocbm and bench_wifi27's differ in VERSION ("3.0.0 ocbm
-  <COMMIT>" for "3.0.0 ocbm 7c21bcf") and SHA256SUMS (VERSION's line) alone, file for file, so its BUDGET is
+  tests and docs. Built from 3ec9858: btd 32c404a5, ocbmd 481b6e8a, carplayd c59dd2fe,
+  ocbm-wpa_supplicant 1e964621, all four byte for byte bench_wifi27's (build_rel300.sh, 4 Dec). The two bench builds
+  compared on 3 Dec: their images differ in btd, ocbmd, wifi_sta.sh, VERSION, SHA256SUMS and BUDGET alone.
+- [x] The release build bears that out (4 Dec: 34 files identical, those two differ): the release image's tmp/ocbm and bench_wifi27's differ in VERSION ("3.0.0 ocbm
+  3ec9858" for "3.0.0 ocbm 7c21bcf") and SHA256SUMS (VERSION's line) alone, file for file, so its BUDGET is
   bench_wifi27's 3,280 KB, which installer-3.0.0.md gives (BUDGET counts usr/ and script/ alone). The image carries no
   README or docs (tools/make_ocbm_installer.sh: the programs, the scripts, the installer's stages, its lists, VERSION,
   BUDGET, SHA256SUMS and the four NOTICE files from ccpa/, unchanged since ada0a33).
-- [ ] bench_wifi27 on the dev adapter: OWED, not run (no hardware has run 7c21bcf's programs). It must show: with no
+- [ ] bench_wifi27 on the dev adapter: run in part on 4 Dec (Result, below). It must show: with no
   link, the hand-off (0x5703) at once and CarPlay as before; a forced fallback with no host attached lapses 60 s after
   its flag (ocbmd's line, /tmp/wifi_link_fallback_lapsed, a keeper again) and Carlink without the bridge comes back
   over Wi-Fi; a fallback with a host attached (over USB, or a CT_SUBSCRIBE while the flag stands) stays, with no
@@ -319,14 +319,26 @@ bench package from every published version stopped at about 3,952 KB, over final
   flag written over the console (docs/ops/02_TESTING.md) moves no AP; after a real fallback the AP runs on sta0 and the
   keeper waits for it to go, at the end of the session then running (What shipped, the second review), which shows
   only with the AP moved as well (`sh /script/radio_hal.sh wifi_link_fallback` after the flag runs btd's radio step).
-  Result: <BENCH27_RESULT>.
-- [ ] CI green on the release's head. On 86ef9d0 Rust and the Shell suites passed. On 7c21bcf Rust passed, and the
-  Shell suites' macOS job never ran (no hosted runner took it; cancelled after 15 minutes): a re-run is owed.
-- [ ] The package built `--from` 2.7.1's published sums alone ("2.7.1 ocbm 7012dcf"): VERSION "3.0.0 ocbm <COMMIT>",
-  FROM_MIN 2.7.1, 14 files (13 plus retired.list), need_kb <NEED_KB>, trial=no. Package <PKG_SHA256> (<PKG_SIZE> B).
-  Image <IMG_SHA256> (<IMG_SIZE> B). (Sitting 2's, built so at ada0a33: 14 files, need_kb 1977; Benches.)
-- [ ] The package against every published version's own updater (check_pkg.py): 1.0.1 to 2.7.0 refuse it at FROM_MIN,
-  nothing written; 2.7.1's places it. On hardware so far: 2.7.1's placed ada0a33's (Sitting 2).
+  Result: 4 Dec, the dev adapter updated from d25cbf6 to 7c21bcf through Carlink's updater (3 files placed,
+  committed, CarPlay 83 s after the send). PASS with no link: the phone on the AP about 1 s after identification, no
+  wait at the 0x5702. PASS in the Hotspot mode on a 2.4 GHz network (channel 6): the AP followed, named -Ch6, and the
+  phone joined 1,251 ms after the 0x5703. PASS a real fallback, the first on hardware (`link_join_secs` 10, the
+  phone's Wi-Fi turned off): the link given up after 10 s, the keeper stopped, the AP serving on sta0 on channel 36 in
+  3,610 ms, the phone paged at once, ocbmd's `a host is subscribed over USB while btd's fallback stands: it stays`, no
+  lapse more than 60 s later, and with the phone's Wi-Fi back on CarPlay on the AP's own channel. PASS Reset
+  connection (CT_STOP) ended the fallback: the station back on channel 6, the AP following, the phone joined 1,495 ms
+  after the 0x5703. NOT RUN: the lapse with no host attached and its marker cleared by a new set-up. On the Mac's USB,
+  with no Carlink running, the adapter logged a USB host's HELLO about 20 s into every start and took a USB-only
+  start, so it never ran without a host (the sender on the Mac was not found); a charger would have powered it
+  host-less. The owner chose to merge without that step (4 Dec). Not run either: the fallback at its shipped 35 s.
+- [x] CI green on the release's head. On 86ef9d0 Rust and the Shell suites passed. On 7c21bcf Rust passed, and the
+  Shell suites' macOS job passed on its re-run (the first try got no hosted runner and was cancelled after 15 minutes).
+- [x] The package built `--from` 2.7.1's published sums alone ("2.7.1 ocbm 7012dcf"): VERSION "3.0.0 ocbm 3ec9858",
+  FROM_MIN 2.7.1, 14 files (13 plus retired.list), need_kb 2002, trial=no. Package
+  1b8fcf641740cb10b52fb40acff04972ecf836d001807622c1e3f1dd9b3e0c30 (1,150,894 B). Image
+  8560ddbe62751b45f78833394a042d080c1e06eb477a82fcb2a18683ea26a8fa (2,740,910 B). (Sitting 2's, built so at ada0a33: 14 files, need_kb 1977; Benches.)
+- [x] The package against every published version's own updater (check_pkg.py, 4 Dec, offline): 1.0.1 to 2.7.0 refuse
+  it at FROM_MIN, nothing written (the file check would refuse it there too); 2.7.1's places it, 14 files. On hardware so far: 2.7.1's placed ada0a33's (Sitting 2).
 - [ ] The two steps benched on an adapter on 2.7.0 or older, over USB and from a stick, with the free flash before and
   after each step (docs/ops/04_OPEN_ITEMS.md, "Two-step updates from 2.7.1"). Sitting 2 (ada0a33) ran step 2 alone,
   over USB through Carlink, on an adapter put on 2.7.1 by installer-2.7.1 (4,132 KB free before it; the free flash
@@ -364,7 +376,7 @@ bench package from every published version stopped at about 3,952 KB, over final
 - [x] The docs that called the 2.4 GHz energy detect "the owner's decision before any release" record the 1 Dec decision
   (shipped as is, US vehicles only, no regional variants): wifi-link 45c6284, with one sentence in its README; both OCBM
   release texts here say it in one sentence too.
-- [ ] [400] pins v2.7.1's package (FROM_MIN 1.0.1, need_kb 3349), v3.0.0's (FROM_MIN 2.7.1, need_kb <NEED_KB>) and
+- [ ] [400] pins v2.7.1's package (FROM_MIN 1.0.1, need_kb 3349), v3.0.0's (FROM_MIN 2.7.1, need_kb 2002) and
   installer-3.0.0's image; check_pins.py; the Mac's gate.
 - [ ] Scott OKs the release texts and gives the go. The Mac merges both PRs (OCBM wifi-link, "OCBM 3.0.0: ...", and
   Carlink's), publishes v3.0.0 and installer-3.0.0 with gh from `releases/` (drafts first), and tags v400 from
